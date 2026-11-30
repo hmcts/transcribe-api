@@ -330,6 +330,13 @@
       "pattern": "[a-z0-9][a-z0-9_.-]{0,63}",
       "type": "str"
     },
+    "hmcts.jurisdiction": {
+      "allowed_values": null,
+      "description": "Jurisdiction the work belongs to, by code, e.g. IAC or ET (set with jurisdiction()).",
+      "max_length": 128,
+      "pattern": "[A-Za-z0-9_-]{1,32}",
+      "type": "str"
+    },
     "hmcts.outcome": {
       "allowed_values": [
         "cancelled",

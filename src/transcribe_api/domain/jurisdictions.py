@@ -292,6 +292,27 @@ def jurisdiction_id_for_code(code: str) -> UUID | None:
     return found
 
 
+_jurisdiction_codes: dict[UUID, str] = {}
+
+
+def jurisdiction_code_for_id(jurisdiction_id: UUID) -> str | None:
+    """The jurisdiction's code, by ID, for the telemetry of work with no request (a poller's
+    job). Looked up once a process (an ID keeps its code for good); None if there is no such
+    jurisdiction or the lookup fails (telemetry never fails the work)."""
+    known = _jurisdiction_codes.get(jurisdiction_id)
+    if known is not None:
+        return known
+    try:
+        with Session(get_engine()) as session:
+            found = session.exec(select(Jurisdiction.code).where(Jurisdiction.id == jurisdiction_id)).first()
+    except Exception:
+        logger.warning("Could not look up the code of jurisdiction %s for telemetry", jurisdiction_id)
+        return None
+    if found is not None:
+        _jurisdiction_codes[jurisdiction_id] = found
+    return found
+
+
 def _owned_transcription_jurisdiction(transcription_id: UUID, user_id: UUID) -> tuple[bool, UUID | None]:
     with Session(get_engine()) as session:
         row = session.exec(

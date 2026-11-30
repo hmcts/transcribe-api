@@ -10,6 +10,7 @@ import contextlib
 import logging
 import os
 import re
+from collections.abc import Iterator
 from contextlib import AbstractContextManager
 from pathlib import PurePosixPath
 from uuid import UUID
@@ -18,9 +19,11 @@ from hmcts_otel import (
     Journey,
     TelemetrySettings,
     current_journey,
+    current_jurisdiction,
     default_redactor,
     instrument_litellm,
     journey,
+    jurisdiction,
     setup_telemetry,
 )
 
@@ -246,6 +249,31 @@ def upload_id_from_blob(blob_name: str | None) -> str | None:
 def batch_job_id_from_url(batch_job_url: str | None) -> str | None:
     """Azure Speech batch job ID, related to our job ID as ``hmcts.dependency.ref``."""
     return batch_job_url.rstrip("/").rsplit("/", 1)[-1] if batch_job_url else None
+
+
+def work_jurisdiction(jurisdiction_id: UUID | None) -> AbstractContextManager[str | None]:
+    """``hmcts.jurisdiction`` for work with no request (a poller's job), from the jurisdiction
+    its row was made in. Unchanged when that is unknown: a row from before jurisdictions, or
+    the lookup failed. A request's work has the request's already (domain/auth/token_auth.py).
+    The code is looked up once a process per jurisdiction."""
+    if jurisdiction_id is not None:
+        from transcribe_api.domain.jurisdictions import jurisdiction_code_for_id
+
+        code = jurisdiction_code_for_id(jurisdiction_id)
+        if code is not None:
+            return jurisdiction(code)
+    return contextlib.nullcontext(current_jurisdiction())
+
+
+@contextlib.contextmanager
+def job_journey(job_id: UUID, audio_blob_path: str | None, jurisdiction_id: UUID | None) -> Iterator[Journey | None]:
+    """A recording job's journey (its parent: the upload) and jurisdiction, for everything
+    emitted while handling it."""
+    with (
+        journey(JOURNEY_JOB, str(job_id), parent_id=upload_id_from_blob(audio_blob_path)) as current,
+        work_jurisdiction(jurisdiction_id),
+    ):
+        yield current
 
 
 # Immigration and Asylum Chamber appeal references, e.g. PA/50123/2024. Uploaded file

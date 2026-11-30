@@ -20,7 +20,7 @@ from datetime import UTC, datetime
 from urllib.parse import urlparse
 from uuid import UUID
 
-from hmcts_otel import StageHandle, journey, record_event, stage
+from hmcts_otel import StageHandle, record_event, stage
 from hmcts_otel import conventions as c
 from sqlmodel import Session
 
@@ -48,12 +48,11 @@ from transcribe_api.runtime.telemetry import (
     EVENT_JOB_POLL_FAILED,
     EVENT_WEBHOOK_DELIVERED,
     EVENT_WEBHOOK_DELIVERY_FAILED,
-    JOURNEY_JOB,
     STAGE_PERSISTENCE,
     STAGE_POSTPROCESSING,
     STAGE_RESULTS_RETRIEVAL,
     batch_job_id_from_url,
-    upload_id_from_blob,
+    job_journey,
 )
 from transcribe_api.stt import job_telemetry
 from transcribe_api.stt.batch_client import (
@@ -85,6 +84,8 @@ class _PendingJob:
     webhook_secret: str | None = None
     trace_parent: str | None = None
     audio_blob_path: str | None = None
+    # The jurisdiction the recording was uploaded in, for the job's telemetry.
+    jurisdiction_id: UUID | None = None
     locale: str = "en-GB"
     created_datetime: datetime | None = None
     processing_started_datetime: datetime | None = None
@@ -106,6 +107,7 @@ class _PendingPart:
     batch_job_status: str | None
     job_created_datetime: datetime | None
     audio_blob_path: str | None
+    jurisdiction_id: UUID | None
 
 
 def _part_failed_message(index: int, count: int) -> str:
@@ -349,6 +351,7 @@ class _PartPolling:
                         batch_job_status=row.batch_job_status,
                         job_created_datetime=job.created_datetime if job else None,
                         audio_blob_path=job.audio_blob_path if job else None,
+                        jurisdiction_id=job.jurisdiction_id if job else None,
                     )
                 )
             return result
@@ -371,7 +374,7 @@ class _PartPolling:
 
     async def _process_part(self, part: _PendingPart) -> None:
         # DIAAT-276: everything emitted while handling this part carries its job's journey.
-        with journey(JOURNEY_JOB, str(part.job_id), parent_id=upload_id_from_blob(part.audio_blob_path)):
+        with job_journey(part.job_id, part.audio_blob_path, part.jurisdiction_id):
             speech_ref = {
                 c.DEPENDENCY_REF: batch_job_id_from_url(part.batch_job_url),
                 "job.part_index": part.part_index,
@@ -488,6 +491,7 @@ class _PartPolling:
                 webhook_secret=webhook_secret,
                 trace_parent=row.trace_parent,
                 audio_blob_path=row.audio_blob_path,
+                jurisdiction_id=row.jurisdiction_id,
                 locale=row.locale,
                 created_datetime=row.created_datetime,
                 processing_started_datetime=row.processing_started_datetime,
@@ -553,7 +557,7 @@ class _PartPolling:
         if context is None or not rows:
             return
         count = len(rows)
-        with journey(JOURNEY_JOB, str(job_id), parent_id=upload_id_from_blob(context.audio_blob_path)):
+        with job_journey(job_id, context.audio_blob_path, context.jurisdiction_id):
             polled_at = datetime.now(UTC)
             with stage(
                 "result_processing", attributes={"job.part_count": count}, link_from=context.trace_parent
@@ -824,6 +828,7 @@ class BatchPollingService(_PartPolling):
                         metadata_=row.metadata_,
                         webhook_secret=webhook_secret,
                         audio_blob_path=row.audio_blob_path,
+                        jurisdiction_id=row.jurisdiction_id,
                         locale=row.locale,
                         created_datetime=row.created_datetime,
                         processing_started_datetime=row.processing_started_datetime,
@@ -836,7 +841,7 @@ class BatchPollingService(_PartPolling):
 
     async def _process_job(self, job: _PendingJob) -> None:
         # DIAAT-276: everything emitted while handling this job carries its journey.
-        with journey(JOURNEY_JOB, str(job.id), parent_id=upload_id_from_blob(job.audio_blob_path)):
+        with job_journey(job.id, job.audio_blob_path, job.jurisdiction_id):
             # The Azure Speech job ID, on every event about this job (DIAAT-282 AC3).
             speech_ref = {c.DEPENDENCY_REF: batch_job_id_from_url(job.batch_job_url)}
             try:

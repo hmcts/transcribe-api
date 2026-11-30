@@ -11,7 +11,6 @@ from hmcts_otel import (
     StageHandle,
     capture_trace_context,
     client_failure_code,
-    journey,
     record_event,
     stage,
 )
@@ -24,9 +23,8 @@ from transcribe_api.domain.models_recording import BatchJobStatus, JobStatus, Sp
 from transcribe_api.runtime.telemetry import (
     EVENT_JOB_CREATED,
     EVENT_JOB_QUEUED,
-    JOURNEY_JOB,
     batch_job_id_from_url,
-    upload_id_from_blob,
+    job_journey,
 )
 from transcribe_api.stt import job_telemetry
 from transcribe_api.stt.audio_storage import job_wav_name
@@ -85,7 +83,7 @@ def create_job(
 
 
 def _job_journey(job: SpeechBatchJob):
-    return journey(JOURNEY_JOB, str(job.id), parent_id=upload_id_from_blob(job.audio_blob_path))
+    return job_journey(job.id, job.audio_blob_path, job.jurisdiction_id)
 
 
 async def submit_and_queue_batch_job(

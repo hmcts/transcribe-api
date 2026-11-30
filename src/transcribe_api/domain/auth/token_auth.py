@@ -76,6 +76,7 @@ from hmcts_azure_auth import get_allowlisted_user
 from hmcts_azure_auth.jwt import get_jwt_service
 from hmcts_azure_auth.models import AuthUser
 from hmcts_azure_auth.roles import get_valid_roles
+from hmcts_otel.fastapi import set_request_jurisdiction
 from starlette.concurrency import run_in_threadpool
 
 from transcribe_api.domain.auth import app_token
@@ -224,9 +225,19 @@ def build_token_user_dep(
         else:
             user = await run_in_threadpool(user_resolver, principal)
         await _stamp_audit_context(principal)
+        _stamp_telemetry_jurisdiction(principal)
         return user
 
     return _dep
+
+
+def _stamp_telemetry_jurisdiction(principal: AppPrincipal) -> None:
+    """Telemetry for the rest of the request carries the jurisdiction it acts in
+    (``hmcts.jurisdiction``, DIAAT-205), so dashboards and alerts can be split by it: the
+    token's context, checked when the token was minted. None for a global role. Called from
+    the async dependency: from a sync one it would not reach the endpoint."""
+    if principal.ctx is not None and principal.ctx.jurisdiction is not None:
+        set_request_jurisdiction(principal.ctx.jurisdiction)
 
 
 async def _stamp_audit_context(principal: AppPrincipal) -> None:

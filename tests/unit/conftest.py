@@ -268,9 +268,11 @@ def jurisdiction_db(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPa
     monkeypatch.setattr(audit, "get_engine", lambda: engine)  # audit rows land here too
     content_loader.clear_cache()
     jurisdictions._jurisdiction_ids.clear()  # code -> ID, looked up once a process: not across databases
+    jurisdictions._jurisdiction_codes.clear()  # and ID -> code
     yield engine
     content_loader.clear_cache()
     jurisdictions._jurisdiction_ids.clear()
+    jurisdictions._jurisdiction_codes.clear()
     engine.dispose()
 
 

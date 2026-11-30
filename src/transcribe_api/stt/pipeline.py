@@ -35,7 +35,7 @@ from transcribe_api.domain.notify.gov_notify import send_email
 from transcribe_api.domain.provenance_dictation import transcript_provenance
 from transcribe_api.runtime.blob_dictation import AsyncAzureBlobManager
 from transcribe_api.runtime.logger import logger
-from transcribe_api.runtime.telemetry import transcription_journey
+from transcribe_api.runtime.telemetry import transcription_journey, work_jurisdiction
 from transcribe_api.stt.fast_client import NoSpeechDetectedError, speech_configuration, transcribe_audio
 from transcribe_api.stt.speakers_dictation import process_speakers_and_dialogue_entries
 from transcribe_api.stt.utils import (
@@ -202,8 +202,9 @@ async def transcribe_and_generate_llm_output(
             with transcription_journey(transcription_id):
                 record_event("job.finished", {c.OUTCOME: "error", c.ERROR_CODE: "job_record.failed"})
             raise
-        # The row exists, so the ID is known even for non-UUID file names.
-        with transcription_journey(transcription.id):
+        # The row exists, so the ID is known even for non-UUID file names; so is the
+        # jurisdiction it was made in (the poller has no request to take it from).
+        with transcription_journey(transcription.id), work_jurisdiction(transcription.jurisdiction_id):
             try:
                 await _run_pipeline(
                     transcription, progress, user_upload_blob_storage_file_key, user_id, user_email, azure_user_id

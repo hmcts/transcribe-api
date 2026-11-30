@@ -32,7 +32,7 @@ from email.utils import parsedate_to_datetime
 from typing import Any
 
 import httpx
-from hmcts_otel import SpeechMode, StageHandle, get_meter, journey, record_event
+from hmcts_otel import SpeechMode, StageHandle, get_meter, record_event
 from hmcts_otel import conventions as c
 from hmcts_otel import record_speech_usage as _record_speech_usage
 from opentelemetry.metrics import CallbackOptions, Meter, Observation
@@ -68,9 +68,8 @@ from transcribe_api.runtime.telemetry import (
     EVENT_JOB_STUCK,
     EVENT_STORAGE_FAILED,
     EVENT_TRANSCRIPT_AVAILABLE,
-    JOURNEY_JOB,
     batch_job_id_from_url,
-    upload_id_from_blob,
+    job_journey,
 )
 
 logger = logging.getLogger(__name__)
@@ -737,7 +736,7 @@ def report_stuck_jobs(session: Session, now: datetime | None = None) -> int:
         }
         if job.batch_job_id:
             attributes[c.DEPENDENCY_REF] = job.batch_job_id
-        with journey(JOURNEY_JOB, str(job.id), parent_id=upload_id_from_blob(job.audio_blob_path)):
+        with job_journey(job.id, job.audio_blob_path, job.jurisdiction_id):
             record_event(
                 EVENT_JOB_STUCK,
                 attributes,
