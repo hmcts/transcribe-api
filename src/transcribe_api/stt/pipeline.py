@@ -205,7 +205,12 @@ async def transcribe_and_generate_llm_output(
         # The row exists, so the ID is known even for non-UUID file names; so is the
         # jurisdiction it was made in (the poller has no request to take it from), looked up
         # off the event loop.
-        jurisdiction_code = await asyncio.to_thread(jurisdiction_code_for_id, transcription.jurisdiction_id)
+        try:
+            jurisdiction_code = await asyncio.to_thread(jurisdiction_code_for_id, transcription.jurisdiction_id)
+        except asyncio.CancelledError:
+            with transcription_journey(transcription.id):
+                record_event("job.finished", {c.OUTCOME: "cancelled", c.ERROR_CODE: "job.cancelled"})
+            raise
         with transcription_journey(transcription.id), work_jurisdiction(jurisdiction_code):
             try:
                 await _run_pipeline(
