@@ -377,8 +377,13 @@ class TestTerminalOutcome:
         from hmcts_otel import conventions as c
         from hmcts_otel.testing import capture_telemetry
 
-        self._saved(monkeypatch, self.TID)
-        monkeypatch.setattr("transcribe_api.stt.pipeline.jurisdiction_code_for_id", lambda _id: "ET")
+        saved = self._saved(monkeypatch, self.TID)
+        saved.jurisdiction_id = uuid4()
+        # ET for this row's jurisdiction only: any other ID (none, the user's) gives no code.
+        monkeypatch.setattr(
+            "transcribe_api.stt.pipeline.jurisdiction_code_for_id",
+            lambda jurisdiction_id: "ET" if jurisdiction_id == saved.jurisdiction_id else None,
+        )
         with capture_telemetry() as telemetry:
             await self._run(self.TID)
             assert {e[c.JURISDICTION] for e in telemetry.events() if e.get(c.JOURNEY_ID) == self.TID} == {"ET"}
