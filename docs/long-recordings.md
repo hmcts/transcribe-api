@@ -23,8 +23,8 @@ accepted.
 
 | Flag (admin > Feature flags) | Default setting | Effect |
 |---|---|---|
-| `async_upload_preparation` | `ASYNC_UPLOAD_PREPARATION=false` | `POST /uploads` stores the original and answers at once; the worker converts it and submits the job. |
-| `long_recordings_enabled` | `LONG_RECORDINGS_ENABLED=false` | Recordings over 240 minutes, up to `MAX_AUDIO_DURATION_SECONDS`. Takes effect only with `async_upload_preparation` on. |
+| `async_upload_preparation` | `ASYNC_UPLOAD_PREPARATION=false` | `POST /uploads` stores the original and answers at once; the worker converts it and submits the job. Required for recordings over 240 minutes. |
+| `long_recordings_enabled` | `LONG_RECORDINGS_ENABLED=false` | Recordings over 240 minutes, up to `MAX_AUDIO_DURATION_SECONDS`. Has no effect unless `async_upload_preparation` is also on: the admin list then shows it with `in_effect` false. |
 
 Both off: the limit is 240 minutes and the upload converts the file inside the request, as before DIAAT-408, except that the
 length is first read from the file header, so an over-long or unreadable file is refused at once (see "How an upload is checked").
@@ -240,7 +240,8 @@ recording of about two hours or more got a 504 although the server finished. Wit
 browser makes answers in seconds whatever the recording's length, up to the size backstop.
 
 **The two flags and every setting.** Both flags are system feature flags (admin > Feature flags, no deploy), default off
-(`ASYNC_UPLOAD_PREPARATION`, `LONG_RECORDINGS_ENABLED` set the defaults). Long recordings take effect only with both on.
+(`ASYNC_UPLOAD_PREPARATION`, `LONG_RECORDINGS_ENABLED` set the defaults). Long recordings take effect only with both on; admin > Feature flags shows
+`long_recordings_enabled` as having no effect (`in_effect` false) while it is on and `async_upload_preparation` is off.
 
 | Setting | Default | What it costs, or what to know |
 |---|---|---|

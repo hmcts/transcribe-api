@@ -14,7 +14,7 @@ from __future__ import annotations
 from datetime import datetime
 
 from fastapi import APIRouter, Depends, Response
-from pydantic import BaseModel, StrictBool
+from pydantic import BaseModel, Field, StrictBool
 from sqlmodel import Session
 
 from transcribe_api.domain import feature_flags
@@ -34,6 +34,8 @@ class FeatureFlagOut(BaseModel):
     updated_at: datetime | None
     # The email of whoever last set it (a SystemAdministrator reads this); null while it has its default.
     updated_by: str | None
+    requires: list[str] = Field(description="The flags that must also be on for this one to have any effect.")
+    in_effect: bool = Field(description="Whether the flag has an effect: it is on and so is every flag it requires.")
 
 
 class FeatureFlagsResponse(BaseModel):
@@ -54,6 +56,8 @@ def _flags(session: Session) -> FeatureFlagsResponse:
                 description=state.description,
                 updated_at=state.updated_at,
                 updated_by=state.updated_by,
+                requires=list(state.requires),
+                in_effect=state.in_effect,
             )
             for state in feature_flags.list_flags(session)
         ]
@@ -66,7 +70,8 @@ def list_feature_flags(
     _user: User = Depends(require_permission("feature_flags.manage")),
 ) -> FeatureFlagsResponse:
     """Every system feature flag with its effective value (its stored value, else its
-    configured default), its description, and when and by whom it was last set."""
+    configured default), its description, when and by whom it was last set, the flags it
+    ``requires`` and whether it is ``in_effect`` (on, and so is every flag it requires)."""
     response.headers["Cache-Control"] = "no-store"
     with Session(db_connection.get_engine()) as session:
         return _flags(session)

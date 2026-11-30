@@ -17,7 +17,7 @@ with no row has its default, which comes from configuration. The flags:
 ``long_recordings_enabled``
     DIAAT-408. Whether recordings over 240 minutes (up to ``MAX_AUDIO_DURATION_SECONDS``) are
     accepted. It takes effect only while ``async_upload_preparation`` is on as well
-    (stt/recording_limits.py). Default: ``LONG_RECORDINGS_ENABLED`` (false).
+    (stt/recording_limits.py; ``FLAG_REQUIRES``, so the admin list says so). Default: ``LONG_RECORDINGS_ENABLED`` (false).
 
 ``multi_day_hearings``
     DIAAT-428. Whether POST /api/v1/jobs adds a recording to an existing hearing (``hearing_id``),
@@ -72,17 +72,22 @@ FLAG_DEFAULTS: dict[str, str] = {
 FLAG_DESCRIPTIONS: dict[str, str] = {
     DICTATION_ENABLED: "Whether dictation (recording and documents from dictation) is switched on for every user.",
     ASYNC_UPLOAD_PREPARATION: (
-        "Whether a recording upload is accepted at once and prepared (converted and submitted) in the background, "
-        "instead of while the upload request waits."
+        "Prepare recording uploads in the background: the upload is accepted at once, then converted and sent "
+        "for transcription by the worker. Required for recordings longer than 4 hours."
     ),
     LONG_RECORDINGS_ENABLED: (
-        "Whether recordings longer than 4 hours (up to the configured maximum) are accepted. "
-        "Takes effect only while background upload preparation is on too."
+        "Accept recordings longer than 4 hours, up to the configured maximum. "
+        "Has no effect unless async_upload_preparation is also on."
     ),
     MULTI_DAY_HEARINGS: (
         "Whether a Judge can add recordings of further days to a hearing, delete one day of a hearing "
         "and change a day's date."
     ),
+}
+# The flags a flag needs on as well before it does anything (stt/recording_limits.py), so the admin
+# list can show an "on" that has no effect.
+FLAG_REQUIRES: dict[str, tuple[str, ...]] = {
+    LONG_RECORDINGS_ENABLED: (ASYNC_UPLOAD_PREPARATION,),
 }
 
 CACHE_TTL_SECONDS = 5.0
@@ -187,11 +192,20 @@ class FlagState:
     updated_at: datetime | None
     # The email of the user who last set it; None while it has its default.
     updated_by: str | None
+    # The flags it needs on as well (FLAG_REQUIRES).
+    requires: tuple[str, ...] = ()
+    # On, and so is every flag it requires.
+    in_effect: bool = False
+
+
+def in_effect(name: str, values: dict[str, bool]) -> bool:
+    """Whether the flag does anything, given every flag's value: it is on and so is every flag it requires."""
+    return values[name] and all(values[required] for required in FLAG_REQUIRES.get(name, ()))
 
 
 def list_flags(session: Session) -> list[FlagState]:
-    """Every flag with its effective value (the row, else the default) and who last set it.
-    Read from the database, not the cache: what an administrator looks at is what is stored."""
+    """Every flag with its effective value (the row, else the default), who last set it, the flags it
+    requires and whether it is in effect. Read from the database, not the cache: what an administrator looks at is what is stored."""
     rows = {row.name: row for row in session.exec(select(SystemFeatureFlag)).all()}
     emails = {
         user.id: user.email
@@ -199,16 +213,19 @@ def list_flags(session: Session) -> list[FlagState]:
             select(User).where(User.id.in_([row.updated_by for row in rows.values() if row.updated_by]))  # type: ignore[attr-defined]
         ).all()
     }
+    values = {name: default_value(name) if name not in rows else bool(rows[name].value) for name in FLAG_DEFAULTS}
     states = []
     for name in FLAG_DEFAULTS:
         row = rows.get(name)
         states.append(
             FlagState(
                 name=name,
-                value=default_value(name) if row is None else bool(row.value),
+                value=values[name],
                 description=FLAG_DESCRIPTIONS[name],
                 updated_at=None if row is None else row.updated_at,
                 updated_by=None if row is None or row.updated_by is None else emails.get(row.updated_by),
+                requires=FLAG_REQUIRES.get(name, ()),
+                in_effect=in_effect(name, values),
             )
         )
     return states

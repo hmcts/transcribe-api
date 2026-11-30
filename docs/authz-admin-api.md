@@ -230,15 +230,20 @@ A send that fails is logged with the exception's type only. Seeding the key in K
 ## Feature flags
 
 `GET /api/admin/feature-flags` and `PUT /api/admin/feature-flags/{name}` body `{"value": true|false}` (`feature_flags.manage`: acting as SystemAdministrator
-only). Both answer `{"flags": [{name, value, description, updated_at, updated_by}]}`; `updated_by` is the email of whoever set it
-last (null while it has its default, which comes from configuration: `DICTATION_ENABLED`). The flags are `dictation_enabled`, and, from DIAAT-408, `async_upload_preparation` and
+only). Both answer `{"flags": [{name, value, description, updated_at, updated_by, requires, in_effect}]}`; `updated_by` is the email of whoever set it
+last (null while it has its default, which comes from configuration: `DICTATION_ENABLED`). `requires` (DIAAT-433) lists the flags that must also be on
+for this one to do anything (empty for most; `long_recordings_enabled` requires `async_upload_preparation`), and `in_effect` is true when the flag is on
+and so is every flag it requires: a flag can be on and not in effect. The PUT does not refuse such a combination. The flags are `dictation_enabled`, and, from DIAAT-408, `async_upload_preparation` and
 `long_recordings_enabled` (both off by default; defaults `ASYNC_UPLOAD_PREPARATION`, `LONG_RECORDINGS_ENABLED`; see [long-recordings.md](long-recordings.md)), and, from DIAAT-428,
 `multi_day_hearings` (off by default; `MULTI_DAY_HEARINGS`). 404 `flag_not_found`;
 a value that is not a JSON boolean is 422. Audited as `feature_flag.changed` with `flag`, `from`, `to` and `acted_as`.
 
 ```json
 {"flags": [{"name": "dictation_enabled", "value": false, "description": "Whether dictation (…) is switched on for every user.",
-            "updated_at": "2026-11-09T21:27:30Z", "updated_by": "sysadmin@localhost.test"}]}
+            "updated_at": "2026-11-09T21:27:30Z", "updated_by": "sysadmin@localhost.test", "requires": [], "in_effect": false},
+           {"name": "long_recordings_enabled", "value": true, "description": "Accept recordings longer than 4 hours, (…)",
+            "updated_at": "2026-11-09T21:28:02Z", "updated_by": "sysadmin@localhost.test",
+            "requires": ["async_upload_preparation"], "in_effect": false}]}
 ```
 
 `GET /api/flags` (any signed-in user, no context needed) then answers `{"dictation_enabled": false, "max_recording_seconds": 14400}` at once (`max_recording_seconds` is the

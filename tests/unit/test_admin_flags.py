@@ -62,8 +62,9 @@ def test_the_list_has_the_contracts_shape_and_the_default_when_nothing_is_stored
     body = response.json()
     assert set(body) == {"flags"} and [f["name"] for f in body["flags"]] == ALL_FLAGS
     dictation = flag(body)
-    assert set(dictation) == {"name", "value", "description", "updated_at", "updated_by"}
+    assert set(dictation) == {"name", "value", "description", "updated_at", "updated_by", "requires", "in_effect"}
     assert dictation["value"] is True and dictation["description"]
+    assert dictation["requires"] == [] and dictation["in_effect"] is True
     assert dictation["updated_at"] is None and dictation["updated_by"] is None
 
 
@@ -101,6 +102,56 @@ def test_the_two_recording_flags_together_raise_the_recording_limit_at_once(worl
         "async_upload_preparation",
         "long_recordings_enabled",
     ]
+
+
+def test_a_flag_with_no_requirements_is_in_effect_exactly_when_it_is_on(world, cast):
+    assert flag(cast.sysadmin.get("/api/admin/feature-flags").json())["in_effect"] is True
+    off = flag(cast.sysadmin.put("/api/admin/feature-flags/dictation_enabled", json={"value": False}).json())
+    assert off["requires"] == [] and off["value"] is False and off["in_effect"] is False
+
+
+@pytest.mark.parametrize(
+    ("long_on", "async_on", "long_in_effect"),
+    [(False, False, False), (True, False, False), (False, True, False), (True, True, True)],
+)
+def test_long_recordings_is_in_effect_only_with_async_preparation_on(world, cast, long_on, async_on, long_in_effect):
+    """DIAAT-433: the list says long_recordings_enabled needs async_upload_preparation, and whether it has an effect.
+    Setting it on alone is still allowed."""
+    cast.sysadmin.put("/api/admin/feature-flags/long_recordings_enabled", json={"value": long_on})
+    response = cast.sysadmin.put("/api/admin/feature-flags/async_upload_preparation", json={"value": async_on})
+
+    assert response.status_code == 200
+    long, prep = flag(response.json(), "long_recordings_enabled"), flag(response.json(), "async_upload_preparation")
+    assert long["value"] is long_on and long["requires"] == ["async_upload_preparation"]
+    assert long["in_effect"] is long_in_effect
+    assert prep["requires"] == [] and prep["in_effect"] is async_on
+    assert cast.sysadmin.get("/api/admin/feature-flags").json() == response.json()
+
+
+@pytest.mark.parametrize(
+    ("values", "expected"),
+    [
+        ({"long_recordings_enabled": False, "async_upload_preparation": False}, False),
+        ({"long_recordings_enabled": True, "async_upload_preparation": False}, False),
+        ({"long_recordings_enabled": False, "async_upload_preparation": True}, False),
+        ({"long_recordings_enabled": True, "async_upload_preparation": True}, True),
+    ],
+)
+def test_in_effect_needs_the_flag_and_every_flag_it_requires(values, expected):
+    assert feature_flags.FLAG_REQUIRES["long_recordings_enabled"] == ("async_upload_preparation",)
+    assert feature_flags.in_effect("long_recordings_enabled", values) is expected
+
+
+@pytest.mark.parametrize("value", [True, False])
+def test_in_effect_of_a_flag_with_no_requirements_is_its_value(value):
+    assert "dictation_enabled" not in feature_flags.FLAG_REQUIRES
+    assert feature_flags.in_effect("dictation_enabled", {"dictation_enabled": value}) is value
+
+
+def test_every_required_flag_is_a_flag():
+    for name, required in feature_flags.FLAG_REQUIRES.items():
+        assert name in feature_flags.FLAG_DEFAULTS and set(required) <= set(feature_flags.FLAG_DEFAULTS)
+        assert name not in required
 
 
 # --- setting ---------------------------------------------------------------------------------------------
