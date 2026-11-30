@@ -37,6 +37,7 @@ from transcribe_api.stt.job_telemetry import (
     METRIC_JOBS_FINISHED,
     METRIC_JOBS_RUNNING,
     METRIC_JOBS_STUCK,
+    METRIC_JOBS_STUCK_BY_JURISDICTION,
     METRIC_JOBS_WAITING,
     METRIC_OLDEST_WAITING_AGE,
     METRIC_QUEUE_DEPTH,
@@ -118,6 +119,30 @@ def test_gauges_show_waiting_running_and_oldest_waiting_job(tel, engine):
     assert 2 * 3600 <= _value(tel, METRIC_OLDEST_WAITING_AGE) < 2 * 3600 + 60
     assert _value(tel, METRIC_JOBS_STUCK, **{"job.state": "waiting"}) == 1
     assert _value(tel, METRIC_JOBS_STUCK, **{"job.state": "running"}) == 1
+
+
+def test_stuck_jobs_are_also_counted_per_jurisdiction(tel, engine, monkeypatch):
+    """DIAAT-205: for the stuck-jobs alert split by jurisdiction; the state totals are unchanged."""
+    from transcribe_api.domain import jurisdictions
+
+    et_id = uuid4()
+    monkeypatch.setattr(jurisdictions, "jurisdiction_code_for_id", lambda jid: "ET" if jid == et_id else None)
+    _add(engine, JobStatus.PENDING, timedelta(hours=2), jurisdiction_id=et_id)
+    _add(engine, JobStatus.PENDING, timedelta(hours=3), jurisdiction_id=et_id)
+    _add(engine, JobStatus.SUBMITTED, timedelta(minutes=5), jurisdiction_id=et_id)  # not stuck
+    _add(engine, JobStatus.RUNNING, timedelta(hours=9))  # no jurisdiction recorded
+    _add(engine, JobStatus.RUNNING, timedelta(hours=8), jurisdiction_id=uuid4())  # code unknown: same series
+    JobStateGauges(lambda: Session(engine)).register(get_meter())
+
+    by_jurisdiction = {
+        tuple(sorted(p["attributes"].items())): p["value"] for p in tel.metric_points(METRIC_JOBS_STUCK_BY_JURISDICTION)
+    }
+    assert by_jurisdiction == {
+        ((c.JURISDICTION, "ET"), ("job.state", "waiting")): 2,
+        (("job.state", "running"),): 2,
+    }
+    assert _value(tel, METRIC_JOBS_STUCK, **{"job.state": "waiting"}) == 2
+    assert _value(tel, METRIC_JOBS_STUCK, **{"job.state": "running"}) == 2
 
 
 def test_oldest_waiting_age_is_zero_with_nothing_waiting(tel, engine):

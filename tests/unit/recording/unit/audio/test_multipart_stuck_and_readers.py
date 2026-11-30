@@ -47,7 +47,7 @@ def tel():
         yield capture
 
 
-def _running(engine, *, hours_ago: float, part_hours: list[float] | None = None):
+def _running(engine, *, hours_ago: float, part_hours: list[float] | None = None, jurisdiction_id=None):
     """A RUNNING job that started processing ``hours_ago`` hours before NOW, in parts of the given lengths."""
     started = NOW - timedelta(hours=hours_ago)
     job = add_job(
@@ -57,6 +57,7 @@ def _running(engine, *, hours_ago: float, part_hours: list[float] | None = None)
         processing_started_datetime=started,
         batch_job_id=None if part_hours else "single",
         source_blob_path="incoming/x.wav" if part_hours else None,
+        jurisdiction_id=jurisdiction_id,
     )
     if part_hours:
         offset = 0.0
@@ -130,6 +131,18 @@ def test_a_single_file_job_is_judged_by_the_fixed_threshold_exactly_as_before(en
             )
         }
     assert claimed == {seven_hours.id, in_parts_five.id} and five_hours.id not in claimed
+
+
+def test_stuck_jobs_are_counted_per_jurisdiction_a_job_in_parts_once(engine):
+    """DIAAT-205: the stuck counts per jurisdiction add up to the totals, a job in parts once."""
+    et_id = uuid4()
+    _running(engine, hours_ago=7.0, jurisdiction_id=et_id)  # single file, over 6 h
+    _running(engine, hours_ago=5.0, part_hours=[1.0, 1.0], jurisdiction_id=et_id)  # in parts, stuck
+    _running(engine, hours_ago=7.0)  # no jurisdiction recorded
+
+    counts = _counts(engine)
+    assert counts.stuck_running == 3
+    assert set(counts.stuck_by_jurisdiction) == {("running", et_id, 2), ("running", None, 1)}
 
 
 def test_a_job_in_parts_with_long_parts_is_not_stuck_by_the_single_file_threshold(engine):

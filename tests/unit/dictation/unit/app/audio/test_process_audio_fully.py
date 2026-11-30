@@ -372,6 +372,34 @@ class TestTerminalOutcome:
             assert self._finished(telemetry) == expected
 
     @pytest.mark.asyncio
+    async def test_the_job_is_in_the_jurisdiction_its_transcription_was_made_in(self, monkeypatch):
+        """DIAAT-205: the poller has no request, so the jurisdiction comes from the row."""
+        from hmcts_otel import conventions as c
+        from hmcts_otel.testing import capture_telemetry
+
+        self._saved(monkeypatch, self.TID)
+        monkeypatch.setattr("transcribe_api.stt.pipeline.jurisdiction_code_for_id", lambda _id: "ET")
+        with capture_telemetry() as telemetry:
+            await self._run(self.TID)
+            assert {e[c.JURISDICTION] for e in telemetry.events() if e.get(c.JOURNEY_ID) == self.TID} == {"ET"}
+
+    @pytest.mark.asyncio
+    async def test_a_cancellation_during_the_jurisdiction_lookup_still_ends_the_job(self, monkeypatch):
+        import asyncio
+
+        from hmcts_otel.testing import capture_telemetry
+
+        def cancelled(_id):
+            raise asyncio.CancelledError
+
+        self._saved(monkeypatch, self.TID)
+        monkeypatch.setattr("transcribe_api.stt.pipeline.jurisdiction_code_for_id", cancelled)
+        with capture_telemetry() as telemetry:
+            with pytest.raises(asyncio.CancelledError):
+                await self._run(self.TID)
+            assert self._finished(telemetry) == ("cancelled", "job.cancelled")
+
+    @pytest.mark.asyncio
     async def test_record_save_failure_still_ends_the_journey(self, monkeypatch):
         from hmcts_otel.testing import capture_telemetry
 

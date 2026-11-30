@@ -468,6 +468,21 @@ def test_no_terminal_path_is_a_queue_failure_but_stuck_waiting_jobs_are(tel):
 # Throttling --------------------------------------------------------------------------------
 
 
+async def test_speech_call_failures_are_counted_in_the_jobs_jurisdiction(tel, monkeypatch, no_backoff):
+    """DIAAT-205: for the Speech alerts split by jurisdiction (the job's, from its journey)."""
+
+    async def get(self, url, **_kwargs):
+        return _response(429, url=url, json={"error": {"code": "TooManyRequests"}})
+
+    monkeypatch.setattr(httpx.AsyncClient, "get", get)
+    with patch(f"{BASE}.get_batch_job_status", new=get_batch_job_status):
+        await _service()._process_job(_pending(jurisdiction="ET"))
+
+    (failures,) = _points(tel, METRIC_SPEECH_CALL_FAILURES)
+    assert failures["attributes"][c.JURISDICTION] == "ET"
+    assert failures["attributes"][c.ERROR_CODE] == "speech.throttled"
+
+
 async def test_throttled_status_calls_are_recorded_with_retry_after(tel, monkeypatch, no_backoff):
     calls = 0
 

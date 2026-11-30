@@ -83,6 +83,10 @@ METRIC_JOBS_RUNNING = "transcription.jobs.running"
 METRIC_QUEUE_DEPTH = "transcription.jobs.queue_depth"
 METRIC_OLDEST_WAITING_AGE = "transcription.jobs.oldest_waiting_age"
 METRIC_JOBS_STUCK = "transcription.jobs.stuck"
+# DIAAT-205: the same, per jurisdiction (hmcts.jurisdiction; none when the job has none), for the
+# alert split by jurisdiction. A gauge of its own: the one above is summed across states by the
+# queue panels, which take the max across replicas, and an extra dimension would break that.
+METRIC_JOBS_STUCK_BY_JURISDICTION = "transcription.jobs.stuck_by_jurisdiction"
 # DIAAT-277: seconds since the polling loop last completed a poll (its heartbeat).
 METRIC_POLLER_LAST_SUCCESS_AGE = "transcription.poller.last_success_age"
 # DIAAT-282: running jobs / SPEECH_CONCURRENT_JOBS_LIMIT, only when the limit is set.
@@ -751,6 +755,19 @@ def report_stuck_jobs(session: Session, now: datetime | None = None) -> int:
 # Queue gauges ---------------------------------------------------------------------------
 
 
+def _stuck_observations(counts: JobStateCounts) -> list[Observation]:
+    """Observed in the exporter's thread, so the codes may be looked up (once a process each). Added
+    up by code: jobs with no jurisdiction and jobs whose code is unknown are one series."""
+    by_code: dict[tuple[str, str | None], int] = {}
+    for state, jurisdiction_id, count in counts.stuck_by_jurisdiction:
+        key = (state, jurisdictions.jurisdiction_code_for_id(jurisdiction_id))
+        by_code[key] = by_code.get(key, 0) + count
+    return [
+        Observation(count, {ATTR_JOB_STATE: state} if code is None else {ATTR_JOB_STATE: state, c.JURISDICTION: code})
+        for (state, code), count in by_code.items()
+    ]
+
+
 class JobStateGauges:
     """Observable gauges of the job "queue", computed from the transcription_job table.
 
@@ -840,6 +857,12 @@ class JobStateGauges:
             ],
             unit="{job}",
             description="Jobs waiting or running longer than their stuck threshold",
+        )
+        meter.create_observable_gauge(
+            METRIC_JOBS_STUCK_BY_JURISDICTION,
+            callbacks=[self._observations(_stuck_observations)],
+            unit="{job}",
+            description="Stuck jobs per state and jurisdiction (only those with stuck jobs)",
         )
         limit = get_settings().SPEECH_CONCURRENT_JOBS_LIMIT
         if limit:
