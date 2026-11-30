@@ -1,4 +1,4 @@
-"""Dictation storage and mock Speech in PR previews (Azurite, SPEECH_BACKEND=mock)."""
+"""Dictation storage in PR previews (Azurite), and dictation uploads transcribed by the Speech stub."""
 
 from unittest.mock import AsyncMock, MagicMock, patch
 from urllib.parse import parse_qs, urlsplit
@@ -122,60 +122,35 @@ class TestSasUrlsWithConnectionString:
         assert "rscd" not in _query(url)
 
 
-@pytest.mark.asyncio
-class TestMockSpeech:
-    async def test_mock_backend_returns_a_transcript_without_calling_azure(self, tmp_path):
-        from transcribe_api.stt.fast_client import transcribe_audio_with_azure
+async def test_uploaded_audio_is_downloaded_transcribed_and_its_copy_removed(tmp_path, speech_stub, monkeypatch):
+    from tests.unit.speech_stubs import silent_wav
+    from transcribe_api.stt import fast_client
 
-        audio = tmp_path / "a.mp3"
-        audio.write_bytes(b"audio")
-        settings = MagicMock(SPEECH_BACKEND="mock", AZURE_SPEECH_ENDPOINT="")
-        with (
-            patch("transcribe_api.stt.fast_client.get_settings", return_value=settings),
-            patch("httpx.AsyncClient") as http_client,
-        ):
-            entries = await transcribe_audio_with_azure(audio)
+    audio = tmp_path / "a.wav"
+    audio.write_bytes(silent_wav())
+    download = AsyncMock(return_value=audio)
+    monkeypatch.setattr(fast_client, "download_audio_blob_with_retry", download)
 
-        http_client.assert_not_called()
-        assert [e.speaker for e in entries] == ["1", "2"]
-        assert all(e.text for e in entries)
+    entries = await fast_client.transcribe_audio(BLOB)
 
-    async def test_uploaded_audio_is_downloaded_and_gets_the_mock_transcript(self, tmp_path):
-        from transcribe_api.stt import fast_client
-
-        audio = tmp_path / "a.mp3"
-        audio.write_bytes(b"audio")
-        settings = MagicMock(SPEECH_BACKEND="mock", AZURE_SPEECH_ENDPOINT="")
-        with (
-            patch.object(fast_client, "get_settings", return_value=settings),
-            patch.object(fast_client, "download_audio_blob_with_retry", AsyncMock(return_value=audio)) as download,
-        ):
-            first = await fast_client.transcribe_audio(BLOB)
-            first[0].text = "changed"
-            second = await fast_client.transcribe_audio(BLOB)
-
-        download.assert_awaited_with(BLOB)
-        assert second[0].text != "changed"
-        assert not audio.exists()  # the downloaded copy is cleaned up
+    download.assert_awaited_with(BLOB)
+    assert [e.speaker for e in entries] == ["1", "2"]
+    assert not audio.exists()  # the downloaded copy is cleaned up
 
 
 def test_dictation_settings_read_the_preview_variables(monkeypatch):
     from transcribe_api.runtime.settings_dictation import ProductionSettings
 
     monkeypatch.setenv("AZURE_STORAGE_CONNECTION_STRING", AZURITE)
-    monkeypatch.setenv("SPEECH_BACKEND", "mock")
     settings = ProductionSettings(ENVIRONMENT="preview")
 
     assert settings.AZURE_STORAGE_CONNECTION_STRING == AZURITE
-    assert settings.SPEECH_BACKEND == "mock"
 
 
-def test_dictation_settings_default_to_managed_identity_and_azure_speech(monkeypatch):
+def test_dictation_settings_default_to_managed_identity(monkeypatch):
     from transcribe_api.runtime.settings_dictation import ProductionSettings
 
     monkeypatch.delenv("AZURE_STORAGE_CONNECTION_STRING", raising=False)
-    monkeypatch.delenv("SPEECH_BACKEND", raising=False)
     settings = ProductionSettings(ENVIRONMENT="aat")
 
     assert settings.AZURE_STORAGE_CONNECTION_STRING is None
-    assert settings.SPEECH_BACKEND == "azure"

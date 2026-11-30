@@ -4,8 +4,7 @@ from __future__ import annotations
 
 import math
 import re
-from datetime import UTC, datetime
-from uuid import UUID, uuid4
+from uuid import UUID
 
 import httpx
 from tenacity import retry, retry_if_exception_type, stop_after_attempt, wait_exponential
@@ -22,108 +21,6 @@ from transcribe_api.stt.job_telemetry import record_speech_retry, response_error
 from transcribe_api.stt.speech_auth import speech_auth_headers
 from transcribe_api.stt.speech_telemetry import SPEECH_API_VERSION, speech_call
 
-# A fixed transcript for SPEECH_BACKEND=mock (see settings_recording.py). Two
-# speakers, word-level timing and a low-confidence word so the review UI's
-# highlighting has something to show — not a transcription of anything real.
-_MOCK_DIALOGUE_ENTRIES: list[DialogueEntry] = [
-    DialogueEntry(
-        speaker="1",
-        text="Good morning, this is a locally generated test transcript.",
-        start_time=0.0,
-        end_time=3.2,
-        confidence=0.95,
-        words=[
-            WordInfo(text="Good", start_time=0.0, end_time=0.3, confidence=0.98),
-            WordInfo(text="morning,", start_time=0.3, end_time=0.7, confidence=0.97),
-            WordInfo(text="this", start_time=0.7, end_time=0.9, confidence=0.96),
-            WordInfo(text="is", start_time=0.9, end_time=1.0, confidence=0.96),
-            WordInfo(text="a", start_time=1.0, end_time=1.1, confidence=0.95),
-            WordInfo(text="locally", start_time=1.1, end_time=1.6, confidence=0.6),
-            WordInfo(text="generated", start_time=1.6, end_time=2.2, confidence=0.94),
-            WordInfo(text="test", start_time=2.2, end_time=2.6, confidence=0.95),
-            WordInfo(text="transcript.", start_time=2.6, end_time=3.2, confidence=0.93),
-        ],
-        alternatives=[
-            PhraseAlternatives(
-                start_word_index=0,
-                end_word_index=8,
-                candidates=[
-                    NBestCandidate(
-                        text="Good morning, this is a locally generated test transcript.",
-                        confidence=0.95,
-                        lexical="good morning this is a locally generated test transcript",
-                    )
-                ],
-            )
-        ],
-    ),
-    DialogueEntry(
-        speaker="2",
-        text="No real audio was sent to Azure Speech for this job.",
-        start_time=3.5,
-        end_time=6.4,
-        confidence=0.92,
-        words=[
-            WordInfo(text="No", start_time=3.5, end_time=3.7, confidence=0.97),
-            WordInfo(text="real", start_time=3.7, end_time=3.9, confidence=0.96),
-            WordInfo(text="audio", start_time=3.9, end_time=4.3, confidence=0.95),
-            WordInfo(text="was", start_time=4.3, end_time=4.5, confidence=0.95),
-            WordInfo(text="sent", start_time=4.5, end_time=4.8, confidence=0.94),
-            WordInfo(text="to", start_time=4.8, end_time=4.9, confidence=0.95),
-            WordInfo(text="Azure", start_time=4.9, end_time=5.3, confidence=0.9),
-            WordInfo(text="Speech", start_time=5.3, end_time=5.7, confidence=0.9),
-            WordInfo(text="for", start_time=5.7, end_time=5.9, confidence=0.93),
-            WordInfo(text="this", start_time=5.9, end_time=6.1, confidence=0.94),
-            WordInfo(text="job.", start_time=6.1, end_time=6.4, confidence=0.93),
-        ],
-        alternatives=[
-            PhraseAlternatives(
-                start_word_index=0,
-                end_word_index=10,
-                candidates=[
-                    NBestCandidate(
-                        text="No real audio was sent to Azure Speech for this job.",
-                        confidence=0.92,
-                        lexical="no real audio was sent to azure speech for this job",
-                    )
-                ],
-            )
-        ],
-    ),
-]
-
-
-# DIAAT-408: the mock transcript of part N of a recording in parts: its own words and times, so a
-# merged transcript shows which part each entry came from and where it starts. Times are the part's
-# own (from 0), as Azure's are.
-def _mock_part_entries(part: int) -> list[DialogueEntry]:
-    def entry(speaker: str, words: list[str], start: float) -> DialogueEntry:
-        timed = [
-            WordInfo(text=w, start_time=start + i * 0.5, end_time=start + i * 0.5 + 0.4, confidence=0.9)
-            for i, w in enumerate(words)
-        ]
-        return DialogueEntry(
-            speaker=speaker,
-            text=" ".join(words),
-            start_time=timed[0].start_time,
-            end_time=timed[-1].end_time,
-            confidence=0.9,
-            words=timed,
-        )
-
-    return [
-        entry("1", ["Part", str(part), "opens", "with", "speaker", "one."], 0.0),
-        entry("2", ["Part", str(part), "answers", "with", "speaker", "two."], 4.0),
-    ]
-
-
-# Prefix for job URLs submit_batch_job returns under SPEECH_BACKEND=mock.
-# get_batch_job_status/get_batch_results/delete_batch_job check for it before
-# short-circuiting: SPEECH_BACKEND=mock alone isn't enough, because flipping
-# it on a database that already has real, pending Azure jobs (a non-mock
-# job_url) would otherwise unconditionally mark them Succeeded with the
-# canned transcript on the next poll, without ever consulting Azure.
-_MOCK_JOB_URL_PREFIX = "mock://batch-jobs/"
 _TICKS_PER_SECOND: int = 10_000_000
 # Azure documents the ceiling on `diarization.speakers.maxCount` as "must be
 # less than 36 and more or equal to the minCount property", so 35 is the
@@ -187,7 +84,7 @@ def _invalid_results(job_url: str, exc: BaseException) -> BatchResultsInvalidErr
 
 
 async def _auth_headers() -> dict[str, str]:
-    # Workload identity bearer token; the key header only for local dev.
+    # Workload identity bearer token; a key header only where AZURE_SPEECH_KEY is set (local development, PR previews).
     return await speech_auth_headers(get_settings().AZURE_SPEECH_KEY)
 
 
@@ -213,12 +110,6 @@ async def submit_batch_job(
     Returns the job URL from the Location response header.
     Raises BatchSubmissionError on non-201 response.
     """
-    if get_settings().SPEECH_BACKEND == "mock":
-        # DIAAT-408: a part of a long recording ("batch-{job}-part-{n}") gets a job of its own whose
-        # transcript says which part it is (get_batch_results).
-        part = re.search(r"-part-(\d+)$", display_name)
-        return f"{_MOCK_JOB_URL_PREFIX}{uuid4()}" + (f"-part-{part.group(1)}" if part else "")
-
     payload: dict = {
         "contentUrls": [audio_sas_url],
         "locale": locale,
@@ -296,10 +187,6 @@ async def check_speech_available(timeout_s: float) -> None:
 @_RETRY_POLICY
 async def get_batch_job_status(job_url: str) -> dict:
     """Return the full Azure batch job status JSON."""
-    if get_settings().SPEECH_BACKEND == "mock" and job_url.startswith(_MOCK_JOB_URL_PREFIX):
-        now = datetime.now(UTC).isoformat()
-        return {"status": "Succeeded", "createdDateTime": now, "lastActionDateTime": now}
-
     headers = await _auth_headers()
     with speech_call("speech.status") as call:
         async with httpx.AsyncClient(timeout=_HTTP_TIMEOUT) as client:
@@ -408,12 +295,6 @@ async def get_batch_results(
     OBS-5: the result also carries the audio duration Azure reported (a list, so
     callers that only read the entries are unchanged).
     """
-    if get_settings().SPEECH_BACKEND == "mock" and job_url.startswith(_MOCK_JOB_URL_PREFIX):
-        part = re.search(r"-part-(\d+)$", job_url)
-        if part:
-            return BatchResults(_mock_part_entries(int(part.group(1))), None)
-        return BatchResults(list(_MOCK_DIALOGUE_ENTRIES), None)  # no Azure duration to report
-
     headers = await _auth_headers()
     async with httpx.AsyncClient(timeout=_HTTP_TIMEOUT) as client:
         with speech_call("speech.results") as call:
@@ -525,9 +406,6 @@ def _parse_results(result_data: dict) -> list[DialogueEntry]:
 @_RETRY_POLICY
 async def delete_batch_job(job_url: str) -> None:
     """Delete a completed batch job from Azure. Non-fatal on HTTP 404."""
-    if get_settings().SPEECH_BACKEND == "mock" and job_url.startswith(_MOCK_JOB_URL_PREFIX):
-        return
-
     headers = await _auth_headers()
     with speech_call("speech.delete", ok_statuses=(404,)) as call:
         async with httpx.AsyncClient(timeout=_HTTP_TIMEOUT) as client:
