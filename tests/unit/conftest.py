@@ -343,6 +343,40 @@ def speech_workload_identity(monkeypatch: pytest.MonkeyPatch):
     speech_auth._credential.cache_clear()
 
 
+@pytest.fixture
+def speech_stub(monkeypatch: pytest.MonkeyPatch):
+    """Azure Speech as the Speech stub in the test process (tests/unit/speech_stubs.py), for unit and functional
+    tests. Returns the stub's app: its jobs are ``app.state.jobs``."""
+    from tests.unit.speech_stubs import install_speech_stub
+
+    return install_speech_stub(monkeypatch)
+
+
+@pytest.fixture(scope="session")
+def speech_stub_endpoint():
+    """The Speech stub serving HTTP on localhost for the session. Its jobs finish as soon as they are made."""
+    from tests.unit.speech_stubs import SpeechStubServer
+
+    server = SpeechStubServer(running_polls=0)
+    yield server.start()
+    server.stop()
+
+
+@pytest.fixture
+def speech_stub_server(speech_stub_endpoint: str, monkeypatch: pytest.MonkeyPatch) -> str:
+    """Azure Speech as the Speech stub over HTTP on localhost, for integration tests (marked speech_stub)."""
+    from tests.unit.speech_stubs import point_speech_at
+
+    point_speech_at(monkeypatch, speech_stub_endpoint)
+    return speech_stub_endpoint
+
+
+def pytest_collection_modifyitems(config, items):
+    for item in items:
+        if "speech_stub_server" in getattr(item, "fixturenames", ()):
+            item.add_marker(pytest.mark.speech_stub)
+
+
 def pytest_sessionstart(session):
     """DIAAT-287: no evidence from an earlier run is ever archived as this run's."""
     from tests.unit import telemetry_scan
