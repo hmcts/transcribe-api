@@ -48,9 +48,25 @@ jobs:
         run: uv sync --locked
 
       - name: Run unit tests
+        env:
+          COVERAGE_FILE: .coverage.unit
         run: |
           set -o pipefail
-          uv run --no-sync pytest tests/unit -rs --no-cov | tee pytest.log
+          uv run --no-sync pytest tests/unit -rs --cov-report=xml:coverage-unit.xml --cov-fail-under=90 | tee pytest.log
+
+      - name: Report unit coverage
+        if: ${{ !cancelled() }}
+        run: |
+          total="$(uv run --no-sync coverage report --data-file=.coverage.unit --format=total --precision=2)"
+          echo "Unit line coverage of transcribe_api: ${total}% (the gate is 90%)" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Keep the unit coverage report
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: coverage-unit
+          path: coverage-unit.xml
+          if-no-files-found: ignore
 
       - name: Fail if any Postgres test was skipped
         run: |

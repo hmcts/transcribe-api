@@ -180,6 +180,10 @@ this history yet; moving them over needs a schema comparison and
 .venv/bin/python -m pytest tests -q
 ```
 
+The "Postgres tests" GitHub Actions job runs `tests/unit` with Postgres and Azurite and fails when line coverage of
+`transcribe_api` is below 90% (DIAAT-409). The job summary shows the figure, and `coverage-unit.xml` is kept with the
+run. Jenkins measures the same suite without Postgres, for Sonar.
+
 Tests can use the Speech stub as Azure Speech (`tests/unit/speech_stubs.py`): the `speech_stub` fixture runs it
 in the test process, and `speech_stub_server` serves it over HTTP on localhost (those tests are marked
 `speech_stub`). `tests/unit/test_speech_contract.py` also runs on real Azure Speech when
