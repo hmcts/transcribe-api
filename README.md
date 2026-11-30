@@ -63,8 +63,8 @@ Every PR build deploys the API to the CFT preview cluster at `https://transcribe
 - Keeping it: CNP uninstalls the release at the end of each build. Add the GitHub label `enable_keep_helm` to keep it running after the build. Labels are read when the build starts, so rebuild after adding one.
 - Deleting it: hmcts/cnp-pr-cleanup-aks deletes the release when the PR is closed or merged. Removing the label uninstalls it at the end of the next build.
 - Sign-in: there is none. Previews set `ENVIRONMENT=preview` and `AUTH_PREVIEW_USER_ENABLED=true`, so a request without an `Authorization` header is treated as a fixed preview user (`preview-user`) holding `AUTH_PREVIEW_USER_ROLES`, still checked against `AUTH_ACCESS_ROLES`. A request that sends a token is verified as usual. The API refuses to start with the flag on in any other environment. See `domain/auth/token_auth.py`.
-- Data is throwaway: Postgres and Azurite run in the release, and Speech is mocked (`SPEECH_BACKEND=mock`). The preview cluster shuts down every night, which wipes both. Azurite is also recreated on every push, so blobs go while database rows stay.
-- What works: hearing recordings, transcribed with the mock (a fixed transcript), and dictation uploads (`PUT /api/upload-audio`, picked up by the blob poller, also given a fixed transcript). Storage is Azurite through `AZURE_STORAGE_CONNECTION_STRING`; SAS URLs are signed with Azurite's account key and point at the in-cluster Azurite host, so only server-side flows use them (`DIRECT_SDK_ACCESS` stays off). Minutes and titles need Langfuse and Azure OpenAI, which previews do not have, so those steps fail and the job finishes degraded (`minutes.failed`); the transcript and its Word document are still saved. No email is sent. `POST /api/live-transcription/submission` also works. Live dictation (the browser Speech SDK) is not available: `GET /api/get-speech-token` returns 500 "Azure Speech Services not configured".
+- Data is throwaway: Postgres, Azurite and a Speech stub run in the release. The stub (`charts/transcribe-api/files/speech_stub.py`, deployed by `templates/speech-stub.yaml`) answers the API's Azure Speech calls with fixed transcripts. The preview cluster shuts down every night, which wipes all three. Azurite is also recreated on every push, so blobs go while database rows stay.
+- What works: hearing recordings, transcribed by the stub (a fixed transcript), and dictation uploads (`PUT /api/upload-audio`, picked up by the blob poller, also given a fixed transcript). Storage is Azurite through `AZURE_STORAGE_CONNECTION_STRING`; SAS URLs are signed with Azurite's account key and point at the in-cluster Azurite host, so only server-side flows use them (`DIRECT_SDK_ACCESS` stays off). Minutes and titles need Langfuse and Azure OpenAI, which previews do not have, so those steps fail and the job finishes degraded (`minutes.failed`); the transcript and its Word document are still saved. No email is sent. `POST /api/live-transcription/submission` also works. Live dictation (the browser Speech SDK) is not available: the stub issues no Speech tokens, so `GET /api/get-speech-token` returns 500.
 - Web previews will embed this API (to be added in transcribe-web), using this chart with the same preview settings.
 
 ## Local development
@@ -77,6 +77,7 @@ export DATABASE_CONNECTION_STRING=postgresql://transcribe:transcribe@localhost:5
 .venv/bin/alembic upgrade head
 .venv/bin/python tests/data/seed_local.py   # dev personas and demo recording jobs; safe to run again
 ./run-local.sh                # http://127.0.0.1:8000/docs
+uv run python charts/transcribe-api/files/speech_stub.py   # Azure Speech, in another terminal
 ```
 
 `ENVIRONMENT=local` lets `POST /api/auth/session` sign in as a **dev persona**
@@ -97,6 +98,8 @@ run `python -m transcribe_api.worker` as a separate workload.
 Azure Speech is called with the pod's workload identity (an Entra token for the
 custom-subdomain `AZURE_SPEECH_ENDPOINT`, `stt/speech_auth.py`); set
 `AZURE_SPEECH_KEY` only for local development against a key-enabled account.
+Locally, `.env.example` points `AZURE_SPEECH_ENDPOINT` at the Speech stub on port 5100, which gives every
+recording and dictation upload a fixed transcript and accepts any key.
 
 Uploads are converted with `ffmpeg` and probed with `ffprobe`, which the image
 provides (Dockerfile). Install both to exercise uploads locally; deployed pods
@@ -175,6 +178,11 @@ this history yet; moving them over needs a schema comparison and
 ```bash
 .venv/bin/python -m pytest tests -q
 ```
+
+Tests can use the Speech stub as Azure Speech (`tests/unit/speech_stubs.py`): the `speech_stub` fixture runs it
+in the test process, and `speech_stub_server` serves it over HTTP on localhost (those tests are marked
+`speech_stub`). `tests/unit/test_speech_contract.py` also runs on real Azure Speech when
+`TEST_AZURE_SPEECH_ENDPOINT` and `TEST_AZURE_SPEECH_AUDIO_URL` are set (see the file).
 
 ## Outstanding
 
