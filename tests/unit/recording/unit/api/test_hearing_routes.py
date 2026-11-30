@@ -19,15 +19,16 @@ from sqlalchemy import event
 from sqlmodel import Session
 
 from tests.unit.jurisdiction_fixtures import IAC_JURISDICTION_ID
+from tests.unit.recording.blob_stores import install_memory_blob_storage, installed_memory_blob_storage
 from tests.unit.recording.unit.async_upload_helpers import USER_ID, add_job, new_engine
 from transcribe_api.api.app import create_app
 from transcribe_api.domain.auth.app_token import Context
 from transcribe_api.domain.auth.auth_models_recording import AuthenticatedUser
 from transcribe_api.domain.auth.dependencies_recording import get_current_user
 from transcribe_api.domain.models_recording import Hearing, JobStatus, SpeechBatchJob, TranscriptionJobPart, User
-from transcribe_api.runtime import settings_dictation, settings_recording
+from transcribe_api.runtime import settings_dictation
+from transcribe_api.runtime.blob_recording import AsyncAzureBlobManager
 from transcribe_api.runtime.db_recording import get_session
-from transcribe_api.stt import local_storage
 
 OTHER_USER = UUID("00000000-0000-4000-8000-0000000000b2")
 OTHER_JURISDICTION = UUID("00000000-0000-4000-8000-0000000000c3")
@@ -49,11 +50,8 @@ def multi_day(monkeypatch):
 
 
 @pytest.fixture
-def client(engine, tmp_path, monkeypatch, mocker):
-    monkeypatch.setenv("AUDIO_STORAGE_BACKEND", "local")
-    monkeypatch.setenv("LOCAL_AUDIO_STORAGE_DIR", str(tmp_path / "audio"))
-    monkeypatch.setenv("LOCAL_AUDIO_BASE_URL", "http://api.test")
-    settings_recording.get_settings.cache_clear()
+def client(engine, monkeypatch, mocker):
+    install_memory_blob_storage(monkeypatch)
 
     async def submitted(session, job, *, created=False):
         job.status = JobStatus.SUBMITTED
@@ -429,13 +427,12 @@ def test_deleting_a_day_deletes_its_recording_and_keeps_the_hearing(client, engi
     hearing_id = _hearing(engine)
     day_1 = _day(engine, hearing_id, day=date(2026, 11, 2))
     day_2 = _day(engine, hearing_id, day=date(2026, 11, 3))
-    local_storage.save(b"wav", day_1.audio_blob_path)
+    installed_memory_blob_storage().put(day_1.audio_blob_path, b"wav")
 
     assert client.delete(f"/api/v1/jobs/{day_1.id}").status_code == 204
 
     assert _job(engine, day_1.id) is None and _job(engine, day_2.id) is not None
-    with pytest.raises(FileNotFoundError):
-        local_storage.size(day_1.audio_blob_path)
+    assert day_1.audio_blob_path not in installed_memory_blob_storage()
     with Session(engine) as session:
         assert session.get(Hearing, hearing_id) is not None
     (deleted,) = audit_capture.rows
@@ -477,7 +474,7 @@ def test_deleting_a_hearing_deletes_every_day(client, engine, audit_capture):
     hearing_id = _hearing(engine)
     days = [_day(engine, hearing_id, day=date(2026, 11, d)) for d in (2, 3)]
     for day in days:
-        local_storage.save(b"wav", day.audio_blob_path)
+        installed_memory_blob_storage().put(day.audio_blob_path, b"wav")
 
     assert client.delete(f"/api/v1/hearings/{hearing_id}").status_code == 204
 
@@ -495,14 +492,14 @@ def test_a_day_that_cannot_be_deleted_keeps_it_and_the_hearing_and_the_delete_ca
     hearing_id = _hearing(engine)
     day_1 = _day(engine, hearing_id, day=date(2026, 11, 2))
     day_2 = _day(engine, hearing_id, day=date(2026, 11, 3))
-    real_delete = local_storage.delete
+    real_delete = AsyncAzureBlobManager.delete_blob
 
-    def refuse_day_2(name):
+    async def refuse_day_2(manager, name, *args, **kwargs):
         if name == day_2.audio_blob_path:
             raise OSError("storage down")
-        real_delete(name)
+        return await real_delete(manager, name, *args, **kwargs)
 
-    mocker.patch("transcribe_api.api.routes_recording.local_storage.delete", side_effect=refuse_day_2)
+    mocker.patch.object(AsyncAzureBlobManager, "delete_blob", new=refuse_day_2)
     response = client.delete(f"/api/v1/hearings/{hearing_id}")
 
     assert response.status_code == 502
@@ -512,7 +509,7 @@ def test_a_day_that_cannot_be_deleted_keeps_it_and_the_hearing_and_the_delete_ca
     (failed,) = _rows(audit_capture, "hearing.delete")
     assert failed["outcome"] == "failed"
 
-    mocker.patch("transcribe_api.api.routes_recording.local_storage.delete", side_effect=real_delete)
+    mocker.patch.object(AsyncAzureBlobManager, "delete_blob", new=real_delete)
     assert client.delete(f"/api/v1/hearings/{hearing_id}").status_code == 204
     with Session(engine) as session:
         assert session.get(Hearing, hearing_id) is None
