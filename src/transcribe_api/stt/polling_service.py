@@ -15,12 +15,13 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from urllib.parse import urlparse
 from uuid import UUID
 
-from hmcts_otel import StageHandle, journey, record_event, stage
+from hmcts_otel import StageHandle, record_event, stage
 from hmcts_otel import conventions as c
 from sqlmodel import Session
 
@@ -33,6 +34,7 @@ from transcribe_api.domain.interface_recording import (
     save_job_results,
     update_job_batch_status,
 )
+from transcribe_api.domain.jurisdictions import jurisdiction_code_for_id
 from transcribe_api.domain.models_recording import BatchJobStatus, JobStatus
 from transcribe_api.domain.provenance_recording import TranscriptProvenance, build_provenance
 from transcribe_api.domain.webhook import dispatch
@@ -48,12 +50,11 @@ from transcribe_api.runtime.telemetry import (
     EVENT_JOB_POLL_FAILED,
     EVENT_WEBHOOK_DELIVERED,
     EVENT_WEBHOOK_DELIVERY_FAILED,
-    JOURNEY_JOB,
     STAGE_PERSISTENCE,
     STAGE_POSTPROCESSING,
     STAGE_RESULTS_RETRIEVAL,
     batch_job_id_from_url,
-    upload_id_from_blob,
+    job_journey,
 )
 from transcribe_api.stt import job_telemetry
 from transcribe_api.stt.batch_client import (
@@ -85,6 +86,9 @@ class _PendingJob:
     webhook_secret: str | None = None
     trace_parent: str | None = None
     audio_blob_path: str | None = None
+    # The code of the jurisdiction the recording was uploaded in, for the job's telemetry: looked
+    # up here, where the row is read off the event loop (runtime/telemetry.work_jurisdiction).
+    jurisdiction: str | None = None
     locale: str = "en-GB"
     created_datetime: datetime | None = None
     processing_started_datetime: datetime | None = None
@@ -106,6 +110,7 @@ class _PendingPart:
     batch_job_status: str | None
     job_created_datetime: datetime | None
     audio_blob_path: str | None
+    jurisdiction: str | None  # its job's, as _PendingJob.jurisdiction
 
 
 def _part_failed_message(index: int, count: int) -> str:
@@ -349,6 +354,7 @@ class _PartPolling:
                         batch_job_status=row.batch_job_status,
                         job_created_datetime=job.created_datetime if job else None,
                         audio_blob_path=job.audio_blob_path if job else None,
+                        jurisdiction=jurisdiction_code_for_id(job.jurisdiction_id) if job else None,
                     )
                 )
             return result
@@ -363,6 +369,15 @@ class _PartPolling:
 
     # One part --------------------------------------------------------------------------------
 
+    @contextlib.contextmanager
+    def _poll_failures_reported(self, job_id: UUID) -> Iterator[None]:
+        """Report an exception from the block as _poll_failed does, and carry on polling. Inside the
+        job's journey, so the job.poll_failed event and the error log carry its jurisdiction."""
+        try:
+            yield
+        except Exception as exc:
+            self._poll_failed(job_id, None, exc)
+
     def _poll_failed(self, job_id: UUID, speech_ref: dict | None, exc: BaseException) -> None:
         logger.error("Error polling parts of job %s (%s)", job_id, type(exc).__name__, exc_info=exc)
         code = job_telemetry.failure_code(exc, "speech")
@@ -371,7 +386,7 @@ class _PartPolling:
 
     async def _process_part(self, part: _PendingPart) -> None:
         # DIAAT-276: everything emitted while handling this part carries its job's journey.
-        with journey(JOURNEY_JOB, str(part.job_id), parent_id=upload_id_from_blob(part.audio_blob_path)):
+        with job_journey(part.job_id, part.audio_blob_path, part.jurisdiction):
             speech_ref = {
                 c.DEPENDENCY_REF: batch_job_id_from_url(part.batch_job_url),
                 "job.part_index": part.part_index,
@@ -488,6 +503,7 @@ class _PartPolling:
                 webhook_secret=webhook_secret,
                 trace_parent=row.trace_parent,
                 audio_blob_path=row.audio_blob_path,
+                jurisdiction=jurisdiction_code_for_id(row.jurisdiction_id),
                 locale=row.locale,
                 created_datetime=row.created_datetime,
                 processing_started_datetime=row.processing_started_datetime,
@@ -553,7 +569,9 @@ class _PartPolling:
         if context is None or not rows:
             return
         count = len(rows)
-        with journey(JOURNEY_JOB, str(job_id), parent_id=upload_id_from_blob(context.audio_blob_path)):
+        # A failure is reported inside the job's journey and jurisdiction, not by the caller's handler
+        # (_poll_parts_once), which only sees the reads above fail.
+        with job_journey(job_id, context.audio_blob_path, context.jurisdiction), self._poll_failures_reported(job_id):
             polled_at = datetime.now(UTC)
             with stage(
                 "result_processing", attributes={"job.part_count": count}, link_from=context.trace_parent
@@ -824,6 +842,7 @@ class BatchPollingService(_PartPolling):
                         metadata_=row.metadata_,
                         webhook_secret=webhook_secret,
                         audio_blob_path=row.audio_blob_path,
+                        jurisdiction=jurisdiction_code_for_id(row.jurisdiction_id),
                         locale=row.locale,
                         created_datetime=row.created_datetime,
                         processing_started_datetime=row.processing_started_datetime,
@@ -836,7 +855,7 @@ class BatchPollingService(_PartPolling):
 
     async def _process_job(self, job: _PendingJob) -> None:
         # DIAAT-276: everything emitted while handling this job carries its journey.
-        with journey(JOURNEY_JOB, str(job.id), parent_id=upload_id_from_blob(job.audio_blob_path)):
+        with job_journey(job.id, job.audio_blob_path, job.jurisdiction):
             # The Azure Speech job ID, on every event about this job (DIAAT-282 AC3).
             speech_ref = {c.DEPENDENCY_REF: batch_job_id_from_url(job.batch_job_url)}
             try:

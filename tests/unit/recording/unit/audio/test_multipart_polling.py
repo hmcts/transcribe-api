@@ -298,8 +298,10 @@ async def test_a_worker_that_dies_before_the_transcript_is_saved_leaves_nothing_
     poller = _poller()
     killed = mocker.patch.object(poller, "_complete", side_effect=ConnectionError("worker killed"))
 
-    with pytest.raises(ConnectionError):
-        await poller._assemble(job.id)
+    await poller._assemble(job.id)
+    # Reported in the job's journey (and so its jurisdiction, DIAAT-205), the poll carrying on.
+    (failed,) = tel.events("job.poll_failed")
+    assert failed[c.JOURNEY_ID] == str(job.id) and failed[c.ERROR_CODE]
 
     row = reload_job(engine, job.id)
     assert row.status == JobStatus.SUBMITTED and row.dialogue_entries == [] and row.provenance is None

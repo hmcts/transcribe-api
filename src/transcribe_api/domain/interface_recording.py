@@ -307,6 +307,20 @@ class StuckJob:
     batch_job_id: str | None
     created_datetime: datetime
     processing_started_datetime: datetime | None
+    # The jurisdiction the recording was uploaded in, for the job.stuck event's telemetry.
+    jurisdiction_id: UUID | None = None
+
+
+# The columns of a StuckJob, in its fields' order.
+_STUCK_JOB_COLUMNS = (
+    SpeechBatchJob.id,
+    SpeechBatchJob.status,
+    SpeechBatchJob.audio_blob_path,
+    SpeechBatchJob.batch_job_id,
+    SpeechBatchJob.created_datetime,
+    SpeechBatchJob.processing_started_datetime,
+    SpeechBatchJob.jurisdiction_id,
+)
 
 
 def claim_stuck_jobs(
@@ -324,14 +338,7 @@ def claim_stuck_jobs(
             or_(_stuck_waiting(waiting_cutoff), _stuck_running(running_cutoff)),
         )
         .values(stuck_reported_at=datetime.now(UTC))
-        .returning(
-            SpeechBatchJob.id,
-            SpeechBatchJob.status,
-            SpeechBatchJob.audio_blob_path,
-            SpeechBatchJob.batch_job_id,
-            SpeechBatchJob.created_datetime,
-            SpeechBatchJob.processing_started_datetime,
-        )
+        .returning(*_STUCK_JOB_COLUMNS)
     )
     rows = session.execute(stmt).all()
     session.commit()
@@ -344,14 +351,7 @@ def claim_stuck_jobs(
             sa_update(SpeechBatchJob)
             .where(SpeechBatchJob.id == job.id, col(SpeechBatchJob.stuck_reported_at).is_(None))
             .values(stuck_reported_at=datetime.now(UTC))
-            .returning(
-                SpeechBatchJob.id,
-                SpeechBatchJob.status,
-                SpeechBatchJob.audio_blob_path,
-                SpeechBatchJob.batch_job_id,
-                SpeechBatchJob.created_datetime,
-                SpeechBatchJob.processing_started_datetime,
-            )
+            .returning(*_STUCK_JOB_COLUMNS)
         ).first()
         session.commit()
         if done is not None:
@@ -544,6 +544,8 @@ class FailedPreparation:
     audio_blob_path: str | None
     created_datetime: datetime
     preparation_attempts: int
+    # The jurisdiction the recording was uploaded in, for the job.finished event's telemetry.
+    jurisdiction_id: UUID | None = None
 
 
 def fail_exhausted_preparations(
@@ -563,7 +565,10 @@ def fail_exhausted_preparations(
         .limit(_POLL_BATCH_SIZE)
     ).all()
     seen = [
-        FailedPreparation(row.id, row.audio_blob_path, row.created_datetime, row.preparation_attempts) for row in rows
+        FailedPreparation(
+            row.id, row.audio_blob_path, row.created_datetime, row.preparation_attempts, row.jurisdiction_id
+        )
+        for row in rows
     ]
     return [job for job in seen if mark_preparation_failed(session, job.id, message)]
 

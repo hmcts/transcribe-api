@@ -267,6 +267,21 @@ def test_stuck_job_is_reported_once_on_its_journey(tel, engine):
     tel.assert_no_prohibited_content(FILE_STEM)
 
 
+def test_stuck_job_carries_the_jurisdiction_it_was_uploaded_in(tel, engine, monkeypatch):
+    """DIAAT-205: so the stuck-jobs alert can be split by jurisdiction."""
+    from transcribe_api.domain import jurisdictions
+
+    et_id = uuid4()
+    monkeypatch.setattr(jurisdictions, "jurisdiction_code_for_id", lambda jid: "ET" if jid == et_id else None)
+    _add(engine, JobStatus.SUBMITTED, timedelta(hours=1), jurisdiction_id=et_id)
+
+    with Session(engine) as session:
+        assert job_telemetry.report_stuck_jobs(session) == 1
+
+    (event,) = tel.events("job.stuck")
+    assert event[c.JURISDICTION] == "ET"
+
+
 def test_stuck_threshold_is_configurable(tel, engine, monkeypatch):
     from transcribe_api.runtime.settings_recording import get_settings
 
