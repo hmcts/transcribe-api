@@ -95,12 +95,10 @@ def test_a_global_role_carries_none():
     assert current_jurisdiction() is None
 
 
-@pytest.mark.real_jurisdictions
-def test_a_job_carries_the_jurisdiction_its_row_was_made_in(tel, jurisdiction_db):
-    et = add_jurisdiction(jurisdiction_db, "ET")
+def test_a_job_carries_its_jurisdiction(tel):
     job_id = uuid.uuid4()
 
-    with job_journey(job_id, f"uploads/user/{UPLOAD_ID}-hearing.wav", et.id):
+    with job_journey(job_id, f"uploads/user/{UPLOAD_ID}-hearing.wav", "ET"):
         record_event("job.queued")
 
     (event,) = tel.events("job.queued")
@@ -113,15 +111,10 @@ def test_a_job_carries_the_jurisdiction_its_row_was_made_in(tel, jurisdiction_db
     assert current_jurisdiction() is None
 
 
-@pytest.mark.real_jurisdictions
-def test_a_job_with_no_or_an_unknown_jurisdiction_carries_none(tel, jurisdiction_db):
+def test_a_job_with_no_jurisdiction_carries_none(tel):
     with job_journey(uuid.uuid4(), None, None):
         record_event("job.none")
-    with job_journey(uuid.uuid4(), None, uuid.uuid4()):
-        record_event("job.unknown")
-
     assert c.JURISDICTION not in tel.events("job.none")[0]
-    assert c.JURISDICTION not in tel.events("job.unknown")[0]
 
 
 def test_work_with_no_jurisdiction_of_its_own_keeps_the_one_in_force(tel):
@@ -132,9 +125,11 @@ def test_work_with_no_jurisdiction_of_its_own_keeps_the_one_in_force(tel):
 
 
 @pytest.mark.real_jurisdictions
-def test_the_code_is_looked_up_once(jurisdiction_db, monkeypatch):
+def test_the_code_is_looked_up_by_id_once(jurisdiction_db, monkeypatch):
     et = add_jurisdiction(jurisdiction_db, "ET")
     assert jurisdictions.jurisdiction_code_for_id(et.id) == "ET"
+    assert jurisdictions.jurisdiction_code_for_id(uuid.uuid4()) is None  # no such jurisdiction
+    assert jurisdictions.jurisdiction_code_for_id(None) is None
 
     def unavailable():
         raise AssertionError("looked up again")
@@ -144,27 +139,63 @@ def test_the_code_is_looked_up_once(jurisdiction_db, monkeypatch):
 
 
 @pytest.mark.real_jurisdictions
-def test_a_failed_lookup_gives_no_jurisdiction_and_never_fails_the_work(tel, jurisdiction_db, monkeypatch):
+def test_a_failed_lookup_gives_no_code_and_never_raises(jurisdiction_db, monkeypatch):
     def unavailable():
         raise RuntimeError("database down")
 
     monkeypatch.setattr(jurisdictions, "get_engine", unavailable)
-    with job_journey(uuid.uuid4(), None, uuid.uuid4()):
-        record_event("job.queued")
-    assert c.JURISDICTION not in tel.events("job.queued")[0]
+    assert jurisdictions.jurisdiction_code_for_id(uuid.uuid4()) is None
 
 
-def test_the_pollers_job_records_carry_the_jurisdiction():
+def test_a_claimed_job_carries_its_jurisdictions_code(monkeypatch):
+    """Looked up when the job is claimed (in a thread), not on the event loop."""
     from transcribe_api.domain.models_recording import SpeechBatchJob
-    from transcribe_api.stt.preparation_service import _claimed
+    from transcribe_api.stt import preparation_service
 
     jurisdiction_id = uuid.uuid4()
+    monkeypatch.setattr(
+        preparation_service, "jurisdiction_code_for_id", lambda jid: "ET" if jid == jurisdiction_id else None
+    )
     job = SpeechBatchJob(
         id=uuid.uuid4(),
         source_blob_path="sources/u/x.mp3",
         audio_blob_path=f"uploads/u/{UPLOAD_ID}-x.wav",
         jurisdiction_id=jurisdiction_id,
     )
-    claimed = _claimed(job)
+    claimed = preparation_service._claimed(job)
     assert claimed is not None
-    assert claimed.jurisdiction_id == jurisdiction_id
+    assert claimed.jurisdiction == "ET"
+
+
+def test_a_failed_assembly_is_reported_in_the_jobs_jurisdiction(tel):
+    """The multipart poller reports an assembly failure inside the job's journey, not after it."""
+    from transcribe_api.stt.polling_service import _PartPolling
+
+    job_id = uuid.uuid4()
+    with job_journey(job_id, None, "ET"), _PartPolling()._poll_failures_reported(job_id):
+        raise RuntimeError("transcript not saved")
+
+    (event,) = tel.events("job.poll_failed")
+    assert event[c.JURISDICTION] == "ET"
+    assert event[c.JOURNEY_ID] == str(job_id)
+
+
+def test_a_refused_request_is_in_its_tokens_jurisdiction():
+    """The jurisdiction is set before the context checks, so a refusal (and its logs) carry it."""
+    import asyncio
+
+    from fastapi import HTTPException
+    from starlette.requests import Request
+
+    from transcribe_api.domain.auth.token_auth import build_token_user_dep
+
+    dep = build_token_user_dep(lambda principal: principal)
+    request = Request({"type": "http", "headers": [(b"x-jurisdiction", b"IAC")]})  # a stale tab
+
+    async def call() -> str | None:
+        with pytest.raises(HTTPException) as refused:
+            await dep(request, _principal(uuid.uuid4(), Context("ET", "Judge")))
+        assert refused.value.status_code == 409  # context_changed
+        return current_jurisdiction()
+
+    assert asyncio.run(call()) == "ET"

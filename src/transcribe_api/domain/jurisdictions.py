@@ -295,10 +295,13 @@ def jurisdiction_id_for_code(code: str) -> UUID | None:
 _jurisdiction_codes: dict[UUID, str] = {}
 
 
-def jurisdiction_code_for_id(jurisdiction_id: UUID) -> str | None:
+def jurisdiction_code_for_id(jurisdiction_id: UUID | None) -> str | None:
     """The jurisdiction's code, by ID, for the telemetry of work with no request (a poller's
-    job). Looked up once a process (an ID keeps its code for good); None if there is no such
-    jurisdiction or the lookup fails (telemetry never fails the work)."""
+    job). Looked up once a process (an ID keeps its code for good), so it may query the
+    database: call it where the job's row is read, off the event loop. None for no ID, no
+    such jurisdiction, or a failed lookup (telemetry never fails the work)."""
+    if jurisdiction_id is None:
+        return None
     known = _jurisdiction_codes.get(jurisdiction_id)
     if known is not None:
         return known

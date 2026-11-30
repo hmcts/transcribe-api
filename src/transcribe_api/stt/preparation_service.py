@@ -56,6 +56,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlmodel import Session
 
 from transcribe_api.domain import interface_recording as jobs
+from transcribe_api.domain.jurisdictions import jurisdiction_code_for_id
 from transcribe_api.domain.models_recording import JobStatus, SpeechBatchJob
 from transcribe_api.runtime.db_recording import get_engine
 from transcribe_api.runtime.settings_recording import AZURE_BATCH_FILE_LIMIT_SECONDS, get_settings
@@ -146,8 +147,9 @@ class ClaimedJob:
     audio_blob_path: str
     created_datetime: datetime | None
     trace_parent: str | None
-    # The jurisdiction the recording was uploaded in, for the job's telemetry.
-    jurisdiction_id: UUID | None = None
+    # The code of the jurisdiction the recording was uploaded in, for the job's telemetry: looked up
+    # when the job is claimed, off the event loop (runtime/telemetry.work_jurisdiction).
+    jurisdiction: str | None = None
 
 
 @dataclass(frozen=True)
@@ -171,7 +173,7 @@ def _claimed(job: SpeechBatchJob) -> ClaimedJob | None:
         audio_blob_path=job.audio_blob_path,
         created_datetime=job.created_datetime,
         trace_parent=job.trace_parent,
-        jurisdiction_id=job.jurisdiction_id,
+        jurisdiction=jurisdiction_code_for_id(job.jurisdiction_id),
     )
 
 
@@ -274,8 +276,9 @@ class PreparationService:
                 message=NOT_PREPARED_MESSAGE,
             )
         for job in failed:
-            logger.error("Job %s could not be prepared in %d attempts", job.id, job.preparation_attempts)
-            with job_journey(job.id, job.audio_blob_path, job.jurisdiction_id):
+            # poll_once runs this in a thread, so the code may be looked up here.
+            with job_journey(job.id, job.audio_blob_path, jurisdiction_code_for_id(job.jurisdiction_id)):
+                logger.error("Job %s could not be prepared in %d attempts", job.id, job.preparation_attempts)
                 job_telemetry.record_job_finished("error", CODE_EXHAUSTED, created_at=job.created_datetime)
         return failed
 
@@ -285,7 +288,7 @@ class PreparationService:
         """Prepare one claimed job: convert, store the WAV, submit, tidy up. Never raises (except
         for cancellation): its outcome is the job's state."""
         # DIAAT-276: everything emitted while preparing this job carries its journey.
-        with job_journey(job.id, job.audio_blob_path, job.jurisdiction_id):
+        with job_journey(job.id, job.audio_blob_path, job.jurisdiction):
             heartbeat = asyncio.create_task(self._heartbeat(job.id))
             try:
                 # The temporary files (the original, the WAV, the parts) live until the job is submitted.

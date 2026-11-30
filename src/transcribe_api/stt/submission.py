@@ -83,7 +83,10 @@ def create_job(
 
 
 def _job_journey(job: SpeechBatchJob):
-    return job_journey(job.id, job.audio_blob_path, job.jurisdiction_id)
+    # No jurisdiction of its own: a job is submitted in the request that made it or by the
+    # preparation worker, whose journey has the job's already (and its lookup must not run here,
+    # on the event loop).
+    return job_journey(job.id, job.audio_blob_path, None)
 
 
 async def submit_and_queue_batch_job(

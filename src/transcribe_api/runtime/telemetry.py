@@ -251,27 +251,22 @@ def batch_job_id_from_url(batch_job_url: str | None) -> str | None:
     return batch_job_url.rstrip("/").rsplit("/", 1)[-1] if batch_job_url else None
 
 
-def work_jurisdiction(jurisdiction_id: UUID | None) -> AbstractContextManager[str | None]:
-    """``hmcts.jurisdiction`` for work with no request (a poller's job), from the jurisdiction
-    its row was made in. Unchanged when that is unknown: a row from before jurisdictions, or
-    the lookup failed. A request's work has the request's already (domain/auth/token_auth.py).
-    The code is looked up once a process per jurisdiction."""
-    if jurisdiction_id is not None:
-        from transcribe_api.domain.jurisdictions import jurisdiction_code_for_id
-
-        code = jurisdiction_code_for_id(jurisdiction_id)
-        if code is not None:
-            return jurisdiction(code)
-    return contextlib.nullcontext(current_jurisdiction())
+def work_jurisdiction(code: str | None) -> AbstractContextManager[str | None]:
+    """``hmcts.jurisdiction`` for work with no request (a poller's job), by the code of the
+    jurisdiction its row was made in (``jurisdictions.jurisdiction_code_for_id``, called where
+    the row is read: it may query the database, which the event loop must not wait for).
+    Unchanged when the code is unknown: a row from before jurisdictions, a failed lookup, or
+    work inside a request or a job, which has its jurisdiction already."""
+    return jurisdiction(code) if code is not None else contextlib.nullcontext(current_jurisdiction())
 
 
 @contextlib.contextmanager
-def job_journey(job_id: UUID, audio_blob_path: str | None, jurisdiction_id: UUID | None) -> Iterator[Journey | None]:
-    """A recording job's journey (its parent: the upload) and jurisdiction, for everything
-    emitted while handling it."""
+def job_journey(job_id: UUID, audio_blob_path: str | None, jurisdiction_code: str | None) -> Iterator[Journey | None]:
+    """A recording job's journey (its parent: the upload) and jurisdiction (see
+    ``work_jurisdiction``), for everything emitted while handling it."""
     with (
         journey(JOURNEY_JOB, str(job_id), parent_id=upload_id_from_blob(audio_blob_path)) as current,
-        work_jurisdiction(jurisdiction_id),
+        work_jurisdiction(jurisdiction_code),
     ):
         yield current
 

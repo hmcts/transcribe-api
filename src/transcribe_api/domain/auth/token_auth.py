@@ -216,6 +216,9 @@ def build_token_user_dep(
     """
 
     async def _dep(request: Request, principal: Annotated[AppPrincipal, Depends(get_token_auth_user)]) -> Any:
+        # First: the token is verified, so the checks and the resolver below (their logs, a
+        # refusal) are in its jurisdiction too.
+        _stamp_telemetry_jurisdiction(principal)
         if require_context:
             if principal.ctx is None:
                 raise context_required()
@@ -225,7 +228,6 @@ def build_token_user_dep(
         else:
             user = await run_in_threadpool(user_resolver, principal)
         await _stamp_audit_context(principal)
-        _stamp_telemetry_jurisdiction(principal)
         return user
 
     return _dep

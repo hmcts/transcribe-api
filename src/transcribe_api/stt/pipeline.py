@@ -26,7 +26,7 @@ from transcribe_api.domain.interface_dictation import (
     save_transcription_title,
     user_error_message,
 )
-from transcribe_api.domain.jurisdictions import upload_jurisdiction_id
+from transcribe_api.domain.jurisdictions import jurisdiction_code_for_id, upload_jurisdiction_id
 from transcribe_api.domain.models_dictation import (
     Transcription,
     TranscriptionJob,
@@ -203,8 +203,10 @@ async def transcribe_and_generate_llm_output(
                 record_event("job.finished", {c.OUTCOME: "error", c.ERROR_CODE: "job_record.failed"})
             raise
         # The row exists, so the ID is known even for non-UUID file names; so is the
-        # jurisdiction it was made in (the poller has no request to take it from).
-        with transcription_journey(transcription.id), work_jurisdiction(transcription.jurisdiction_id):
+        # jurisdiction it was made in (the poller has no request to take it from), looked up
+        # off the event loop.
+        jurisdiction_code = await asyncio.to_thread(jurisdiction_code_for_id, transcription.jurisdiction_id)
+        with transcription_journey(transcription.id), work_jurisdiction(jurisdiction_code):
             try:
                 await _run_pipeline(
                     transcription, progress, user_upload_blob_storage_file_key, user_id, user_email, azure_user_id

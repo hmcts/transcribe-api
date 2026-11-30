@@ -39,6 +39,7 @@ from opentelemetry.metrics import CallbackOptions, Meter, Observation
 from sqlalchemy import exc as sa_exc
 from sqlmodel import Session
 
+from transcribe_api.domain import jurisdictions
 from transcribe_api.domain.interface_recording import (
     JobStateCounts,
     claim_stuck_jobs,
@@ -736,13 +737,14 @@ def report_stuck_jobs(session: Session, now: datetime | None = None) -> int:
         }
         if job.batch_job_id:
             attributes[c.DEPENDENCY_REF] = job.batch_job_id
-        with job_journey(job.id, job.audio_blob_path, job.jurisdiction_id):
+        # Synchronous (the poller runs it in a thread), so the code may be looked up here.
+        with job_journey(job.id, job.audio_blob_path, jurisdictions.jurisdiction_code_for_id(job.jurisdiction_id)):
             record_event(
                 EVENT_JOB_STUCK,
                 attributes,
                 duration_ms=age * 1000.0 if age is not None else None,
             )
-        logger.warning("Job %s is stuck: %s for %.0f s", job.id, state, age or 0.0)
+            logger.warning("Job %s is stuck: %s for %.0f s", job.id, state, age or 0.0)
     return len(stuck)
 
 
