@@ -4,7 +4,7 @@
 blobs a job uses are named from the upload (``uploads/{user}/{upload}-{stem}.wav``, its parts
 ``...partNN.wav``, its original ``incoming/{user}/{upload}.ext``), so two jobs from one upload shared all of
 them and one job's submission, failure, cleanup or delete acted on the other's. Real routes, worker and
-storage (a local directory), SQLite for the job table, mock Speech.
+storage (a local directory), SQLite for the job table, and Azure Speech faked at its submit and delete.
 """
 
 from __future__ import annotations
@@ -42,7 +42,6 @@ THREE_PARTS = (("t", 20.0), ("s", 2.0), ("t", 20.0), ("s", 2.0), ("t", 20.0))  #
 @pytest.fixture(autouse=True)
 def environment(monkeypatch, mocker):
     storage = install_memory_blob_storage(monkeypatch)
-    monkeypatch.setenv("SPEECH_BACKEND", "mock")
     monkeypatch.setenv("ASYNC_UPLOAD_PREPARATION", "true")
     monkeypatch.setenv("LONG_RECORDINGS_ENABLED", "true")
     settings_recording.get_settings.cache_clear()
@@ -94,7 +93,7 @@ def client(engine):
 
 
 class Azure:
-    """The mock Speech backend's submit and delete, recorded."""
+    """Azure Speech's submit and delete, faked and recorded."""
 
     def __init__(self) -> None:
         self.submitted: list[str] = []
@@ -105,7 +104,7 @@ class Azure:
         self.submitted.append(display_name)
         if self.fail_submission:
             raise BatchSubmissionError("refused")
-        return f"mock://batch-jobs/{uuid4()}"
+        return f"fake://speech-jobs/{uuid4()}"
 
     async def delete(self, job_url):
         self.deleted.append(job_url)

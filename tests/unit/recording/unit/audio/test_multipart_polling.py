@@ -4,7 +4,7 @@
 The job has no Azure job of its own: it is polled through its part rows, moves to RUNNING when a part
 runs, is assembled exactly once when every part has succeeded, and fails at once when a part fails.
 The same scaled-down setup as the preparation tests (30 s stands for Azure's 240 minutes); jobs are
-prepared by the real PreparationService with the mock Speech backend, and polled by the real
+prepared by the real PreparationService with the Speech stub, and polled by the real
 BatchPollingService over a SQLite file database.
 """
 
@@ -22,14 +22,14 @@ from sqlmodel import Session
 
 from tests.unit.recording.blob_stores import installed_memory_blob_storage
 from tests.unit.recording.unit.async_upload_helpers import new_engine, reload_job
+from tests.unit.recording.unit.audio.multipart_helpers import part_number, scale_down, use_engine, waiting
 from tests.unit.recording.unit.audio.multipart_helpers import prepare as prepare_job
-from tests.unit.recording.unit.audio.multipart_helpers import scale_down, use_engine, waiting
 from transcribe_api.domain import interface_recording as jobs
 from transcribe_api.domain.models_recording import BatchJobStatus, JobStatus, SpeechBatchJob, TranscriptionJobPart
 from transcribe_api.runtime.settings_recording import get_settings
 from transcribe_api.runtime.telemetry import configure_telemetry
 from transcribe_api.stt import part_submission, polling_service
-from transcribe_api.stt.batch_client import BatchResults, BatchResultsInvalidError
+from transcribe_api.stt.batch_client import BatchResults, BatchResultsInvalidError, submit_batch_job
 from transcribe_api.stt.polling_service import BatchPollingService
 
 
@@ -61,8 +61,7 @@ class Speech:
         self.deleted: list[str] = []
 
     async def get_status(self, url: str) -> dict:
-        part = int(url.rsplit("-part-", 1)[1]) if "-part-" in url else 0  # 0: a single-file job
-        status = self.status.get(part, "Succeeded")
+        status = self.status.get(part_number(url), "Succeeded")
         now = datetime.now(UTC)
         data = {
             "status": status,
@@ -141,7 +140,7 @@ async def test_the_job_runs_when_a_part_runs_and_is_not_assembled_until_every_pa
 
 async def test_a_job_whose_parts_all_succeed_between_two_polls_is_assembled_without_running(engine, speech):
     job = await _prepared(engine)
-    await _poller()._poll_parts_once()  # the mock backend answers Succeeded at once
+    await _poller()._poll_parts_once()  # every part answers Succeeded at once
     assert reload_job(engine, job.id).status == JobStatus.SUCCEEDED
 
 
@@ -164,7 +163,7 @@ async def test_the_transcript_is_the_parts_in_order_with_every_time_moved_by_the
         first, second = entries[2 * k], entries[2 * k + 1]
         assert first["text"] == f"Part {k + 1} opens with speaker one."
         assert second["text"] == f"Part {k + 1} answers with speaker two."
-        # The mock transcript of each part starts at 0 (its first word) and at 4 s (the second speaker):
+        # The stub's transcript of each part starts at 0 (its first word) and at 4 s (the second speaker):
         # in the recording they start at the part's own offset plus that.
         assert first["start_time"] == pytest.approx(offset + 0.0)
         assert first["words"][0]["start_time"] == pytest.approx(offset + 0.0)
@@ -250,14 +249,11 @@ def test_billed_duration_is_the_sum_of_what_azure_reported_for_each_part():
 
 async def test_the_speech_usage_recorded_for_a_job_in_parts_is_the_sum_of_its_parts_once(engine, speech, tel, mocker):
     await _prepared(engine)
-    mocker.patch.object(get_settings(), "SPEECH_BACKEND", "azure")  # the mock backend records no usage
     durations = {1: 100.0, 2: 200.0, 3: 50.0}
+    stub_results = polling_service.get_batch_results
 
     async def results(url, transcription_job_id=None):
-        part = int(url.rsplit("-part-", 1)[1])
-        from transcribe_api.stt.batch_client import _mock_part_entries
-
-        return BatchResults(_mock_part_entries(part), durations[part])
+        return BatchResults(list(await stub_results(url)), durations[part_number(url)])
 
     mocker.patch.object(polling_service, "get_batch_results", new=results)
     await _poller()._poll_parts_once()
@@ -407,13 +403,12 @@ async def test_parts_of_a_failed_job_are_not_polled(engine, speech):
 
 async def test_results_that_cannot_be_retrieved_fail_the_job_naming_the_part(engine, speech, tel, mocker):
     job = await _prepared(engine)
+    stub_results = polling_service.get_batch_results
 
     async def results(url, transcription_job_id=None):
-        if url.endswith("-part-2"):
+        if part_number(url) == 2:
             raise BatchResultsInvalidError("Malformed batch results")
-        from transcribe_api.stt.batch_client import _mock_part_entries
-
-        return BatchResults(_mock_part_entries(int(url.rsplit("-part-", 1)[1])), None)
+        return await stub_results(url)
 
     mocker.patch.object(polling_service, "get_batch_results", new=results)
     await _poller()._poll_parts_once()
@@ -499,7 +494,7 @@ async def test_many_jobs_in_parts_are_polled_fairly_and_never_starve_a_single_fi
         source_blob_path=None,
         status=JobStatus.SUBMITTED,
         batch_job_id="b",
-        batch_job_url="mock://batch-jobs/x",
+        batch_job_url=await submit_batch_job("https://storage.test/audio/x.wav", "batch-x"),
         batch_job_status=BatchJobStatus.NOT_STARTED,
     )
     with Session(engine) as session:
@@ -532,7 +527,7 @@ async def test_a_single_file_job_in_the_same_poll_is_unaffected(engine, speech, 
         source_blob_path=None,
         status=JobStatus.SUBMITTED,
         batch_job_id="b",
-        batch_job_url="mock://batch-jobs/single",
+        batch_job_url=await submit_batch_job("https://storage.test/audio/single.wav", "batch-single"),
         batch_job_status=BatchJobStatus.NOT_STARTED,
     )
     poller = _poller()

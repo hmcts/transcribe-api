@@ -12,9 +12,9 @@ from hmcts_otel.testing import capture_telemetry
 from sqlmodel import Session
 
 from tests.unit.recording.unit.async_upload_helpers import USER_ID, new_engine
+from tests.unit.speech_stubs import install_speech_stub
 from transcribe_api.domain import interface_recording as jobs
 from transcribe_api.domain.models_recording import BatchJobStatus, JobStatus, SpeechBatchJob
-from transcribe_api.runtime import settings_recording
 from transcribe_api.runtime.telemetry import configure_telemetry
 from transcribe_api.stt import submission
 from transcribe_api.stt.audio_storage import job_wav_name
@@ -26,9 +26,8 @@ SOURCE = f"incoming/{USER_ID}/{UPLOAD_ID}.mp3"
 
 
 @pytest.fixture(autouse=True)
-def mock_speech(monkeypatch):
-    monkeypatch.setenv("SPEECH_BACKEND", "mock")
-    settings_recording.get_settings.cache_clear()
+def speech(monkeypatch):
+    install_speech_stub(monkeypatch, running_polls=0)
 
 
 @pytest.fixture

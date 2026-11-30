@@ -3,8 +3,8 @@ job (stt/preparation_service.py, stt/part_submission.py, stt/splitter.py).
 
 Real ffmpeg on small tone-and-silence audio, with the limits scaled down (Azure's 240 minutes becomes
 30 seconds, the part target 22 seconds): the same code at a size a test can afford. Storage is in memory
-(tests/unit/recording/blob_stores.py), the job table is SQLite, Speech is the mock backend (every submission is
-a distinct mock job) with ``submit_batch_job`` wrapped to count and to fail on demand.
+(tests/unit/recording/blob_stores.py), the job table is SQLite, Speech is faked at ``submit_batch_job``
+(every submission a distinct job), which counts submissions and fails them on demand.
 """
 
 from __future__ import annotations
@@ -50,7 +50,6 @@ FIVE_PARTS = tuple(itertools.chain.from_iterable((("t", 20.0), ("s", 2.0)) for _
 @pytest.fixture(autouse=True)
 def environment(monkeypatch, mocker):
     storage = install_memory_blob_storage(monkeypatch)
-    monkeypatch.setenv("SPEECH_BACKEND", "mock")
     # Both flags on: the effective limit is MAX_AUDIO_DURATION_SECONDS.
     monkeypatch.setenv("ASYNC_UPLOAD_PREPARATION", "true")
     monkeypatch.setenv("LONG_RECORDINGS_ENABLED", "true")
@@ -105,7 +104,7 @@ class Azure:
                 await asyncio.sleep(self.delay)
             if self.fail(display_name, self.submitted.count(display_name)):
                 raise BatchSubmissionError("Azure said: a secret detail")
-            return f"mock://batch-jobs/{uuid4()}"
+            return f"fake://speech-jobs/{uuid4()}"
         finally:
             self.in_flight -= 1
 
@@ -166,7 +165,7 @@ async def test_a_recording_over_the_limit_is_cut_stored_and_submitted_as_one_azu
     assert [p.part_index for p in parts] == [1, 2, 3] and {p.part_count for p in parts} == {3}
     assert [p.cut_kind for p in parts] == ["start", "silence", "silence"]
     assert all(p.status == "submitted" and p.attempts == 1 and p.batch_job_id for p in parts)
-    assert len({p.batch_job_id for p in parts}) == 3  # the mock backend gives every part its own job
+    assert len({p.batch_job_id for p in parts}) == 3  # every submission is a job of its own
     assert sorted(azure.submitted) == [f"batch-{job.id}-part-{i}" for i in (1, 2, 3)]
     # Offsets are cumulative and measured; the parts are the whole recording.
     assert parts[0].offset_seconds == 0.0
@@ -650,7 +649,7 @@ async def test_parts_recorded_by_the_worker_after_the_deletes_cleanup_are_releas
         with Session(engine) as session:
             (row,) = jobs.create_job_parts(session, job.id, [plan])
             installed_memory_blob_storage().put(row.blob_path, b"part")
-            url = f"mock://batch-jobs/{uuid4()}"
+            url = f"fake://speech-jobs/{uuid4()}"
             made.append(url)
             jobs.mark_part_submitted(session, row.id, "azure-1", url)
         return clean
@@ -673,7 +672,7 @@ async def test_a_worker_that_keeps_recording_parts_leaves_the_job_and_its_rows_f
     recorded = []
 
     def the_worker_records_before_each_last_step(session, job_id):
-        url = f"mock://batch-jobs/{uuid4()}"
+        url = f"fake://speech-jobs/{uuid4()}"
         recorded.append(url)
         with Session(engine) as other:
             jobs.mark_part_submitted(other, row.id, "azure-1", url)
@@ -703,7 +702,7 @@ async def test_an_azure_job_recorded_while_the_cleanup_deletes_the_blob_is_not_f
     with Session(engine) as session:
         (row,) = jobs.create_job_parts(session, job.id, [plan])
     installed_memory_blob_storage().put(row.blob_path, b"part")  # what the worker stored; its Azure job is not recorded yet
-    url = f"mock://batch-jobs/{uuid4()}"
+    url = f"fake://speech-jobs/{uuid4()}"
     real_delete = audio_storage.AzureAudioStorage.delete
     recorded = []
 
