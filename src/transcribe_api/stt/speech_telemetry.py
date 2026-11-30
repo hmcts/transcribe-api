@@ -25,6 +25,7 @@ from urllib.parse import urlparse
 
 import httpx
 from hmcts_otel import conventions as c
+from hmcts_otel import current_jurisdiction
 
 from transcribe_api.runtime.settings_recording import get_settings
 from transcribe_api.runtime.telemetry import (
@@ -103,6 +104,13 @@ class SpeechCall:
         return attributes
 
 
+def _with_jurisdiction(attributes: dict[str, object]) -> dict[str, object]:
+    """DIAAT-205: the failure counts per jurisdiction, for the Speech alerts split by it. The call is
+    made in its job's journey, so the job's jurisdiction is in force (none outside a job)."""
+    code = current_jurisdiction()
+    return {**attributes, c.JURISDICTION: code} if code is not None else attributes
+
+
 def _record_call(call: SpeechCall, seconds: float, exc: BaseException | None) -> None:
     attributes = call.attributes(exc)
     _instrument(
@@ -118,7 +126,7 @@ def _record_call(call: SpeechCall, seconds: float, exc: BaseException | None) ->
         METRIC_SPEECH_CALL_FAILURES,
         unit="{call}",
         description="Failed HTTP calls to Azure Speech",
-    ).add(1, {ATTR_SPEECH_OPERATION: call.operation, c.ERROR_CODE: attributes[c.ERROR_CODE]})
+    ).add(1, _with_jurisdiction({ATTR_SPEECH_OPERATION: call.operation, c.ERROR_CODE: attributes[c.ERROR_CODE]}))
     if attributes[c.ERROR_CODE] == "speech.throttled":
         _instrument(
             "counter",

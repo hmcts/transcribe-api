@@ -197,6 +197,9 @@ class JobStateCounts:
     oldest_waiting_created: datetime | None
     stuck_waiting: int
     stuck_running: int
+    # DIAAT-205: the same stuck jobs as (state, jurisdiction ID, count): waiting and running per
+    # jurisdiction the recording was uploaded in (None: no jurisdiction recorded).
+    stuck_by_jurisdiction: tuple[tuple[str, UUID | None, int], ...] = ()
 
 
 def _waiting():
@@ -231,6 +234,7 @@ class RunningMultipartJob:
     running_since: datetime
     longest_part_seconds: float
     reported: bool
+    jurisdiction_id: UUID | None = None
 
 
 def _as_utc(value: datetime) -> datetime:
@@ -249,18 +253,19 @@ def multipart_stuck_running(session: Session, now: datetime) -> list[RunningMult
             func.coalesce(SpeechBatchJob.processing_started_datetime, SpeechBatchJob.created_datetime),
             func.max(TranscriptionJobPart.duration_seconds),
             SpeechBatchJob.stuck_reported_at,
+            SpeechBatchJob.jurisdiction_id,
         )
         .join(TranscriptionJobPart, TranscriptionJobPart.job_id == SpeechBatchJob.id)
         .where(_running())
         .group_by(SpeechBatchJob.id)
     ).all()
     stuck = []
-    for job_id, since, longest, reported_at in rows:
+    for job_id, since, longest, reported_at, jurisdiction_id in rows:
         if since is None or longest is None:
             continue
         since = _as_utc(since)
         if (now - since).total_seconds() > factor * float(longest):
-            stuck.append(RunningMultipartJob(job_id, since, float(longest), reported_at is not None))
+            stuck.append(RunningMultipartJob(job_id, since, float(longest), reported_at is not None, jurisdiction_id))
     return stuck
 
 
@@ -295,8 +300,32 @@ def count_job_states(
         _count(_stuck_running(running_cutoff)),
     ).where(col(SpeechBatchJob.status).in_([*WAITING_STATUSES, JobStatus.RUNNING]))
     row = session.execute(stmt).one()
-    stuck_in_parts = len(multipart_stuck_running(session, now or datetime.now(UTC)))
-    return JobStateCounts(int(row[0]), int(row[1]), row[2], int(row[3]), int(row[4]) + stuck_in_parts)
+    in_parts = multipart_stuck_running(session, now or datetime.now(UTC))
+    return JobStateCounts(
+        int(row[0]),
+        int(row[1]),
+        row[2],
+        int(row[3]),
+        int(row[4]) + len(in_parts),
+        _stuck_by_jurisdiction(session, waiting_cutoff, running_cutoff, in_parts),
+    )
+
+
+def _stuck_by_jurisdiction(
+    session: Session, waiting_cutoff: datetime, running_cutoff: datetime, in_parts: list[RunningMultipartJob]
+) -> tuple[tuple[str, UUID | None, int], ...]:
+    """DIAAT-205: the stuck counts of count_job_states per jurisdiction, one grouped query per state
+    (a GROUP BY on a CASE of bound cutoffs is not portable), the jobs in parts added to running."""
+    counts: dict[tuple[str, UUID | None], int] = {}
+    for state, condition in (("waiting", _stuck_waiting(waiting_cutoff)), ("running", _stuck_running(running_cutoff))):
+        rows = session.execute(
+            select(SpeechBatchJob.jurisdiction_id, func.count()).where(condition).group_by(SpeechBatchJob.jurisdiction_id)
+        ).all()
+        for jurisdiction_id, count in rows:
+            counts[(state, jurisdiction_id)] = int(count)
+    for job in in_parts:
+        counts[("running", job.jurisdiction_id)] = counts.get(("running", job.jurisdiction_id), 0) + 1
+    return tuple((state, jurisdiction_id, count) for (state, jurisdiction_id), count in counts.items())
 
 
 @dataclass(frozen=True)
