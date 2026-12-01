@@ -72,8 +72,8 @@ def job_progress(job: SpeechBatchJob, parts: PartCounts | None) -> JobProgress:
         total, done = 1, 1
     elif job.batch_job_id is not None or status in (JobStatus.SUBMITTED, JobStatus.RUNNING):
         total, done = 1, 0
-    elif status == JobStatus.PENDING and job.source_blob_path is None:
-        total, done = 1, 0  # submitted by its request, which never cuts a recording
+    elif job.source_blob_path is None:
+        total, done = 1, 0  # submitted by its request (whether Azure took it or not), which never cuts a recording
     else:
         total, done = None, 0  # the worker has not measured it yet, or it failed before it did
     return JobProgress(_stage(job, parts), total, done, job.submitted_at)

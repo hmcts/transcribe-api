@@ -38,6 +38,8 @@ def _job(**fields) -> SpeechBatchJob:
         ({"status": JobStatus.SUCCEEDED, "batch_job_id": "b"}, None, ("completed", 1, 1)),
         ({"status": JobStatus.SUCCEEDED}, PartCounts(3, 3), ("completed", 3, 3)),
         ({"status": JobStatus.FAILED, "batch_job_id": "b"}, None, ("failed", 1, 0)),
+        # Submitted by its request and refused by Azure: no Azure job, still one file.
+        ({"status": JobStatus.FAILED}, None, ("failed", 1, 0)),
         ({"status": JobStatus.FAILED}, PartCounts(3, 1), ("failed", 3, 1)),
         # Failed before the worker measured it (not decodable, too long).
         ({"status": JobStatus.FAILED, "source_blob_path": "incoming/u/x.mp3"}, None, ("failed", None, 0)),
