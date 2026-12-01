@@ -1,0 +1,91 @@
+name: Mutation tests
+
+on:
+  schedule:
+    - cron: "0 1 * * 1-5"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+env:
+  MUTATION_SCORE_FLOOR: "72"
+
+jobs:
+  mutmut:
+    name: Mutation tests (${{ matrix.job }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - job: api
+            patterns: transcribe_api.api.*
+          - job: documents
+            patterns: transcribe_api.documents.*
+          - job: domain
+            patterns: >-
+              transcribe_api.domain.* transcribe_api.jurisdiction_templates.* transcribe_api.jurisdictions_admin.*
+              transcribe_api.setting_history.* transcribe_api.worker.*
+          - job: runtime
+            patterns: transcribe_api.runtime.* transcribe_api.realtime.*
+          - job: stt
+            patterns: transcribe_api.stt.*
+    env:
+      PATTERNS: ${{ matrix.patterns }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          enable-cache: true
+
+      - name: Install ffmpeg
+        run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends ffmpeg
+
+      - name: Install dependencies from uv.lock
+        run: uv sync --locked --group mutation
+
+      - name: Run mutmut on this job's modules
+        run: |
+          set -f
+          uv run --no-sync mutmut run $PATTERNS
+
+      - name: Count this job's mutants
+        if: ${{ !cancelled() }}
+        run: |
+          set -f
+          uv run --no-sync python .github/scripts/mutation_score.py count "${{ matrix.job }}" $PATTERNS \
+            --out "mutmut-${{ matrix.job }}.json"
+
+      - name: Keep the counts
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mutmut-${{ matrix.job }}
+          path: mutmut-${{ matrix.job }}.json
+          if-no-files-found: ignore
+
+  score:
+    name: Mutation score
+    needs: mutmut
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: mutmut-*
+          merge-multiple: true
+
+      - name: Fail below the floor
+        run: >-
+          python3 .github/scripts/mutation_score.py combine --floor "$MUTATION_SCORE_FLOOR"
+          mutmut-api.json mutmut-documents.json mutmut-domain.json mutmut-runtime.json mutmut-stt.json

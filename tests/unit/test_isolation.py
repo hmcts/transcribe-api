@@ -9,6 +9,7 @@ and a denied audit record (who, and which record). Real lookups on SQLite.
 
 from __future__ import annotations
 
+import re
 from datetime import UTC, datetime
 from uuid import uuid4
 
@@ -311,7 +312,8 @@ def _dependency_names(route) -> set[str]:
             yield getattr(dependency.call, "__qualname__", "")
             yield from walk(dependency)
 
-    return set(walk(route.dependant))
+    # mutmut keeps each function it mutates as x_<name>__mutmut_orig.
+    return {re.sub(r"\bx_(\w+?)__mutmut_orig\b", r"\1", name) for name in walk(route.dependant)}
 
 
 def test_every_route_naming_a_transcription_checks_its_jurisdiction():
