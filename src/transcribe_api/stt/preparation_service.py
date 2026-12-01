@@ -340,11 +340,11 @@ class PreparationService:
             )
 
     async def _convert_and_store(self, job: ClaimedJob, tmp: Path) -> PreparedAudio:
-        """Steps 1 to 3 (and, for a recording over the split threshold, the cutting into parts instead of
-        storing the WAV: that is stored beside the parts, see ``_submit_parts``). The ``preparation``
-        stage (``preparation.started`` / ``.completed`` / ``.failed``) covers them; a failure that
-        retrying will not mend ends it as a failure (the file's fault), one that may pass as an error
-        (ours or storage's)."""
+        """Steps 1 to 3 (and, for a recording over the split threshold or with parts an interrupted attempt
+        recorded, the cutting into parts instead of storing the WAV: that is stored beside the parts, see
+        ``_submit_parts``). The ``preparation`` stage (``preparation.started`` / ``.completed`` /
+        ``.failed``) covers them; a failure that retrying will not mend ends it as a failure (the file's
+        fault), one that may pass as an error (ours or storage's)."""
         storage = self.storage
         with stage(STAGE_PREPARATION, link_from=job.trace_parent) as preparation:
             try:
@@ -359,8 +359,9 @@ class PreparationService:
                     preparation.set_attribute("audio.duration_seconds", duration)
                     await self._check_length(duration)
                 audio_url = await storage.url(job.audio_blob_path)
-                if duration is not None and duration > self._split_threshold():
-                    parts, kinds = await self._split(job, wav_path, duration, tmp)
+                recorded = await asyncio.to_thread(self._recorded_parts, job.id)
+                if duration is not None and (recorded or duration > self._split_threshold()):
+                    parts, kinds = await self._split(job, wav_path, duration, tmp, recorded)
                     return PreparedAudio(audio_url, duration, wav_path, tuple(parts), tuple(kinds))
                 await self._store(storage, job, wav_path)
             except PreparationFailed as exc:
@@ -375,7 +376,7 @@ class PreparationService:
         return min(self.settings.SPLIT_THRESHOLD_SECONDS, AZURE_BATCH_FILE_LIMIT_SECONDS)
 
     async def _split(
-        self, job: ClaimedJob, wav_path: Path, duration: float, tmp: Path
+        self, job: ClaimedJob, wav_path: Path, duration: float, tmp: Path, recorded: list[tuple[float, float, str]]
     ) -> tuple[list[CutPart], list[str]]:
         """Cut the WAV into parts, in the ``splitting`` stage. On a first attempt the parts are
         planned (stt/splitter.py); when parts are already recorded for the job (an attempt that was
@@ -384,7 +385,6 @@ class PreparationService:
         parts_dir = tmp / "parts"
         await run_to_completion(parts_dir.mkdir)
         limit = AZURE_BATCH_FILE_LIMIT_SECONDS
-        recorded = await asyncio.to_thread(self._recorded_parts, job.id)
         with stage(STAGE_SPLITTING, attributes={"audio.duration_seconds": duration}) as splitting:
             try:
                 if recorded:
