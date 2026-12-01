@@ -17,8 +17,9 @@ accepted.
 | Setting | Default | Meaning |
 |---|---|---|
 | `MAX_AUDIO_DURATION_SECONDS` | 72000 (20 h) | The longest recording the service can accept, as decoded. It applies in full only while both flags below are on; otherwise the limit is `min(this, 14400)`. |
-| `PART_TARGET_SECONDS` | 12600 (3 h 30 m) | The longest part a recording over 240 minutes is split into. 1 to 14400 (Azure's per-file limit). |
-| `MAX_PARALLEL_PARTS` | 4 | How many parts of one recording are prepared and submitted at once. |
+| `SPLIT_THRESHOLD_SECONDS` | 14400 (240 m) | A recording longer than this is split into parts. 1 to 14400 (Azure's per-file limit). |
+| `PART_TARGET_SECONDS` | 3600 (1 h) | The longest part a split recording is cut into. 1 to 14400. |
+| `MAX_PARALLEL_PARTS` | 20 | How many parts of one recording are prepared and submitted at once: every part of a 20-hour recording. |
 | `MAX_UPLOAD_BYTES` | 1 GiB | Backstop on the size of one upload (HTTP 413 above it). **transcribe-web reads the same figure from its own `MAX_UPLOAD_BYTES` environment variable: set both to the same value.** 1 GiB is the agreed limit for now; a larger one would also need an upload in blocks that can resume (not built, no follow-up planned). |
 
 | Flag (admin > Feature flags) | Default setting | Effect |
@@ -116,12 +117,16 @@ lifecycle rule on the prefix would be a safety net for the abandoned ones, and i
 ## Recordings over 240 minutes (`long_recordings_enabled`, with `async_upload_preparation`)
 
 Azure fails a file over 240 minutes, so with **both flags on** a recording longer than that (up to `MAX_AUDIO_DURATION_SECONDS`,
-20 hours) is cut into parts by the worker, and each part is its own Azure batch job. A recording of 240 minutes or less is never cut:
-it keeps the single-file path above, with no part rows. With either flag off the limit is 240 minutes, and a longer recording is
+20 hours) is cut into parts by the worker, and each part is its own Azure batch job. A recording of 240 minutes or less is not cut
+(unless `SPLIT_THRESHOLD_SECONDS` is lowered): it keeps the single-file path above, with no part rows. With either flag off the limit is 240 minutes, and a longer recording is
 refused with the 4-hour sentence: by the upload from its header (or, if the header states no length, by the exact check after
 conversion), or by the worker for a job that was deferred.
 
-- **Cutting** (`stt/splitter.py`): `n = ceil(duration / PART_TARGET_SECONDS)` parts of equal length are aimed for; each boundary
+- **Why 1-hour parts** (DIAAT-436): measured on AAT, Azure takes about 1.8 min + 0.12 x the audio length per job, and the parts of
+  a recording ran at the same time with no queueing seen (Speech S0, 31 days of jobs). A 6 h 27 m recording in two parts of about
+  3 h 13 m took 41 minutes; in parts of about an hour, all submitted at once, it is expected to take about 10 to 14 minutes. The
+  cost is more speaker labels to map (below): each part numbers its speakers afresh.
+- **Cutting** (`stt/splitter.py`): `n = ceil(duration / PART_TARGET_SECONDS)` parts (at least 2) of equal length are aimed for; each boundary
   moves to the longest silence within about 10 minutes of its ideal point (ffmpeg `silencedetect`), or is cut at the ideal point if
   there is none (`cut_kind` on the part row says which). The plan is checked: contiguous, covering the whole recording, no part over
   14,400 s. The WAV is cut in Python: its PCM frames are copied
@@ -206,7 +211,10 @@ conversion), or by the worker for a job that was deferred.
   again by a later poll (the flag is cleared when it succeeds). The part rows stay as the record, with the blob and Azure URLs cleared.
 - **Stuck jobs**: a job in parts is reported as stuck (and counted in `transcription.jobs.stuck`) once it has run longer than
   `JOB_STUCK_PART_FACTOR` (1.5) times its **longest part**, not after the fixed `JOB_STUCK_RUNNING_SECONDS` (6 hours, which is for a
-  single file). Single-file jobs are judged as before. The gauges count a job in parts once, whatever its parts.
+  single file). Single-file jobs are judged as before. The gauges count a job in parts once, whatever its parts. The time is
+  counted from when the first part started processing, so with 1-hour parts a job is stuck after 90 minutes of running, against
+  about 9 minutes measured for an hour of audio; time queued at Azure before any part starts counts against
+  `JOB_STUCK_WAITING_SECONDS` (30 minutes) instead.
 - **Mock Speech** (`SPEECH_BACKEND=mock`) gives each part its own transcript ("Part 2 opens with speaker one." ...), so the merge and
   its offsets can be seen end to end.
 - **Speakers are labelled by part**: diarization is per file, so "Speaker 0" of one part is not known to be "Speaker 0" of another,
@@ -224,8 +232,10 @@ conversion), or by the worker for a job that was deferred.
 
 | Setting | Default | Meaning |
 |---|---|---|
-| `PART_TARGET_SECONDS` | 12600 | Longest part aimed for (above). |
-| `MAX_PARALLEL_PARTS` | 4 | Parts stored and submitted at once. Each in-flight part holds `BLOB_UPLOAD_CONCURRENCY` x 4 MiB of upload buffers. |
+| `SPLIT_THRESHOLD_SECONDS` | 14400 | A recording longer than this is split. Lowering it splits recordings under 240 minutes too, at the cost of per-part speaker labels. |
+| `PART_TARGET_SECONDS` | 3600 | Longest part aimed for (above). |
+| `MAX_PARALLEL_PARTS` | 20 | Parts stored and submitted at once. Each in-flight part holds `BLOB_UPLOAD_CONCURRENCY` x 4 MiB of upload buffers. |
+| `PART_POLL_BATCH_SIZE` | 50 | Parts polled per round (every `BATCH_POLL_INTERVAL_SECONDS`), across all recordings in parts, so one round reaches every part in flight. |
 | `PART_MAX_ATTEMPTS` / `PART_RETRY_BACKOFF_SECONDS` | 3 / 5 | Attempts at one part before the job fails, and the wait (times the attempt number) between them. |
 | `JOB_STUCK_PART_FACTOR` | 1.5 | A job in parts is stuck after this many times its longest part has run (above). |
 
@@ -234,7 +244,7 @@ per job being prepared, beside the original while it is downloaded.
 
 ## Progress (DIAAT-435)
 
-A recording over 240 minutes is `pending` for as long as the worker converts, cuts and submits it, and `succeeded` only once every
+A recording in parts is `pending` for as long as the worker converts, cuts and submits it, and `succeeded` only once every
 part is transcribed and the transcript assembled, so the job's status alone says little about how far it has got. Every job
 (`GET /jobs`, `GET /jobs/{id}` and the other routes that return a job) and every day of a hearing (`GET /hearings/{id}` days, and the
 day summaries of `GET /hearings`) carries a `progress` object, derived from state the job already has (`domain/job_progress.py`):
@@ -271,8 +281,10 @@ browser makes answers in seconds whatever the recording's length, up to the size
 |---|---|---|
 | `MAX_UPLOAD_BYTES` | 1073741824 (1 GiB) | The backstop on one upload. **The web pod's `MAX_UPLOAD_BYTES` environment variable must be the same number** (the web refuses a declared size over its own before any of the body is read). 1 GiB is the agreed limit for now. One request through the gateway chain is untested above it, and a larger figure would also need an upload in blocks that can resume (not built, no follow-up planned). |
 | `MAX_AUDIO_DURATION_SECONDS` | 72000 (20 h) | Applies in full only with both flags on; otherwise the limit is `min(this, 14400)`. |
-| `PART_TARGET_SECONDS` | 12600 (3 h 30 m) | Longest part aimed for; 1 to 14400. |
-| `MAX_PARALLEL_PARTS` | 4 | Parts stored and submitted at once: that many Azure batch jobs at once for one recording. Azure's concurrency quota for the Speech resource was not looked up (`SPEECH_CONCURRENT_JOBS_LIMIT` only drives a utilisation gauge and throttles nothing). |
+| `SPLIT_THRESHOLD_SECONDS` | 14400 (240 m) | Recordings longer than this are split; 1 to 14400. |
+| `PART_TARGET_SECONDS` | 3600 (1 h) | Longest part aimed for; 1 to 14400. |
+| `MAX_PARALLEL_PARTS` | 20 | Parts stored and submitted at once: that many Azure batch jobs at once for one recording. No concurrency cap or queueing was seen on the S0 Speech resource in 31 days (`SPEECH_CONCURRENT_JOBS_LIMIT` only drives a utilisation gauge and throttles nothing). |
+| `PART_POLL_BATCH_SIZE` | 50 | Parts polled per round, across all recordings in parts. |
 | `BLOB_UPLOAD_CONCURRENCY` | 8 | Blocks sent in parallel per blob: 8 x 4 MiB of memory per upload in flight (API pod: the original, 512 Mi limit; worker: per part and for the full WAV). Only the asynchronous path uses it. |
 | `PREPARE_POLL_INTERVAL_SECONDS` | 5 | How often the worker looks for jobs to prepare. |
 | `PREPARE_MAX_CONCURRENT` | 2 | Jobs prepared at once by one worker: each needs temporary disk for its WAV and parts (about 115 MB per hour of audio each, so about 2 x 2.3 GB for 20 h, plus the original while it is downloaded and converted, up to `MAX_UPLOAD_BYTES`). The worker pod has no ephemeral-storage limit (the shared Helm chart only sets memory and CPU), so this is node disk. |
@@ -370,10 +382,10 @@ the risk accepted; `GET /api/flags` shows `max_recording_seconds: 14400`.
 
 | File | Expected |
 |---|---|
-| `over.mp3` (4 h 01 m) | Accepted; two parts; completes. |
-| A 5 h recording | Two parts; the transcript's second half starts at the second part's offset (about 2.5 h), times monotonic; speakers labelled `Part 1 · Speaker N`, `Part 2 · Speaker N`; one `job.finished` with `job.part_count` 2. |
-| An 8 h recording | Three parts, each at most 4 h (about 2 h 40 m with the defaults); record the wall clock of conversion, `splitting.completed`, each part's `job.part_finished` and the whole job; the worker pod's memory and disk while it prepares (`kubectl top` and ephemeral storage). |
-| A 20 h recording (it needs a file under 1 GiB: at most about 119 kbps, e.g. a 64 kbps MP3 is about 576 MB) | Six parts of about 3 h 20 m, four prepared and submitted at once, two waves; record the wall clock of conversion, of the splitting and of each part, and the worker pod's memory and disk (about 4.6 GB of temporary disk for the WAV and its parts). |
+| `over.mp3` (4 h 01 m) | Accepted; five parts; completes. |
+| A 5 h recording | Five parts of an hour; each part's transcript starts at its offset, times monotonic; speakers labelled `Part 1 · Speaker N` ... `Part 5 · Speaker N`; one `job.finished` with `job.part_count` 5. |
+| An 8 h recording | Eight parts of about an hour; record the wall clock of conversion, `splitting.completed`, each part's `job.part_finished` and the whole job; the worker pod's memory and disk while it prepares (`kubectl top` and ephemeral storage). |
+| A 20 h recording (it needs a file under 1 GiB: at most about 119 kbps, e.g. a 64 kbps MP3 is about 576 MB) | Twenty parts of an hour, all prepared and submitted at once; record the wall clock of conversion, of the splitting and of each part, and the worker pod's memory and disk (about 4.6 GB of temporary disk for the WAV and its parts). |
 | A 20 h 02 m recording | A 422 with the 20-hour sentence in under 10 s. |
 | Speaker rename across parts | In the job page, rename `Part 1 · Speaker 0` and `Part 2 · Speaker 0` to the same name with "Replace all": one speaker. |
 | A job deleted mid-parts | No part blob, Azure job or row left. |
@@ -381,5 +393,5 @@ the risk accepted; `GET /api/flags` shows `max_recording_seconds: 14400`.
 | Rollback | Turn `long_recordings_enabled` off: a job in parts finishes; a new 5 h upload is refused with the 4-hour sentence. |
 | Both flags off | `over.mp3` is refused in seconds from its header with the 4-hour sentence, nothing converted or stored. A recording within the limit is still converted inside the request (slow: seconds per hour of audio), as before. |
 
-Also record: Azure's behaviour for parts of about 2 h 40 m and 3 h 30 m (time and cost), whether `silencedetect` found a silence
-in each cut window on real hearings (`split.forced_cut_count`), and whether `MAX_PARALLEL_PARTS` 4 hits an Azure concurrency limit.
+Also record: Azure's time for parts of about an hour, whether `silencedetect` found a silence in each cut window on real hearings
+(`split.forced_cut_count`), and whether `MAX_PARALLEL_PARTS` 20 hits an Azure concurrency limit.

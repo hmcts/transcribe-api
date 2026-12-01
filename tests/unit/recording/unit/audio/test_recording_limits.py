@@ -79,9 +79,18 @@ def test_the_current_limit_reads_the_flags(monkeypatch, long_recordings, async_p
 def test_the_defaults():
     settings = Settings()
     assert settings.MAX_AUDIO_DURATION_SECONDS == TWENTY_HOURS
-    assert settings.PART_TARGET_SECONDS == 12_600
-    assert settings.MAX_PARALLEL_PARTS == 4
+    assert settings.PART_TARGET_SECONDS == 3_600
+    assert settings.MAX_PARALLEL_PARTS == 20
+    assert settings.SPLIT_THRESHOLD_SECONDS == AZURE_BATCH_FILE_LIMIT_SECONDS
+    assert settings.PART_POLL_BATCH_SIZE == 50
     assert settings.MAX_UPLOAD_BYTES == 1024**3
+
+
+def test_every_part_of_the_longest_recording_is_submitted_and_polled_at_once_by_default():
+    settings = Settings()
+    most_parts = -(-settings.MAX_AUDIO_DURATION_SECONDS // settings.PART_TARGET_SECONDS)
+    assert settings.MAX_PARALLEL_PARTS >= most_parts
+    assert settings.PART_POLL_BATCH_SIZE >= most_parts
 
 
 @pytest.mark.parametrize("value", [1, 12_600, 14_400])
@@ -95,7 +104,20 @@ def test_a_part_target_outside_1_to_14400_is_refused(value):
         Settings(PART_TARGET_SECONDS=value)
 
 
-@pytest.mark.parametrize("name", ["MAX_AUDIO_DURATION_SECONDS", "MAX_PARALLEL_PARTS", "MAX_UPLOAD_BYTES"])
+@pytest.mark.parametrize("value", [1, 3_600, 14_400])
+def test_a_split_threshold_up_to_azures_limit_is_accepted(value):
+    assert Settings(SPLIT_THRESHOLD_SECONDS=value).SPLIT_THRESHOLD_SECONDS == value
+
+
+@pytest.mark.parametrize("value", [0, -1, 14_401])
+def test_a_split_threshold_outside_1_to_14400_is_refused(value):
+    with pytest.raises(ValidationError, match="SPLIT_THRESHOLD_SECONDS"):
+        Settings(SPLIT_THRESHOLD_SECONDS=value)
+
+
+@pytest.mark.parametrize(
+    "name", ["MAX_AUDIO_DURATION_SECONDS", "MAX_PARALLEL_PARTS", "MAX_UPLOAD_BYTES", "PART_POLL_BATCH_SIZE"]
+)
 def test_the_limits_must_be_positive(name):
     with pytest.raises(ValidationError, match=name):
         Settings(**{name: 0})
@@ -105,9 +127,13 @@ def test_an_empty_environment_variable_means_the_default(monkeypatch):
     # A deployment template that sets a variable it has no value for must not stop the service starting.
     monkeypatch.setenv("MAX_UPLOAD_BYTES", " ")
     monkeypatch.setenv("PART_TARGET_SECONDS", "")
+    monkeypatch.setenv("SPLIT_THRESHOLD_SECONDS", "")
+    monkeypatch.setenv("PART_POLL_BATCH_SIZE", "")
     settings = Settings()
     assert settings.MAX_UPLOAD_BYTES == 1024**3
-    assert settings.PART_TARGET_SECONDS == 12_600
+    assert settings.PART_TARGET_SECONDS == 3_600
+    assert settings.SPLIT_THRESHOLD_SECONDS == 14_400
+    assert settings.PART_POLL_BATCH_SIZE == 50
 
 
 def test_the_upload_backstop_is_read_from_the_environment(monkeypatch):

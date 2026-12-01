@@ -240,6 +240,16 @@ async def test_a_recording_within_the_limit_takes_the_unchanged_single_file_path
     assert _exists(job.audio_blob_path)  # the WAV is stored whole, as ever
 
 
+async def test_a_recording_over_the_split_threshold_is_split_though_within_azures_limit(engine, azure, mocker):
+    mocker.patch.object(get_settings(), "SPLIT_THRESHOLD_SECONDS", 15)
+    job = _waiting(engine, pattern=(("t", 9.0), ("s", 2.0), ("t", 9.0)))  # 20 s: within the 30 s limit
+    await _prepare()
+
+    parts = _parts(engine, job.id)
+    assert [p.part_index for p in parts] == [1, 2] and [p.cut_kind for p in parts] == ["start", "silence"]
+    assert reload_job(engine, job.id).status == JobStatus.SUBMITTED
+
+
 async def test_the_idempotency_key_stays_on_the_job_and_the_parts_have_none(engine, azure):
     job = _waiting(engine, idempotency_key="key-9")
     await _prepare()
@@ -467,6 +477,41 @@ async def test_an_interrupted_preparation_resumes_without_resubmitting_the_parts
     # The parts are the same parts: the recording was cut again at the recorded offsets.
     assert [(p.offset_seconds, p.duration_seconds) for p in after] == recorded
     assert [p.attempts for p in after] == [1, 2, 1]
+
+
+async def test_an_interrupted_job_resumes_its_recorded_parts_after_the_split_threshold_is_raised(engine, azure, mocker):
+    mocker.patch.object(get_settings(), "SPLIT_THRESHOLD_SECONDS", 15)
+    mocker.patch.object(get_settings(), "MAX_PARALLEL_PARTS", 1)
+    job = _waiting(engine, pattern=(("t", 9.0), ("s", 2.0), ("t", 9.0)))  # 20 s: within the 30 s limit
+    part_2_in_flight = asyncio.Event()
+
+    async def block_part_2(name):
+        if name.endswith("part-2"):
+            part_2_in_flight.set()
+            await asyncio.Event().wait()
+
+    azure.on_submit = block_part_2
+    service = PreparationService()
+    await service.poll_once()
+    await asyncio.wait_for(part_2_in_flight.wait(), 20)
+    for task in list(service._running):
+        task.cancel()
+    await asyncio.gather(*service._running, return_exceptions=True)
+    first = _parts(engine, job.id)
+    assert [bool(p.batch_job_id) for p in first] == [True, False]
+
+    mocker.patch.object(get_settings(), "SPLIT_THRESHOLD_SECONDS", 3600)
+    single = mocker.patch.object(prep, "submit_existing_job")
+    azure.on_submit = None
+    await _prepare(PreparationService())
+
+    single.assert_not_called()
+    after = _parts(engine, job.id)
+    assert reload_job(engine, job.id).status == JobStatus.SUBMITTED
+    assert all(p.batch_job_id for p in after) and after[0].batch_job_id == first[0].batch_job_id
+    assert [(p.offset_seconds, p.duration_seconds) for p in after] == [
+        (p.offset_seconds, p.duration_seconds) for p in first
+    ]
 
 
 async def test_a_job_whose_parts_were_all_submitted_before_the_worker_died_is_settled_not_resubmitted(engine, azure):

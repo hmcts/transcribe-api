@@ -493,6 +493,7 @@ async def test_a_cleanup_that_fails_does_not_fail_the_job_and_is_tried_again(eng
 
 async def test_many_jobs_in_parts_are_polled_fairly_and_never_starve_a_single_file_job(engine, speech, mocker):
     mocker.patch.object(get_settings(), "MAX_PARALLEL_PARTS", 4)
+    mocker.patch.object(get_settings(), "PART_POLL_BATCH_SIZE", 10)
     ids = []
     for _ in range(4):  # 12 parts: more than one batch of 10
         ids.append((await _prepared(engine)).id)
@@ -515,6 +516,12 @@ async def test_many_jobs_in_parts_are_polled_fairly_and_never_starve_a_single_fi
         assert {p.id for p in second} >= {p.id for p in _all_parts(session, ids)} - {p.id for p in first}
         # The single-file query is its own: jobs in parts have no batch_job_status, so they never fill it.
         assert [j.id for j in jobs.fetch_pending_batch_jobs(session)] == [single_job.id]
+
+
+async def test_one_round_polls_every_part_in_flight_with_the_default_batch_size(engine, speech):
+    ids = [(await _prepared(engine)).id for _ in range(4)]  # 12 parts
+    with Session(engine) as session:
+        assert len(jobs.fetch_pending_parts(session)) == len(_all_parts(session, ids)) == 12
 
 
 def _all_parts(session, job_ids):

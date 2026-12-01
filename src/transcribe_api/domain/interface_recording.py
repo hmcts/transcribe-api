@@ -602,7 +602,7 @@ def fail_exhausted_preparations(
     return [job for job in seen if mark_preparation_failed(session, job.id, message)]
 
 
-# DIAAT-408: the parts of a recording over 240 minutes (stt/preparation_service.py) ---------------
+# DIAAT-408: the parts of a split recording (stt/preparation_service.py) ---------------------------
 
 
 @dataclass(frozen=True)
@@ -680,7 +680,7 @@ def blob_used_by_another_job(
 
 
 def get_job_parts(session: Session, job_id: UUID) -> list[TranscriptionJobPart]:
-    """The job's parts, in order (empty for a job of 240 minutes or less)."""
+    """The job's parts, in order (empty for a job that was not split)."""
     return list(
         session.exec(
             select(TranscriptionJobPart)
@@ -860,7 +860,7 @@ _IN_FLIGHT_JOB = (JobStatus.SUBMITTED, JobStatus.RUNNING)
 _PART_IN_FLIGHT = (JobStatus.SUBMITTED.value, JobStatus.RUNNING.value)
 
 
-def fetch_pending_parts(session: Session, limit: int = _POLL_BATCH_SIZE) -> list[TranscriptionJobPart]:
+def fetch_pending_parts(session: Session, limit: int | None = None) -> list[TranscriptionJobPart]:
     """The parts to poll: submitted or running parts of jobs still in flight, the one polled longest
     ago first (every poll stamps ``updated_datetime``), so many jobs in parts share the polling
     fairly and none starves the single-file jobs, which are fetched by their own query. Locked with
@@ -875,7 +875,7 @@ def fetch_pending_parts(session: Session, limit: int = _POLL_BATCH_SIZE) -> list
         )
         .order_by(col(TranscriptionJobPart.updated_datetime).asc().nulls_first())
         .with_for_update(skip_locked=True)
-        .limit(limit)
+        .limit(limit or get_settings().PART_POLL_BATCH_SIZE)
     )
     return list(session.exec(stmt).all())
 

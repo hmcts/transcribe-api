@@ -169,12 +169,13 @@ def plan_parts(
     *,
     target: float,
     limit: float = AZURE_BATCH_FILE_LIMIT_SECONDS,
+    threshold: float = AZURE_BATCH_FILE_LIMIT_SECONDS,
     window: float = CUT_WINDOW_SECONDS,
 ) -> list[PlannedPart]:
     """Plan the parts of a recording ``duration`` seconds long. Pure: no files, no clock.
 
-    A recording of at most ``limit`` seconds is one part. Otherwise there are
-    ``n = ceil(duration / min(target, limit - slack))`` parts, aimed at ``duration / n`` each; each cut
+    A recording of at most ``threshold`` (and ``limit``) seconds is one part. Otherwise there are
+    ``n = max(2, ceil(duration / min(target, limit - slack)))`` parts, aimed at ``duration / n`` each; each cut
     may move up to ``window`` seconds (at most a quarter of that spacing) to the longest silence there.
     Raises SplitError if the plan cannot satisfy the invariants (``check_plan``).
     """
@@ -182,11 +183,11 @@ def plan_parts(
         raise SplitError(f"cannot split a recording of {duration} seconds")
     if limit <= SEGMENT_SLACK_SECONDS + MIN_PART_SECONDS or target <= 0:
         raise SplitError("the part limit and target must be positive and larger than the cutting slack")
-    if duration <= limit:
+    if duration <= min(threshold, limit):
         return check_plan([PlannedPart(1, 0.0, duration, CUT_START)], duration, limit)
 
     usable = limit - SEGMENT_SLACK_SECONDS  # a cut can land a packet late: stay this far inside the limit
-    count = math.ceil(duration / min(target, usable))
+    count = max(2, math.ceil(duration / min(target, usable)))
     spacing = duration / count
     reach = min(window, spacing / 4)
     ordered = sorted(silences, key=lambda s: s.start)
@@ -352,14 +353,15 @@ async def split_wav(
     *,
     target: float,
     limit: float = AZURE_BATCH_FILE_LIMIT_SECONDS,
+    threshold: float = AZURE_BATCH_FILE_LIMIT_SECONDS,
     window: float = CUT_WINDOW_SECONDS,
 ) -> tuple[list[PlannedPart], list[CutPart]]:
     """Detect silences, plan, and cut. Returns the plan and the parts as cut. A recording within
-    ``limit`` is one part, not cut (no file is written: the caller uses ``wav_path`` itself)."""
-    if duration <= limit:
-        return plan_parts(duration, [], target=target, limit=limit, window=window), []
+    ``threshold`` and ``limit`` is one part, not cut (no file is written: the caller uses ``wav_path`` itself)."""
+    if duration <= min(threshold, limit):
+        return plan_parts(duration, [], target=target, limit=limit, threshold=threshold, window=window), []
     silences = await detect_silences(wav_path, duration)
-    plan = plan_parts(duration, silences, target=target, limit=limit, window=window)
+    plan = plan_parts(duration, silences, target=target, limit=limit, threshold=threshold, window=window)
     cut = await cut_segments(wav_path, [p.start for p in plan[1:]], out_dir, total_seconds=duration, limit=limit)
     return plan, cut
 

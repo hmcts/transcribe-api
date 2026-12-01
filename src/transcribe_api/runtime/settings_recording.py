@@ -7,7 +7,8 @@ from pydantic import ValidationInfo, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 # DIAAT-408: Azure Speech batch transcription with diarization fails a file longer than
-# 240 minutes. Not a setting: it is Azure's limit, and PART_TARGET_SECONDS may not exceed it.
+# 240 minutes. Not a setting: it is Azure's limit, and PART_TARGET_SECONDS and SPLIT_THRESHOLD_SECONDS
+# may not exceed it.
 AZURE_BATCH_FILE_LIMIT_SECONDS = 14_400
 
 
@@ -60,11 +61,16 @@ class Settings(BaseSettings):
     # that limit a recording has to be split before it is submitted: Azure would accept the
     # job and then fail it.
     MAX_AUDIO_DURATION_SECONDS: int = 20 * 60 * 60
-    # DIAAT-408: the longest part a recording over 240 minutes is split into (3 h 30 m, a
-    # margin under Azure's per-file limit). Must be between 1 second and that limit.
-    PART_TARGET_SECONDS: int = 12_600
-    # DIAAT-408: how many parts of one recording are prepared and submitted at once.
-    MAX_PARALLEL_PARTS: int = 4
+    # DIAAT-436: a recording longer than this is split into parts. Must be between 1 second and
+    # Azure's per-file limit, the default.
+    SPLIT_THRESHOLD_SECONDS: int = AZURE_BATCH_FILE_LIMIT_SECONDS
+    # DIAAT-436: the longest part a split recording is cut into. Azure takes about 1.8 min + 0.12 x
+    # the audio length per job and runs the parts at once, so shorter parts finish sooner. Must be
+    # between 1 second and Azure's per-file limit.
+    PART_TARGET_SECONDS: int = 3_600
+    # DIAAT-436: how many parts of one recording are prepared and submitted at once: every part of
+    # the longest recording (MAX_AUDIO_DURATION_SECONDS / PART_TARGET_SECONDS).
+    MAX_PARALLEL_PARTS: int = 20
     # DIAAT-408: a backstop on the size of an uploaded file, not the limit on how long a
     # recording may be. 1 GiB takes 4 hours of any usual MP3/M4A and of 16 kHz mono WAV
     # (about 460 MB); CD-quality WAV is about 635 MB an hour. transcribe-web reads the same
@@ -88,7 +94,7 @@ class Settings(BaseSettings):
     # measured on AAT, which would put a 1 GiB upload past the gateway's 30 s). Each in-flight
     # block is held in memory: 8 x 4 MiB. Used by the asynchronous upload path only.
     BLOB_UPLOAD_CONCURRENCY: int = 8
-    # DIAAT-408: a part of a recording over 240 minutes is stored and submitted up to this many times
+    # DIAAT-408: a part of a split recording is stored and submitted up to this many times
     # (a failed part is retried alone) before the job fails, and waits this long (times the attempt
     # number) between tries.
     PART_MAX_ATTEMPTS: int = 3
@@ -96,6 +102,9 @@ class Settings(BaseSettings):
 
     # Polling
     BATCH_POLL_INTERVAL_SECONDS: int = 30
+    # DIAAT-436: the most parts polled in one round, across all recordings in parts. Above
+    # MAX_PARALLEL_PARTS so one round reaches every part of the longest recording.
+    PART_POLL_BATCH_SIZE: int = 50
     BATCH_TRANSCRIPTION_THRESHOLD_HOURS: float = 2.0
     # DIAAT-281: a job is reported as stuck (job.stuck event, transcription.jobs.stuck
     # gauge) once it has waited longer than this since it was created, or run longer
@@ -107,8 +116,8 @@ class Settings(BaseSettings):
     # 4-hour recording has not been measured: revisit this once it has been.
     JOB_STUCK_WAITING_SECONDS: int = 30 * 60
     JOB_STUCK_RUNNING_SECONDS: int = 6 * 60 * 60
-    # DIAAT-408: a recording in parts (over 240 minutes) runs its parts at the same time, so it is
-    # reported as stuck once it has run longer than this many times its longest part, not after the
+    # DIAAT-408: a recording in parts (over SPLIT_THRESHOLD_SECONDS) runs its parts at the same time,
+    # so it is reported as stuck once it has run longer than this many times its longest part, not after the
     # fixed JOB_STUCK_RUNNING_SECONDS above (which is 1.5 x Azure's 4 hours per file).
     JOB_STUCK_PART_FACTOR: float = 1.5
 
@@ -219,8 +228,10 @@ class Settings(BaseSettings):
 
     @field_validator(
         "MAX_AUDIO_DURATION_SECONDS",
+        "SPLIT_THRESHOLD_SECONDS",
         "PART_TARGET_SECONDS",
         "MAX_PARALLEL_PARTS",
+        "PART_POLL_BATCH_SIZE",
         "MAX_UPLOAD_BYTES",
         "PREPARE_POLL_INTERVAL_SECONDS",
         "PREPARE_MAX_CONCURRENT",
@@ -243,6 +254,7 @@ class Settings(BaseSettings):
     @field_validator(
         "MAX_AUDIO_DURATION_SECONDS",
         "MAX_PARALLEL_PARTS",
+        "PART_POLL_BATCH_SIZE",
         "MAX_UPLOAD_BYTES",
         "PREPARE_POLL_INTERVAL_SECONDS",
         "PREPARE_MAX_CONCURRENT",
@@ -267,12 +279,13 @@ class Settings(BaseSettings):
             raise ValueError("JOB_STUCK_PART_FACTOR must be greater than 0")
         return v
 
-    @field_validator("PART_TARGET_SECONDS")
+    @field_validator("PART_TARGET_SECONDS", "SPLIT_THRESHOLD_SECONDS")
     @classmethod
-    def validate_part_target(cls, v: int) -> int:
-        # Azure's limit is per file: a part over it would be accepted and then failed.
+    def validate_part_target(cls, v: int, info: ValidationInfo) -> int:
+        # Azure's limit is per file: a part over it, or an unsplit recording over it, would be
+        # accepted and then failed.
         if not 1 <= v <= AZURE_BATCH_FILE_LIMIT_SECONDS:
-            raise ValueError(f"PART_TARGET_SECONDS must be between 1 and {AZURE_BATCH_FILE_LIMIT_SECONDS} seconds")
+            raise ValueError(f"{info.field_name} must be between 1 and {AZURE_BATCH_FILE_LIMIT_SECONDS} seconds")
         return v
 
     @model_validator(mode="after")

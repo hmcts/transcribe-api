@@ -12,10 +12,10 @@ does what the upload request used to do, for each such job:
    handling as a job submitted by the request);
 5. delete the original.
 
-A recording over 240 minutes (``AZURE_BATCH_FILE_LIMIT_SECONDS``, Azure's limit per file) is not
-submitted whole. After the length check it is cut into parts (stt/splitter.py: at the longest
-silence near each equal-length boundary), the parts are recorded in ``transcription_job_part``,
-and each is stored and submitted as its own Azure job, up to ``MAX_PARALLEL_PARTS`` at once, part 1
+A recording over ``SPLIT_THRESHOLD_SECONDS`` (by default 240 minutes, ``AZURE_BATCH_FILE_LIMIT_SECONDS``,
+Azure's limit per file) is not submitted whole. After the length check it is cut into parts
+(stt/splitter.py: at the longest silence near each equal-length boundary), the parts are recorded in
+``transcription_job_part``, and each is stored and submitted as its own Azure job, up to ``MAX_PARALLEL_PARTS`` at once, part 1
 first and as soon as its blob is stored, while the full WAV (for playback) is stored beside them.
 A part that fails is retried alone, ``PART_MAX_ATTEMPTS`` times, then fails the job with a message
 naming the part. Resuming. The part rows are the durable record: a part with its Azure job recorded
@@ -157,7 +157,7 @@ class ClaimedJob:
 class PreparedAudio:
     audio_url: str
     duration_seconds: float | None
-    # A recording over 240 minutes: the full WAV (not stored yet) and the parts cut from it, with the
+    # A recording over the split threshold: the full WAV (not stored yet) and the parts cut from it, with the
     # way each part's start was chosen. Empty for a recording that is submitted whole.
     wav_path: Path | None = None
     parts: tuple[CutPart, ...] = ()
@@ -340,11 +340,11 @@ class PreparationService:
             )
 
     async def _convert_and_store(self, job: ClaimedJob, tmp: Path) -> PreparedAudio:
-        """Steps 1 to 3 (and, for a recording over 240 minutes, the cutting into parts instead of
-        storing the WAV: that is stored beside the parts, see ``_submit_parts``). The ``preparation``
-        stage (``preparation.started`` / ``.completed`` / ``.failed``) covers them; a failure that
-        retrying will not mend ends it as a failure (the file's fault), one that may pass as an error
-        (ours or storage's)."""
+        """Steps 1 to 3 (and, for a recording over the split threshold or with parts an interrupted attempt
+        recorded, the cutting into parts instead of storing the WAV: that is stored beside the parts, see
+        ``_submit_parts``). The ``preparation`` stage (``preparation.started`` / ``.completed`` /
+        ``.failed``) covers them; a failure that retrying will not mend ends it as a failure (the file's
+        fault), one that may pass as an error (ours or storage's)."""
         storage = self.storage
         with stage(STAGE_PREPARATION, link_from=job.trace_parent) as preparation:
             try:
@@ -359,8 +359,9 @@ class PreparationService:
                     preparation.set_attribute("audio.duration_seconds", duration)
                     await self._check_length(duration)
                 audio_url = await storage.url(job.audio_blob_path)
-                if duration is not None and duration > AZURE_BATCH_FILE_LIMIT_SECONDS:
-                    parts, kinds = await self._split(job, wav_path, duration, tmp)
+                recorded = await asyncio.to_thread(self._recorded_parts, job.id)
+                if duration is not None and (recorded or duration > self._split_threshold()):
+                    parts, kinds = await self._split(job, wav_path, duration, tmp, recorded)
                     return PreparedAudio(audio_url, duration, wav_path, tuple(parts), tuple(kinds))
                 await self._store(storage, job, wav_path)
             except PreparationFailed as exc:
@@ -371,8 +372,11 @@ class PreparationService:
                 raise
             return PreparedAudio(audio_url=audio_url, duration_seconds=duration)
 
+    def _split_threshold(self) -> float:
+        return min(self.settings.SPLIT_THRESHOLD_SECONDS, AZURE_BATCH_FILE_LIMIT_SECONDS)
+
     async def _split(
-        self, job: ClaimedJob, wav_path: Path, duration: float, tmp: Path
+        self, job: ClaimedJob, wav_path: Path, duration: float, tmp: Path, recorded: list[tuple[float, float, str]]
     ) -> tuple[list[CutPart], list[str]]:
         """Cut the WAV into parts, in the ``splitting`` stage. On a first attempt the parts are
         planned (stt/splitter.py); when parts are already recorded for the job (an attempt that was
@@ -381,7 +385,6 @@ class PreparationService:
         parts_dir = tmp / "parts"
         await run_to_completion(parts_dir.mkdir)
         limit = AZURE_BATCH_FILE_LIMIT_SECONDS
-        recorded = await asyncio.to_thread(self._recorded_parts, job.id)
         with stage(STAGE_SPLITTING, attributes={"audio.duration_seconds": duration}) as splitting:
             try:
                 if recorded:
@@ -395,7 +398,12 @@ class PreparationService:
                             raise PreparationRetry(CODE_SPLIT_MISMATCH)
                 else:
                     plan, cut = await split_wav(
-                        wav_path, duration, parts_dir, target=self.settings.PART_TARGET_SECONDS, limit=limit
+                        wav_path,
+                        duration,
+                        parts_dir,
+                        target=self.settings.PART_TARGET_SECONDS,
+                        limit=limit,
+                        threshold=self._split_threshold(),
                     )
                     kinds = [p.cut_kind for p in plan]
             except SplitError as exc:
@@ -708,7 +716,7 @@ class PreparationService:
 
     async def _cleanup_parts(self, job_id: UUID) -> None:
         """A failed job's part blobs and Azure jobs are deleted (best effort: a job that has none, as
-        every job of 240 minutes or less, costs one query)."""
+        every job that was not split, costs one query)."""
         try:
             await cleanup_job_parts(job_id, storage=self.storage, engine=get_engine())
         except Exception as exc:
