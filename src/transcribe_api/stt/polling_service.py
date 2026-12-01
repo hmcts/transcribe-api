@@ -73,8 +73,6 @@ from transcribe_api.stt.speech_telemetry import speech_config_attributes
 
 logger = logging.getLogger(__name__)
 
-_POLL_BATCH_SIZE = 10
-
 
 @dataclass(frozen=True)
 class _PendingJob:

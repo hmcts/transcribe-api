@@ -240,6 +240,16 @@ async def test_a_recording_within_the_limit_takes_the_unchanged_single_file_path
     assert _exists(job.audio_blob_path)  # the WAV is stored whole, as ever
 
 
+async def test_a_recording_over_the_split_threshold_is_split_though_within_azures_limit(engine, azure, mocker):
+    mocker.patch.object(get_settings(), "SPLIT_THRESHOLD_SECONDS", 15)
+    job = _waiting(engine, pattern=(("t", 9.0), ("s", 2.0), ("t", 9.0)))  # 20 s: within the 30 s limit
+    await _prepare()
+
+    parts = _parts(engine, job.id)
+    assert [p.part_index for p in parts] == [1, 2] and [p.cut_kind for p in parts] == ["start", "silence"]
+    assert reload_job(engine, job.id).status == JobStatus.SUBMITTED
+
+
 async def test_the_idempotency_key_stays_on_the_job_and_the_parts_have_none(engine, azure):
     job = _waiting(engine, idempotency_key="key-9")
     await _prepare()

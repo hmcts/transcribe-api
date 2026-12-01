@@ -111,6 +111,27 @@ def test_a_recording_at_or_under_the_limit_is_one_part_whatever_the_target():
     assert len(plan_parts(0.5, [], target=12_600.0)) == 1
 
 
+def test_a_recording_over_the_split_threshold_is_split_though_within_the_limit():
+    assert len(plan_parts(7_200.0, [], target=3_600.0)) == 1
+    parts = plan_parts(7_200.0, [], target=3_600.0, threshold=3_600.0)
+    assert [round(p.duration) for p in parts] == [3_600, 3_600]
+    assert len(plan_parts(3_600.0, [], target=3_600.0, threshold=3_600.0)) == 1
+
+
+def test_a_recording_over_the_split_threshold_is_at_least_two_parts_whatever_the_target():
+    parts = plan_parts(7_200.0, [], target=12_600.0, threshold=3_600.0)
+    assert len(parts) == 2
+
+
+def test_a_threshold_above_the_limit_does_not_raise_it():
+    assert len(plan_parts(20_000.0, [], target=12_600.0, threshold=30_000.0)) == 2
+
+
+def test_six_and_a_half_hours_is_seven_parts_of_under_an_hour_with_the_default_target():
+    parts = plan_parts(23_220.0, [], target=3_600.0)
+    assert len(parts) == 7 and max(p.duration for p in parts) <= 3_600.0
+
+
 def test_eight_hours_is_three_parts_of_about_two_hours_forty_with_the_default_target():
     parts = plan_parts(28_800.0, [], target=12_600.0)
     assert [round(p.duration) for p in parts] == [9_600, 9_600, 9_600]

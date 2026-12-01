@@ -12,10 +12,10 @@ does what the upload request used to do, for each such job:
    handling as a job submitted by the request);
 5. delete the original.
 
-A recording over 240 minutes (``AZURE_BATCH_FILE_LIMIT_SECONDS``, Azure's limit per file) is not
-submitted whole. After the length check it is cut into parts (stt/splitter.py: at the longest
-silence near each equal-length boundary), the parts are recorded in ``transcription_job_part``,
-and each is stored and submitted as its own Azure job, up to ``MAX_PARALLEL_PARTS`` at once, part 1
+A recording over ``SPLIT_THRESHOLD_SECONDS`` (by default 240 minutes, ``AZURE_BATCH_FILE_LIMIT_SECONDS``,
+Azure's limit per file) is not submitted whole. After the length check it is cut into parts
+(stt/splitter.py: at the longest silence near each equal-length boundary), the parts are recorded in
+``transcription_job_part``, and each is stored and submitted as its own Azure job, up to ``MAX_PARALLEL_PARTS`` at once, part 1
 first and as soon as its blob is stored, while the full WAV (for playback) is stored beside them.
 A part that fails is retried alone, ``PART_MAX_ATTEMPTS`` times, then fails the job with a message
 naming the part. Resuming. The part rows are the durable record: a part with its Azure job recorded
@@ -359,7 +359,7 @@ class PreparationService:
                     preparation.set_attribute("audio.duration_seconds", duration)
                     await self._check_length(duration)
                 audio_url = await storage.url(job.audio_blob_path)
-                if duration is not None and duration > AZURE_BATCH_FILE_LIMIT_SECONDS:
+                if duration is not None and duration > self._split_threshold():
                     parts, kinds = await self._split(job, wav_path, duration, tmp)
                     return PreparedAudio(audio_url, duration, wav_path, tuple(parts), tuple(kinds))
                 await self._store(storage, job, wav_path)
@@ -370,6 +370,9 @@ class PreparationService:
                 preparation.error(exc.code)
                 raise
             return PreparedAudio(audio_url=audio_url, duration_seconds=duration)
+
+    def _split_threshold(self) -> float:
+        return min(self.settings.SPLIT_THRESHOLD_SECONDS, AZURE_BATCH_FILE_LIMIT_SECONDS)
 
     async def _split(
         self, job: ClaimedJob, wav_path: Path, duration: float, tmp: Path
@@ -395,7 +398,12 @@ class PreparationService:
                             raise PreparationRetry(CODE_SPLIT_MISMATCH)
                 else:
                     plan, cut = await split_wav(
-                        wav_path, duration, parts_dir, target=self.settings.PART_TARGET_SECONDS, limit=limit
+                        wav_path,
+                        duration,
+                        parts_dir,
+                        target=self.settings.PART_TARGET_SECONDS,
+                        limit=limit,
+                        threshold=self._split_threshold(),
                     )
                     kinds = [p.cut_kind for p in plan]
             except SplitError as exc:

@@ -261,7 +261,7 @@ flowchart TB
   prepok{"Decodable and<br/>within the limit?"}
   big{"Over 240 minutes<br/>(Azure limit per file)?"}
   whole["Worker stores the WAV<br/>uploads/user/id.wav and submits the job"]
-  split["Worker cuts the WAV at silences into parts of at most 3 h 30 m,<br/>records them (transcription_job_part) and stores the full WAV"]
+  split["Worker cuts the WAV at silences into parts of about 1 h,<br/>records them (transcription_job_part) and stores the full WAV"]
   partsub["Each part is stored and submitted as its own Azure job,<br/>up to MAX_PARALLEL_PARTS at once; a failed part is retried alone"]
   partok{"Every part<br/>submitted?"}
   speech["Azure Speech fetches the audio from Blob Storage<br/>and transcribes it (each part separately)"]
