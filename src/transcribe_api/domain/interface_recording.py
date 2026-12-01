@@ -602,7 +602,7 @@ def fail_exhausted_preparations(
     return [job for job in seen if mark_preparation_failed(session, job.id, message)]
 
 
-# DIAAT-408: the parts of a recording over 240 minutes (stt/preparation_service.py) ---------------
+# DIAAT-408: the parts of a split recording (stt/preparation_service.py) ---------------------------
 
 
 @dataclass(frozen=True)
@@ -680,7 +680,7 @@ def blob_used_by_another_job(
 
 
 def get_job_parts(session: Session, job_id: UUID) -> list[TranscriptionJobPart]:
-    """The job's parts, in order (empty for a job of 240 minutes or less)."""
+    """The job's parts, in order (empty for a job that was not split)."""
     return list(
         session.exec(
             select(TranscriptionJobPart)

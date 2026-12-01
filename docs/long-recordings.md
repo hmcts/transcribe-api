@@ -244,7 +244,7 @@ per job being prepared, beside the original while it is downloaded.
 
 ## Progress (DIAAT-435)
 
-A recording over 240 minutes is `pending` for as long as the worker converts, cuts and submits it, and `succeeded` only once every
+A recording in parts is `pending` for as long as the worker converts, cuts and submits it, and `succeeded` only once every
 part is transcribed and the transcript assembled, so the job's status alone says little about how far it has got. Every job
 (`GET /jobs`, `GET /jobs/{id}` and the other routes that return a job) and every day of a hearing (`GET /hearings/{id}` days, and the
 day summaries of `GET /hearings`) carries a `progress` object, derived from state the job already has (`domain/job_progress.py`):

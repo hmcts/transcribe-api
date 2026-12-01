@@ -23,7 +23,7 @@ flowchart TB
   queued["Job status: submitted"]
   prep["Worker claims the pending job, downloads the original,<br/>converts it and checks the exact length"]
   prepok{"Decodable and<br/>within the limit?"}
-  big{"Over 240 minutes<br/>(Azure limit per file)?"}
+  big{"Over SPLIT_THRESHOLD_SECONDS<br/>(default 240 minutes)?"}
   whole["Worker stores the WAV<br/>uploads/user/id.wav and submits the job"]
   split["Worker cuts the WAV at silences into parts of about 1 h,<br/>records them (transcription_job_part) and stores the full WAV"]
   partsub["Each part is stored and submitted as its own Azure job,<br/>up to MAX_PARALLEL_PARTS at once; a failed part is retried alone"]

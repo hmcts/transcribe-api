@@ -306,8 +306,8 @@ def _record_delivery(delivered: bool, notification: str) -> None:
 
 # DIAAT-408: recordings in parts ---------------------------------------------------------------------
 #
-# A recording over 240 minutes is several Azure jobs (transcription_job_part); the job has none of its
-# own, so it is polled through its part rows. Each poll takes the parts polled longest ago (SKIP
+# A recording over SPLIT_THRESHOLD_SECONDS (by default 240 minutes) is several Azure jobs
+# (transcription_job_part); the job has none of its own, so it is polled through its part rows. Each poll takes the parts polled longest ago (SKIP
 # LOCKED, so two pollers take different parts; a poll stamps the part), records Running/Succeeded/
 # Failed, and then looks for jobs whose parts have all succeeded and assembles them. See
 # domain/interface_recording.py for the conditional writes that make a late answer harmless.

@@ -157,7 +157,7 @@ class ClaimedJob:
 class PreparedAudio:
     audio_url: str
     duration_seconds: float | None
-    # A recording over 240 minutes: the full WAV (not stored yet) and the parts cut from it, with the
+    # A recording over the split threshold: the full WAV (not stored yet) and the parts cut from it, with the
     # way each part's start was chosen. Empty for a recording that is submitted whole.
     wav_path: Path | None = None
     parts: tuple[CutPart, ...] = ()
@@ -340,7 +340,7 @@ class PreparationService:
             )
 
     async def _convert_and_store(self, job: ClaimedJob, tmp: Path) -> PreparedAudio:
-        """Steps 1 to 3 (and, for a recording over 240 minutes, the cutting into parts instead of
+        """Steps 1 to 3 (and, for a recording over the split threshold, the cutting into parts instead of
         storing the WAV: that is stored beside the parts, see ``_submit_parts``). The ``preparation``
         stage (``preparation.started`` / ``.completed`` / ``.failed``) covers them; a failure that
         retrying will not mend ends it as a failure (the file's fault), one that may pass as an error
@@ -716,7 +716,7 @@ class PreparationService:
 
     async def _cleanup_parts(self, job_id: UUID) -> None:
         """A failed job's part blobs and Azure jobs are deleted (best effort: a job that has none, as
-        every job of 240 minutes or less, costs one query)."""
+        every job that was not split, costs one query)."""
         try:
             await cleanup_job_parts(job_id, storage=self.storage, engine=get_engine())
         except Exception as exc:

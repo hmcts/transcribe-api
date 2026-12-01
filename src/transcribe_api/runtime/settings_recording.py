@@ -94,7 +94,7 @@ class Settings(BaseSettings):
     # measured on AAT, which would put a 1 GiB upload past the gateway's 30 s). Each in-flight
     # block is held in memory: 8 x 4 MiB. Used by the asynchronous upload path only.
     BLOB_UPLOAD_CONCURRENCY: int = 8
-    # DIAAT-408: a part of a recording over 240 minutes is stored and submitted up to this many times
+    # DIAAT-408: a part of a split recording is stored and submitted up to this many times
     # (a failed part is retried alone) before the job fails, and waits this long (times the attempt
     # number) between tries.
     PART_MAX_ATTEMPTS: int = 3
@@ -116,8 +116,8 @@ class Settings(BaseSettings):
     # 4-hour recording has not been measured: revisit this once it has been.
     JOB_STUCK_WAITING_SECONDS: int = 30 * 60
     JOB_STUCK_RUNNING_SECONDS: int = 6 * 60 * 60
-    # DIAAT-408: a recording in parts (over 240 minutes) runs its parts at the same time, so it is
-    # reported as stuck once it has run longer than this many times its longest part, not after the
+    # DIAAT-408: a recording in parts (over SPLIT_THRESHOLD_SECONDS) runs its parts at the same time,
+    # so it is reported as stuck once it has run longer than this many times its longest part, not after the
     # fixed JOB_STUCK_RUNNING_SECONDS above (which is 1.5 x Azure's 4 hours per file).
     JOB_STUCK_PART_FACTOR: float = 1.5
 
