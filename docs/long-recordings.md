@@ -197,8 +197,9 @@ conversion), or by the worker for a job that was deferred.
   the clerk uploads the recording again. Resubmitting a part happens only while the job is being prepared (above).
 - **Billing and duration**: the Speech usage recorded for the job is the sum of the parts' durations as Azure reported them (a part
   Azure gave no duration for counts at the length it was cut to, and the source is then `estimate`); the job's
-  `audio_duration_seconds` stays the recording's length (it equals the sum of the parts by construction; if they ever differ by more
-  than a second a warning is logged and the recording's length is kept). `transcription_duration_seconds` is the longest part's, as
+  `audio_duration_seconds` is the recording's length, which equals the sum of the parts by construction (the worker measures the WAV
+  and stores that length, see "Progress"). If the stored length still differs from the sum of the parts by more than 2 % or 30 s,
+  the assembly replaces it with the sum, in the same UPDATE that saves the transcript, and logs it at info. `transcription_duration_seconds` is the longest part's, as
   the parts run at the same time; the provenance names the first part's Azure job and model.
 - **Cleanup**: on completion and on failure every part blob and Azure job is deleted with the same code (`cleanup_job_parts`); what
   cannot be deleted is recorded on the job (`needs_cleanup`, `cleanup_failure_reason`), never fails a finished job, and is tried
@@ -230,6 +231,29 @@ conversion), or by the worker for a job that was deferred.
 
 Temporary disk for a recording in parts: the converted WAV and its parts (about 115 MB per hour each, so about 4.6 GB for 20 hours)
 per job being prepared, beside the original while it is downloaded.
+
+## Progress (DIAAT-435)
+
+A recording over 240 minutes is `pending` for as long as the worker converts, cuts and submits it, and `succeeded` only once every
+part is transcribed and the transcript assembled, so the job's status alone says little about how far it has got. Every job
+(`GET /jobs`, `GET /jobs/{id}` and the other routes that return a job) and every day of a hearing (`GET /hearings/{id}` days, and the
+day summaries of `GET /hearings`) carries a `progress` object, derived from state the job already has (`domain/job_progress.py`):
+
+| Field | Meaning |
+|---|---|
+| `stage` | `queued`: `pending` and not yet taken by the worker (a job submitted by its request, or one waiting for its first preparation attempt). `preparing`: `pending` with a preparation attempt started (`preparation_attempts` > 0 while the original is still waiting) or with its parts recorded. `transcribing`: `submitted` or `running` with a part not yet succeeded (a single file: until Azure finishes). `assembling`: `submitted` or `running` with every part succeeded: the poller is assembling the transcript (a recording in parts only; the job is `succeeded` in the same UPDATE that saves the transcript). `completed`, `failed`: `succeeded`, `failed`. |
+| `parts_total` | The job's part rows; 1 for a recording transcribed in one piece (submitted by its request, or with an Azure job of its own); `null` while a job waiting for the worker has not been measured yet (or failed before it was). |
+| `parts_done` | The parts that have succeeded (1 of 1 for a finished single file). |
+| `submitted_at` | When the job went to Azure Speech (`submitted`): its Azure job was created, or the last of its parts was. `null` before then, and for jobs submitted before migration 0020. |
+
+The part counts of a page of jobs or hearings are read in one grouped query, not one per job. The fields are additive: a client that
+does not read them is unaffected.
+
+**The length the progress is estimated from.** `audio_duration_seconds` starts as the length the browser reported, which can be
+wrong for some formats. When the worker has converted the recording it measures the WAV and replaces the stored length if the two
+differ by more than 2 % or by more than 30 s (either), logging the correction at info (`corrected_duration`); a length within both is
+kept as it was, and so is any length when nothing was measured. A job converted in its request (`async_upload_preparation` off) is
+never measured by the worker, so it keeps the browser's length.
 
 ## Long recordings: rollout, rollback and operation (DIAAT-408)
 

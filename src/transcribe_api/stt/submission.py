@@ -308,6 +308,7 @@ async def _submit_to_speech(
         job.batch_job_url = job_url
         job.batch_job_status = BatchJobStatus.NOT_STARTED
         job.status = JobStatus.SUBMITTED
+        job.submitted_at = datetime.now(UTC)
         job = save_job(session, job)
 
         logger.info("Batch job submitted: job_id=%s azure_job_id=%s", job.id, batch_job_id)

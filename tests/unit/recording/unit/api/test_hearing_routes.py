@@ -15,6 +15,7 @@ from uuid import UUID, uuid4
 
 import pytest
 from fastapi.testclient import TestClient
+from sqlalchemy import event
 from sqlmodel import Session
 
 from tests.unit.jurisdiction_fixtures import IAC_JURISDICTION_ID
@@ -23,7 +24,7 @@ from transcribe_api.api.app import create_app
 from transcribe_api.domain.auth.app_token import Context
 from transcribe_api.domain.auth.auth_models_recording import AuthenticatedUser
 from transcribe_api.domain.auth.dependencies_recording import get_current_user
-from transcribe_api.domain.models_recording import Hearing, JobStatus, SpeechBatchJob, User
+from transcribe_api.domain.models_recording import Hearing, JobStatus, SpeechBatchJob, TranscriptionJobPart, User
 from transcribe_api.runtime import settings_dictation, settings_recording
 from transcribe_api.runtime.db_recording import get_session
 from transcribe_api.stt import local_storage
@@ -111,7 +112,7 @@ def _day(
         hearing_id=hearing_id,
         hearing_date=day,
         created_datetime=created,
-        source_blob_path=None,
+        source_blob_path=fields.pop("source_blob_path", None),
         jurisdiction_id=fields.pop("jurisdiction_id", IAC_JURISDICTION_ID),
         **fields,
     )
@@ -614,3 +615,93 @@ def test_asking_for_one_day_loads_only_that_days_transcript(client, engine):
     day_2 = _day(engine, hearing_id, day=date(2026, 11, 3))
     body = client.get(f"/api/v1/hearings/{hearing_id}", params={"day": str(day_2.id)}).json()
     assert body["days"][1]["dialogue_entries"][0]["text"] == SPOKEN
+
+
+# Progress (DIAAT-435) ----------------------------------------------------------------------------------
+
+
+def _parts(engine, job_id: UUID, statuses: list[JobStatus]) -> None:
+    with Session(engine) as session:
+        for index, status in enumerate(statuses, start=1):
+            session.add(
+                TranscriptionJobPart(
+                    job_id=job_id,
+                    part_index=index,
+                    part_count=len(statuses),
+                    offset_seconds=0.0,
+                    duration_seconds=1.0,
+                    cut_kind="start",
+                    status=status.value,
+                )
+            )
+        session.commit()
+
+
+def _progress_days(engine, hearing_id: UUID) -> tuple[SpeechBatchJob, SpeechBatchJob, SpeechBatchJob]:
+    """A day transcribed in parts (2 of 3 done), a day being prepared by the worker, and a finished day."""
+    submitted_at = T0 + timedelta(minutes=5)
+    in_parts = _day(engine, hearing_id, day=date(2026, 11, 2), status=JobStatus.RUNNING, submitted_at=submitted_at)
+    _parts(engine, in_parts.id, [JobStatus.SUCCEEDED, JobStatus.RUNNING, JobStatus.SUCCEEDED])
+    preparing = _day(
+        engine,
+        hearing_id,
+        day=date(2026, 11, 3),
+        status=JobStatus.PENDING,
+        source_blob_path=f"incoming/{USER_ID}/x.mp3",
+        preparation_attempts=1,
+    )
+    done = _day(engine, hearing_id, day=date(2026, 11, 4), batch_job_id="b", submitted_at=submitted_at)
+    return in_parts, preparing, done
+
+
+IN_PARTS = {"stage": "transcribing", "parts_total": 3, "parts_done": 2, "submitted_at": "2026-11-02T09:05:00"}
+PREPARING = {"stage": "preparing", "parts_total": None, "parts_done": 0, "submitted_at": None}
+DONE = {"stage": "completed", "parts_total": 1, "parts_done": 1, "submitted_at": "2026-11-02T09:05:00"}
+
+
+def _without_zone(progress: dict) -> dict:
+    # SQLite gives back naive timestamps; Postgres gives them with their offset.
+    at = progress["submitted_at"]
+    return {**progress, "submitted_at": at and at.removesuffix("+00:00")}
+
+
+def test_a_job_says_its_stage_and_how_many_of_its_parts_are_done(client, engine):
+    in_parts, preparing, done = _progress_days(engine, _hearing(engine))
+    assert _without_zone(client.get(f"/api/v1/jobs/{in_parts.id}").json()["progress"]) == IN_PARTS
+    assert _without_zone(client.get(f"/api/v1/jobs/{preparing.id}").json()["progress"]) == PREPARING
+    assert _without_zone(client.get(f"/api/v1/jobs/{done.id}").json()["progress"]) == DONE
+
+
+def test_every_job_of_the_list_says_its_progress(client, engine):
+    in_parts, preparing, done = _progress_days(engine, _hearing(engine))
+    jobs = {j["job_id"]: _without_zone(j["progress"]) for j in client.get("/api/v1/jobs").json()["jobs"]}
+    assert jobs == {str(in_parts.id): IN_PARTS, str(preparing.id): PREPARING, str(done.id): DONE}
+
+
+def test_every_day_of_a_hearing_and_of_the_hearing_list_says_its_progress(client, engine):
+    hearing_id = _hearing(engine)
+    _progress_days(engine, hearing_id)
+    detail = client.get(f"/api/v1/hearings/{hearing_id}").json()
+    assert [_without_zone(d["progress"]) for d in detail["days"]] == [IN_PARTS, PREPARING, DONE]
+    (summary,) = client.get("/api/v1/hearings").json()["hearings"]
+    assert [_without_zone(d["progress"]) for d in summary["days"]] == [IN_PARTS, PREPARING, DONE]
+
+
+def test_the_parts_of_every_day_listed_are_read_in_one_query(client, engine):
+    for _ in range(3):
+        _progress_days(engine, _hearing(engine))
+    statements: list[str] = []
+
+    def record(_conn, _cursor, statement, *_args):
+        statements.append(statement)
+
+    event.listen(engine, "before_cursor_execute", record)
+    try:
+        assert client.get("/api/v1/hearings").status_code == 200
+        hearings_reads = sum("transcription_job_part" in s for s in statements)
+        statements.clear()
+        assert client.get("/api/v1/jobs").status_code == 200
+        jobs_reads = sum("transcription_job_part" in s for s in statements)
+    finally:
+        event.remove(engine, "before_cursor_execute", record)
+    assert (hearings_reads, jobs_reads) == (1, 1)

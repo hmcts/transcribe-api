@@ -35,6 +35,7 @@ from pydantic import BaseModel, Field, field_validator
 from slowapi import Limiter
 from slowapi.util import get_remote_address
 from sqlalchemy.exc import IntegrityError, OperationalError
+from sqlalchemy.orm import object_session
 from sqlmodel import Session
 
 from transcribe_api.domain import feature_flags
@@ -79,6 +80,7 @@ from transcribe_api.domain.interface_recording import (
     record_correction_dataset_entry,
 )
 from transcribe_api.domain.job_history import hearing_history, job_history
+from transcribe_api.domain.job_progress import PartCounts, Stage, job_progress, part_counts
 from transcribe_api.domain.jurisdictions import (
     ActiveJurisdiction,
     job_owner_and_jurisdiction,
@@ -407,6 +409,18 @@ class AccuracyResponse(BaseModel):
     baseline_word_error_rate: float | None = None
 
 
+class JobProgressResponse(BaseModel):
+    """DIAAT-435: how far the job has got (domain/job_progress.py). parts_total is 1 for a recording
+    transcribed in one piece and null while the worker has not yet measured it; parts_done counts the
+    parts transcribed; submitted_at is when the job went to Azure Speech (null before, and for jobs
+    from before DIAAT-435)."""
+
+    stage: Stage
+    parts_total: int | None = None
+    parts_done: int = 0
+    submitted_at: str | None = None
+
+
 class JobResponse(BaseModel):
     job_id: UUID
     status: str
@@ -431,6 +445,7 @@ class JobResponse(BaseModel):
     # DIAAT-428: the hearing this job is a recording day of, and the day.
     hearing_id: UUID | None = None
     hearing_date: date | None = None
+    progress: JobProgressResponse | None = None
 
 
 class ListJobsResponse(BaseModel):
@@ -545,7 +560,24 @@ def _to_dialogue_entries(job: SpeechBatchJob) -> list[DialogueEntry] | None:
     return [_to_dialogue_entry(e) for e in _entries_with_ids(job)]
 
 
-def _to_response(job: SpeechBatchJob, *, with_transcript: bool = True) -> JobResponse:
+def _progress(job: SpeechBatchJob, parts: dict[UUID, PartCounts] | None) -> JobProgressResponse:
+    """``parts``: the part counts of a page of jobs, read at once (part_counts); None for one job, whose
+    parts are read here."""
+    if parts is None:
+        session = object_session(job)
+        parts = part_counts(session, [job.id]) if session is not None else {}
+    progress = job_progress(job, parts.get(job.id))
+    return JobProgressResponse(
+        stage=progress.stage,
+        parts_total=progress.parts_total,
+        parts_done=progress.parts_done,
+        submitted_at=_iso(progress.submitted_at),
+    )
+
+
+def _to_response(
+    job: SpeechBatchJob, *, with_transcript: bool = True, parts: dict[UUID, PartCounts] | None = None
+) -> JobResponse:
     entries = _to_dialogue_entries(job) if with_transcript else None
     accuracy = None
     needs_review = None
@@ -661,6 +693,7 @@ def _to_response(job: SpeechBatchJob, *, with_transcript: bool = True) -> JobRes
         model_display_name=job.model_display_name,
         hearing_id=hearing_of(job),
         hearing_date=day_date(job),
+        progress=_progress(job, parts),
     )
 
 
@@ -1360,8 +1393,9 @@ async def list_jobs(
         else:
             audit_records.append(refusal)
     jobs = owned
+    parts = part_counts(session, [j.id for j in jobs])
     response = ListJobsResponse(
-        jobs=[_to_response(j) for j in jobs],
+        jobs=[_to_response(j, parts=parts) for j in jobs],
         total=total,
         limit=limit,
         offset=offset,
@@ -2349,6 +2383,7 @@ class HearingDaySummaryResponse(BaseModel):
     model_identifier: str | None = None
     model_display_name: str | None = None
     error_message: str | None = None
+    progress: JobProgressResponse | None = None
 
 
 class _HearingFields(BaseModel):
@@ -2407,7 +2442,9 @@ def _hearing_fields(hearing: HearingRecord, days: list[SpeechBatchJob]) -> dict[
     }
 
 
-def _hearing_summary(hearing: HearingRecord, days: list[SpeechBatchJob]) -> HearingSummaryResponse:
+def _hearing_summary(
+    hearing: HearingRecord, days: list[SpeechBatchJob], parts: dict[UUID, PartCounts]
+) -> HearingSummaryResponse:
     return HearingSummaryResponse(
         **_hearing_fields(hearing, days),
         days=[
@@ -2423,6 +2460,7 @@ def _hearing_summary(hearing: HearingRecord, days: list[SpeechBatchJob]) -> Hear
                 model_identifier=day.model_identifier,
                 model_display_name=day.model_display_name,
                 error_message=day.error_message,
+                progress=_progress(day, parts),
             )
             for number, day in enumerate(days, start=1)
         ],
@@ -2454,8 +2492,9 @@ async def list_hearings(
     """The caller's hearings in the jurisdiction they work in, the one with the latest upload first: a
     summary of each and of its days, never a transcript. Not audited as a view (as GET /jobs)."""
     entries, total = list_hearings_paginated(session, current_user.id, jurisdiction.id, limit=limit, offset=offset)
+    parts = part_counts(session, [day.id for entry in entries for day in entry.days])
     return ListHearingsResponse(
-        hearings=[_hearing_summary(entry.hearing, entry.days) for entry in entries],
+        hearings=[_hearing_summary(entry.hearing, entry.days, parts) for entry in entries],
         total=total,
         limit=limit,
         offset=offset,
@@ -2479,9 +2518,12 @@ async def get_hearing(
         raise HTTPException(status_code=404, detail="Day not found")
     for each in days:
         _assert_job_owner(each, current_user, "transcript", "read")
+    parts = part_counts(session, [each.id for each in days])
     with audited("transcript.view", current_user.id, hearing_id, "hearing") as audit:
         responses = [
-            HearingDayResponse(**dict(_to_response(each, with_transcript=day in (None, each.id))), day_number=number)
+            HearingDayResponse(
+                **dict(_to_response(each, with_transcript=day in (None, each.id), parts=parts)), day_number=number
+            )
             for number, each in enumerate(days, start=1)
         ]
         shown = [str(r.job_id) for r in responses if r.dialogue_entries is not None]
@@ -2516,7 +2558,8 @@ async def set_hearing_date(
         session.add(job)
         touch_hearing(session, hearing_id)
         session.commit()
-    return _hearing_summary(find_hearing(session, hearing_id), days_of(session, hearing_id, transcripts=False))
+    days = days_of(session, hearing_id, transcripts=False)
+    return _hearing_summary(find_hearing(session, hearing_id), days, part_counts(session, [d.id for d in days]))
 
 
 @router.delete("/hearings/{hearing_id}", status_code=204)

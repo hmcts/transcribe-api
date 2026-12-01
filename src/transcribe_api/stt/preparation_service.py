@@ -56,6 +56,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlmodel import Session
 
 from transcribe_api.domain import interface_recording as jobs
+from transcribe_api.domain.job_progress import corrected_duration
 from transcribe_api.domain.jurisdictions import jurisdiction_code_for_id
 from transcribe_api.domain.models_recording import JobStatus, SpeechBatchJob
 from transcribe_api.runtime.db_recording import get_engine
@@ -473,16 +474,25 @@ class PreparationService:
             await self._delete_original(job)
 
     def _attach_audio(self, job: ClaimedJob, prepared: PreparedAudio) -> bool:
-        """Record the server's own URL and the exact length on the job. False if the job is gone or
-        is no longer waiting for this attempt."""
+        """Record the server's own URL and the exact length on the job (in place of the one the client
+        gave, unless they agree: corrected_duration). False if the job is gone or is no longer waiting for
+        this attempt."""
         with Session(get_engine()) as session:
             row = jobs.get_job_by_id(session, job.id)
             if row is None or row.status != JobStatus.PENDING or row.batch_job_id is not None:
                 return False
             # Never the URL the client sent: the one the stored WAV has.
             row.audio_url = prepared.audio_url
-            if row.audio_duration_seconds is None and prepared.duration_seconds is not None:
-                row.audio_duration_seconds = prepared.duration_seconds
+            measured = corrected_duration(row.audio_duration_seconds, prepared.duration_seconds)
+            if measured is not None:
+                if row.audio_duration_seconds is not None:
+                    logger.info(
+                        "Job %s: the recording is %.1f s, %.1f s stored: corrected",
+                        job.id,
+                        measured,
+                        row.audio_duration_seconds,
+                    )
+                row.audio_duration_seconds = measured
             jobs.save_job(session, row)
             return True
 

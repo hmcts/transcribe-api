@@ -3095,6 +3095,10 @@ class TestRollbackToHistoryEntry:
 
 
 class TestListJobs:
+    @pytest.fixture(autouse=True)
+    def no_parts(self, mocker):
+        mocker.patch("transcribe_api.api.routes_recording.part_counts", return_value={})
+
     def test_returns_jobs(self, client, as_current_user, mocker):
         jobs = [_make_job(JobStatus.SUCCEEDED), _make_job(JobStatus.PENDING)]
         mocker.patch(

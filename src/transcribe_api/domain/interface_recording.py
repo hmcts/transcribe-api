@@ -844,7 +844,7 @@ def settle_parts_submitted(session: Session, job_id: UUID) -> bool:
     if job is None or job.status != JobStatus.PENDING or job.batch_job_id is not None:
         return False
     job.status = JobStatus.SUBMITTED
-    job.updated_datetime = datetime.now(UTC)
+    job.updated_datetime = job.submitted_at = datetime.now(UTC)
     session.add(job)
     session.commit()
     return True
@@ -938,6 +938,7 @@ def complete_multipart_job(
     model_identifier: str | None,
     model_display_name: str | None,
     provenance: TranscriptProvenance | None,
+    audio_duration_seconds: float | None = None,
 ) -> bool:
     """Save the assembled transcript and finish the job, in **one** UPDATE: either the whole
     transcript is there with the job SUCCEEDED or nothing changed, so no half-assembled transcript is
@@ -957,6 +958,8 @@ def complete_multipart_job(
     }
     if provenance is not None:
         values["provenance"] = provenance.model_copy(update={"generated_at": now}).model_dump(mode="json")
+    if audio_duration_seconds is not None:
+        values["audio_duration_seconds"] = audio_duration_seconds
     changed = session.execute(
         sa_update(SpeechBatchJob)
         .where(SpeechBatchJob.id == job_id, col(SpeechBatchJob.status).in_(_IN_FLIGHT_JOB))

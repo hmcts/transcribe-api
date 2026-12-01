@@ -690,6 +690,9 @@ class SpeechBatchJob(BaseTable, table=True):
     # Set once, atomically, by the replica that reports the job as stuck, so job.stuck
     # is emitted once per job rather than on every poll of every replica.
     stuck_reported_at: datetime | None = Field(default=None, sa_type=DateTime(timezone=True))
+    # DIAAT-435 (0020): when the job went to Azure Speech (SUBMITTED): a single file's Azure job was
+    # created, or the last part of a recording in parts was. NULL until then, and for jobs from before.
+    submitted_at: datetime | None = Field(default=None, sa_type=DateTime(timezone=True))
 
     # DIAAT-286 (0003): the configuration that produced the transcript, written with
     # the results. Configuration only, never content. NULL until the job succeeds.

@@ -288,6 +288,7 @@ def test_assertion_has_no_exception_for_a_system_administrator(tel, mocker):
 def test_list_drops_a_foreign_row_the_user_filter_let_through(tel, mocker):
     own, foreign = _job(CALLER_ID, text="the caller's own hearing"), _job(OWNER_ID)
     mocker.patch(f"{ROUTES}.list_jobs_paginated", return_value=([own, foreign], 2))
+    mocker.patch(f"{ROUTES}.part_counts", return_value={})
 
     response = _client().get("/api/v1/jobs")
 
@@ -302,6 +303,7 @@ def test_list_drops_a_foreign_row_the_user_filter_let_through(tel, mocker):
 
 def test_list_with_only_own_rows_is_not_a_violation(tel, mocker):
     mocker.patch(f"{ROUTES}.list_jobs_paginated", return_value=([_job(CALLER_ID)], 1))
+    mocker.patch(f"{ROUTES}.part_counts", return_value={})
 
     assert _client().get("/api/v1/jobs").status_code == 200
     assert _violations(tel) == []

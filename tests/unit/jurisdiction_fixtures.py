@@ -40,7 +40,7 @@ from transcribe_api.domain.models_dictation import (
     UploadJurisdiction,
     User,
 )
-from transcribe_api.domain.models_recording import Caller, SpeechBatchJob
+from transcribe_api.domain.models_recording import Caller, SpeechBatchJob, TranscriptionJobPart
 
 IAC_JURISDICTION_ID = UUID("6a1c0f3e-3b7d-4c2a-9e51-1ac000000001")
 
@@ -64,6 +64,7 @@ JURISDICTION_TABLES = [
     AuditLog.__table__,
     Caller.__table__,
     SpeechBatchJob.__table__,
+    TranscriptionJobPart.__table__,  # DIAAT-435: read for every job's progress
 ]
 
 
