@@ -135,10 +135,19 @@ async def test_the_events_are_the_job_journeys_with_one_job_created_never_a_seco
     assert tel.events("job.created") == []  # POST /jobs recorded it when it created the job
 
 
-async def test_the_clients_audio_duration_is_kept_when_it_was_given(engine):
-    job = _waiting(engine, audio_duration_seconds=99.0)
+async def test_the_clients_audio_duration_is_kept_when_it_agrees_with_the_measured_one(engine):
+    job = _waiting(engine, audio_duration_seconds=3.01)
     await _prepare_all(PreparationService())
-    assert reload_job(engine, job.id).audio_duration_seconds == 99.0
+    assert reload_job(engine, job.id).audio_duration_seconds == 3.01
+
+
+async def test_a_wrong_audio_duration_from_the_client_is_replaced_by_the_measured_one(engine, caplog):
+    """DIAAT-435: the browser's figure can be wrong; the web's progress is estimated from it."""
+    job = _waiting(engine, audio_duration_seconds=99.0)
+    with caplog.at_level("INFO", logger=prep.logger.name):
+        await _prepare_all(PreparationService())
+    assert reload_job(engine, job.id).audio_duration_seconds == pytest.approx(3.0, abs=0.2)
+    assert "99.0 s stored" in caplog.text
 
 
 async def test_nothing_is_done_while_no_job_is_waiting(engine, no_azure):

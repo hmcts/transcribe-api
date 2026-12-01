@@ -58,7 +58,7 @@ AWARE_TIMESTAMP_COLUMNS = {
 
 # Timestamp columns added after 0002, created timestamptz from the start.
 ADDED_AWARE_TIMESTAMP_COLUMNS = {
-    "transcription_job": ["processing_started_datetime", "stuck_reported_at"],  # 0003
+    "transcription_job": ["processing_started_datetime", "stuck_reported_at", "submitted_at"],  # 0003, 0020
     "jurisdiction": ["created_datetime", "updated_datetime", "signed_off_at"],  # 0004, 0012
     "jurisdiction_membership": ["created_datetime"],  # 0004
     "upload_jurisdiction": ["created_datetime"],  # 0004
@@ -103,7 +103,7 @@ def _alter_type_sql(table: str, column: str, type_sql: str) -> re.Pattern[str]:
 def test_there_is_one_history_with_one_head():
     script = ScriptDirectory.from_config(migrations.alembic_config())
     assert script.get_bases() == ["0001"]
-    assert script.get_heads() == ["0019"]
+    assert script.get_heads() == ["0020"]
 
 
 def test_baseline_creates_every_table(monkeypatch):
@@ -938,8 +938,14 @@ def test_0004_and_0005_keep_every_existing_value_unchanged():
         # Whole rows, as JSON, without the columns 0004 adds.
         added = {
             "user": ["active_jurisdiction_id", "name", "is_active", "sysadmin"],  # 0004, then 0009, then 0014
-            # 0017; 0019 sets hearing_id and hearing_date (test_0019_makes_each_job_a_hearing_...)
-            "transcription_job": ["source_blob_path", "preparation_attempts", "hearing_id", "hearing_date"],
+            # 0017; 0019 sets hearing_id and hearing_date (test_0019_makes_each_job_a_hearing_...); 0020
+            "transcription_job": [
+                "source_blob_path",
+                "preparation_attempts",
+                "hearing_id",
+                "hearing_date",
+                "submitted_at",
+            ],
         }
         tables = (
             "user",

@@ -4,12 +4,15 @@
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
+
 import pytest
 from hmcts_otel import conventions as c
 from hmcts_otel.testing import capture_telemetry
 from sqlmodel import Session
 
 from tests.unit.recording.unit.async_upload_helpers import USER_ID, new_engine
+from transcribe_api.domain import interface_recording as jobs
 from transcribe_api.domain.models_recording import BatchJobStatus, JobStatus, SpeechBatchJob
 from transcribe_api.runtime import settings_recording
 from transcribe_api.runtime.telemetry import configure_telemetry
@@ -120,3 +123,42 @@ async def test_a_refused_submission_of_an_existing_job_fails_it_as_a_request_wou
     assert stored.error_message == "Azure batch transcription submission failed"
     assert stored.idempotency_key is None
     assert [e[c.ERROR_CODE] for e in tel.events("job.finished")] == ["speech.submission_rejected"]
+
+
+# DIAAT-435: when the job went to Azure Speech -----------------------------------------------------------
+
+
+async def test_a_job_records_when_it_was_submitted_whichever_way_it_was(session):
+    before = datetime.now(UTC)
+    in_request = await submission.submit_and_queue_batch_job(
+        session, audio_url="https://x/y.wav", audio_blob_path=BLOB, user_id=USER_ID
+    )
+    deferred = submission.defer_batch_job(session, "https://x/y.wav", SOURCE, audio_blob_path=BLOB, user_id=USER_ID)
+    assert session.get(SpeechBatchJob, deferred.id).submitted_at is None
+    await submission.submit_existing_job(session, deferred)
+
+    for job in (in_request, deferred):
+        stored = session.get(SpeechBatchJob, job.id)
+        assert _aware(stored.submitted_at) >= before
+
+
+async def test_a_refused_submission_records_no_submission(session, mocker):
+    mocker.patch.object(submission, "submit_batch_job", side_effect=BatchSubmissionError("refused"))
+    job = submission.defer_batch_job(session, "https://x/y.wav", SOURCE, audio_blob_path=BLOB, user_id=USER_ID)
+    with pytest.raises(BatchSubmissionError):
+        await submission.submit_existing_job(session, job)
+    session.expire_all()
+    assert session.get(SpeechBatchJob, job.id).submitted_at is None
+
+
+def test_a_job_in_parts_records_when_its_last_part_went_to_azure(session):
+    before = datetime.now(UTC)
+    job = submission.defer_batch_job(session, "https://x/y.wav", SOURCE, audio_blob_path=BLOB, user_id=USER_ID)
+    assert jobs.settle_parts_submitted(session, job.id)
+    session.expire_all()
+    stored = session.get(SpeechBatchJob, job.id)
+    assert stored.status == JobStatus.SUBMITTED and _aware(stored.submitted_at) >= before
+
+
+def _aware(moment: datetime) -> datetime:
+    return moment.replace(tzinfo=UTC) if moment.tzinfo is None else moment  # SQLite gives naive UTC values

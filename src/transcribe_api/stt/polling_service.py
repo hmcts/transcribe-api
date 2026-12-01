@@ -34,6 +34,7 @@ from transcribe_api.domain.interface_recording import (
     save_job_results,
     update_job_batch_status,
 )
+from transcribe_api.domain.job_progress import corrected_duration
 from transcribe_api.domain.jurisdictions import jurisdiction_code_for_id
 from transcribe_api.domain.models_recording import BatchJobStatus, JobStatus
 from transcribe_api.domain.provenance_recording import TranscriptProvenance, build_provenance
@@ -640,7 +641,7 @@ class _PartPolling:
                     model_display_name=model_display_name,
                     speaker_steps=speaker_steps,
                 )
-                self._check_part_durations(job_id, context, rows)
+                audio_duration_seconds = self._check_part_durations(job_id, context, rows)
 
                 with (
                     stage(STAGE_PERSISTENCE) as persistence,
@@ -654,6 +655,7 @@ class _PartPolling:
                         model_identifier,
                         model_display_name,
                         provenance,
+                        audio_duration_seconds,
                     )
             if not won:
                 logger.info("Job %s was already assembled or has failed: nothing more to do", job_id)
@@ -693,16 +695,26 @@ class _PartPolling:
                 session.expunge(row)
             return rows
 
-    def _check_part_durations(self, job_id: UUID, context: _PendingJob, rows: list) -> None:
-        """The recording's length (``audio_duration_seconds``, kept as it is) and the sum of its parts
-        agree by construction (the parts were cut from it and measured); if they ever do not, say so."""
+    def _check_part_durations(self, job_id: UUID, context: _PendingJob, rows: list) -> float | None:
+        """The length to store for the recording in place of ``audio_duration_seconds``, or None to keep
+        it. They agree by construction (the parts were cut from the measured WAV and measured), unless the
+        stored length is one the client gave that the worker did not replace: then the parts' sum is it."""
         total = sum(row.duration_seconds for row in rows)
         recorded = context.audio_duration_seconds
-        if recorded is not None and abs(total - recorded) > 1.0:
-            logger.warning("Job %s: its parts add up to %.1f s, the recording is %.1f s", job_id, total, recorded)
+        corrected = corrected_duration(recorded, total)
+        if corrected is not None and recorded is not None:
+            logger.info("Job %s: its parts add up to %.1f s, %.1f s stored: corrected", job_id, total, recorded)
+        return corrected
 
     def _complete(
-        self, job_id, merged, transcription_duration_seconds, model_identifier, model_display_name, provenance
+        self,
+        job_id,
+        merged,
+        transcription_duration_seconds,
+        model_identifier,
+        model_display_name,
+        provenance,
+        audio_duration_seconds,
     ) -> bool:
         with Session(get_engine()) as session:
             return jobs_db.complete_multipart_job(
@@ -713,6 +725,7 @@ class _PartPolling:
                 model_identifier=model_identifier,
                 model_display_name=model_display_name,
                 provenance=provenance,
+                audio_duration_seconds=audio_duration_seconds,
             )
 
     async def _fail_assembly(

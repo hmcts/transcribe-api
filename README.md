@@ -128,6 +128,11 @@ operator checklist (not yet executed) are in [`docs/long-recordings.md`](docs/lo
 The effective limit is what `GET /api/flags` returns as `max_recording_seconds`. Turning either flag off needs no deploy and
 fails no job except one over 240 minutes that is still waiting to be prepared (the limit is 240 minutes unless both flags are on).
 
+How far a job has got (DIAAT-435): every job (`GET /jobs`, `GET /jobs/{id}`) and every day of a hearing (`GET /hearings`,
+`GET /hearings/{id}`) carries `progress`: `stage` (`queued`, `preparing`, `transcribing`, `assembling`, `completed` or `failed`),
+`parts_total`, `parts_done` and `submitted_at`. How each is derived is in
+[`docs/long-recordings.md`](docs/long-recordings.md#progress-diaat-435).
+
 ## Database migrations
 
 One Alembic history in `alembic/`. Its first revision, `0001_baseline`, replaced

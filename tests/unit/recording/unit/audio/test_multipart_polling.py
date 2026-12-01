@@ -216,15 +216,26 @@ async def test_the_audio_duration_of_the_job_is_the_recordings_and_agrees_with_t
     )
 
 
-async def test_parts_that_disagree_with_the_recording_are_logged_and_the_recording_length_kept(engine, speech, caplog):
+async def test_parts_that_disagree_with_the_recording_replace_its_length(engine, speech, caplog):
+    """DIAAT-435: the parts were measured from the cut files; the stored length may be the browser's."""
     job = await _prepared(engine)
     with Session(engine) as session:
         session.execute(update(SpeechBatchJob).where(SpeechBatchJob.id == job.id).values(audio_duration_seconds=90.0))
         session.commit()
-    await _poller()._poll_parts_once()
+    with caplog.at_level("INFO", logger=polling_service.logger.name):
+        await _poller()._poll_parts_once()
     row = reload_job(engine, job.id)
-    assert row.status == JobStatus.SUCCEEDED and row.audio_duration_seconds == 90.0
+    assert row.status == JobStatus.SUCCEEDED and row.audio_duration_seconds == pytest.approx(64.0, abs=0.01)
     assert "add up to" in caplog.text
+
+
+async def test_parts_that_agree_with_the_recording_within_the_tolerance_keep_its_length(engine, speech):
+    job = await _prepared(engine)
+    with Session(engine) as session:
+        session.execute(update(SpeechBatchJob).where(SpeechBatchJob.id == job.id).values(audio_duration_seconds=64.5))
+        session.commit()
+    await _poller()._poll_parts_once()
+    assert reload_job(engine, job.id).audio_duration_seconds == 64.5
 
 
 # Billing --------------------------------------------------------------------------------------------
