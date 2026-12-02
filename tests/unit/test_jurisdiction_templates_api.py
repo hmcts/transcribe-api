@@ -1129,12 +1129,23 @@ def test_judges_are_never_asked_a_required_legal_issues_question_with_nothing_to
         session.add(draft)
         session.commit()
         draft_id = draft.id
-    back = as_admin().put(url, json=_issues_asked(required.json(), required=True, stage="draft"))
-    assert back.status_code == 200
+    unfinished = "A judge's unfinished decision made from “ET judgment” must have one chosen"
+    # Only its stage changed: the draft's version is still the template's own.
+    moved = as_admin().put(url, json=_issues_asked(required.json(), required=True, stage="draft"))
+    assert moved.status_code == 200
     kept = as_ltm().delete(f"{FRAMEWORKS}/unfair")
     assert kept.status_code == 409
-    assert "A judge's unfinished decision made from “ET judgment” must have one chosen" in kept.json()["detail"]
+    assert unfinished in kept.json()["detail"]
     assert "Judges must choose one" not in kept.json()["detail"]
+    # Made optional, the template is a new version: the draft's is now an earlier one.
+    back = as_admin().put(url, json=_issues_asked(moved.json(), required=False, stage="draft"))
+    assert back.status_code == 200
+    with Session(jurisdiction_db) as session:
+        row = session.get(JurisdictionTemplate, UUID(template["id"]))
+        assert revision_of(row.sha256, row.fields) != started_with
+    kept = as_ltm().delete(f"{FRAMEWORKS}/unfair")
+    assert kept.status_code == 409
+    assert unfinished in kept.json()["detail"]
     with Session(jurisdiction_db) as session:
         # A day old (an UPDATE: every ORM save stamps updated_datetime with now).
         session.execute(
@@ -1149,8 +1160,9 @@ def test_judges_are_never_asked_a_required_legal_issues_question_with_nothing_to
     # Nor can going back to a version with the required question put it in front of judges.
     with_judges = as_admin().put(url, json=_issues_asked(back.json(), required=False, stage="test")).json()
     versions = _template_history(as_admin(), template["id"])
-    # Newest first: upload, draft (required), test (optional), test (required), draft, test (optional).
-    assert len(versions) == 6
+    # Newest first: upload, draft (required), test (optional), test (required), draft (required),
+    # draft (optional), test (optional).
+    assert len(versions) == 7
     restored = _restore(as_admin(), with_judges, versions[-2]["number"])
     assert restored.status_code == 400
     assert "has no legal frameworks to choose from yet" in restored.json()["detail"]["problems"][0]

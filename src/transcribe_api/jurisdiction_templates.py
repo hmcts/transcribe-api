@@ -650,7 +650,9 @@ def _drafts_needing_frameworks(session: Session, jurisdiction_id: UUID, rows: li
     as it is now, which ``frameworks_needed`` checks already."""
     started: dict[UUID, set[str]] = {}
     for draft in session.exec(
-        select(LiveTranscriptDraft).where(LiveTranscriptDraft.jurisdiction_id == jurisdiction_id)
+        select(LiveTranscriptDraft)
+        .options(defer(LiveTranscriptDraft.transcript))  # type: ignore[arg-type]
+        .where(LiveTranscriptDraft.jurisdiction_id == jurisdiction_id)
     ):
         template = (draft.form_data or {}).get("template")
         if _draft_expired(draft) or not isinstance(template, dict) or not isinstance(template.get("revision"), str):
