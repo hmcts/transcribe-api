@@ -266,7 +266,7 @@ def update_template(
     row = _template(session, code, template_id, lock=True)
     _check_version(row, expected_version)
     setting_history.catch_up(session, row)
-    problems = field_problems(boxes_of(row), fields)
+    problems = field_problems(boxes_of(row), fields) + framework_problems(row.jurisdiction_id, fields, stage)
     if problems:
         raise TemplateProblemsError(problems)
     row.name = _name(name)
@@ -316,7 +316,7 @@ def restore_template(
     except ValueError as exc:
         msg = f"Version {number} cannot be put back: {exc}"
         raise AdminError(msg) from None
-    problems = field_problems(boxes, fields)
+    problems = field_problems(boxes, fields) + framework_problems(row.jurisdiction_id, fields, row.stage)
     if problems and row.stage != STAGE_DRAFT:
         raise TemplateProblemsError(problems)
     setting_history.catch_up(session, row)
@@ -592,6 +592,36 @@ def legal_frameworks(jurisdiction_id: UUID) -> dict[str, str]:
     """The jurisdiction's legal frameworks, as its Legal Text Manager keeps them: id ->
     title, in their order. What a legal issues field offers."""
     return {str(f["id"]): str(f.get("title") or f["id"]) for f in _ordered_frameworks(jurisdiction_id)}
+
+
+def _requires_legal_issues(fields: list[TemplateField]) -> list[TemplateField]:
+    return [f for f in fields if f.type == "legal_issues" and f.required]
+
+
+def framework_problems(jurisdiction_id: UUID, fields: list[TemplateField], stage: str) -> list[str]:
+    """DIAAT-415: a template judges can choose (not a draft) cannot ask a required legal
+    issues question while its jurisdiction has no legal framework to offer: no judge
+    could answer it, so no decision could be submitted."""
+    required = _requires_legal_issues(fields)
+    if stage == STAGE_DRAFT or not required or legal_frameworks(jurisdiction_id):
+        return []
+    return [
+        f"“{f.label}” must be answered, but this jurisdiction has no legal frameworks to choose "
+        "from yet. Ask its Legal Text Manager to add one in Document Content, or make the "
+        "question optional."
+        for f in required
+    ]
+
+
+def templates_needing_frameworks(session: Session, jurisdiction_id: UUID) -> list[str]:
+    """The names of the jurisdiction's templates judges can choose that ask a required
+    legal issues question (DIAAT-415): its last legal framework must stay while any does."""
+    rows = session.exec(
+        select(JurisdictionTemplate)
+        .where(JurisdictionTemplate.jurisdiction_id == jurisdiction_id, JurisdictionTemplate.stage != STAGE_DRAFT)
+        .order_by(JurisdictionTemplate.name)
+    ).all()
+    return [row.name for row in rows if _requires_legal_issues(fields_of(row))]
 
 
 def legal_framework_content(
