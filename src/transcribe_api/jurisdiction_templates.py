@@ -60,7 +60,14 @@ from transcribe_api.documents.uploaded_templates import (
 )
 from transcribe_api.domain.auth.permissions import ROLE_JURISDICTION_ADMIN
 from transcribe_api.domain.jurisdiction_stages import STAGE_DRAFT, STAGE_LIVE, STAGE_TEST, STAGES, sees_template
-from transcribe_api.domain.models_dictation import Jurisdiction, JurisdictionTemplate, RoleAssignment, SettingVersion
+from transcribe_api.domain.models_dictation import (
+    LIVE_DRAFT_MAX_AGE,
+    Jurisdiction,
+    JurisdictionTemplate,
+    LiveTranscriptDraft,
+    RoleAssignment,
+    SettingVersion,
+)
 from transcribe_api.jurisdictions_admin import (
     AdminError,
     ConflictError,
@@ -613,15 +620,82 @@ def framework_problems(jurisdiction_id: UUID, fields: list[TemplateField], stage
     ]
 
 
-def templates_needing_frameworks(session: Session, jurisdiction_id: UUID) -> list[str]:
-    """The names of the jurisdiction's templates judges can choose that ask a required
-    legal issues question (DIAAT-415): its last legal framework must stay while any does."""
+@dataclass(frozen=True)
+class FrameworksNeeded:
+    """What keeps a jurisdiction's last legal framework (DIAAT-415), by template name:
+    templates judges can choose, and templates of unfinished decisions (a draft keeps the
+    version it started with, DIAAT-339), whose required legal issues question asks for one."""
+
+    templates: list[str]
+    drafts: list[str]
+
+    def __bool__(self) -> bool:
+        return bool(self.templates or self.drafts)
+
+
+def frameworks_needed(session: Session, jurisdiction_id: UUID) -> FrameworksNeeded:
     rows = session.exec(
         select(JurisdictionTemplate)
-        .where(JurisdictionTemplate.jurisdiction_id == jurisdiction_id, JurisdictionTemplate.stage != STAGE_DRAFT)
+        .options(defer(JurisdictionTemplate.content))  # type: ignore[arg-type]
+        .where(JurisdictionTemplate.jurisdiction_id == jurisdiction_id)
         .order_by(JurisdictionTemplate.name)
     ).all()
-    return [row.name for row in rows if _requires_legal_issues(fields_of(row))]
+    templates = [row.name for row in rows if row.stage != STAGE_DRAFT and _requires_legal_issues(fields_of(row))]
+    return FrameworksNeeded(templates=templates, drafts=_drafts_needing_frameworks(session, jurisdiction_id, rows))
+
+
+def _drafts_needing_frameworks(session: Session, jurisdiction_id: UUID, rows: list[JurisdictionTemplate]) -> list[str]:
+    """The templates whose version an unfinished decision in the jurisdiction started with
+    asks a required legal issues question. A draft without a version follows the template
+    as it is now, which ``frameworks_needed`` checks already."""
+    started: dict[UUID, set[str]] = {}
+    for draft in session.exec(
+        select(LiveTranscriptDraft).where(LiveTranscriptDraft.jurisdiction_id == jurisdiction_id)
+    ):
+        template = (draft.form_data or {}).get("template")
+        if _draft_expired(draft) or not isinstance(template, dict) or not isinstance(template.get("revision"), str):
+            continue
+        try:
+            started.setdefault(UUID(str(template.get("id"))), set()).add(template["revision"])
+        except ValueError:
+            continue
+    if not started:
+        return []
+    current = {row.id: row for row in rows}
+    needing: set[str] = set()
+    for template_id, revisions in started.items():
+        row = current.get(template_id)
+        if row is not None and revision_of(row.sha256, row.fields) in revisions:
+            if _requires_legal_issues(fields_of(row)):
+                needing.add(row.name)
+            revisions = revisions - {revision_of(row.sha256, row.fields)}
+        if not revisions:
+            continue
+        # Earlier versions, as template_version() serves them (also of a deleted template).
+        for saved in session.exec(
+            select(SettingVersion).where(
+                SettingVersion.kind == setting_history.KIND_TEMPLATE,
+                SettingVersion.object_id == template_id,
+                SettingVersion.jurisdiction_id == jurisdiction_id,
+            )
+        ):
+            snapshot = saved.snapshot
+            if revision_of(snapshot["sha256"], snapshot["fields"]) not in revisions:
+                continue
+            try:
+                fields = [TemplateField.model_validate(f) for f in snapshot["fields"]]
+            except ValueError:
+                continue
+            if _requires_legal_issues(fields):
+                needing.add(row.name if row is not None else snapshot["name"])
+    return sorted(needing)
+
+
+def _draft_expired(draft: LiveTranscriptDraft) -> bool:
+    saved_at = draft.updated_datetime or draft.created_datetime
+    if saved_at.tzinfo is None:
+        saved_at = saved_at.replace(tzinfo=UTC)
+    return datetime.now(UTC) - saved_at > LIVE_DRAFT_MAX_AGE
 
 
 def legal_framework_content(

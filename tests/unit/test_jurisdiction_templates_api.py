@@ -20,12 +20,14 @@ import hashlib
 import json
 import tempfile
 import urllib.parse
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 from uuid import UUID, uuid4
 
 import pytest
 from fastapi import FastAPI
+from sqlalchemy import update
 from sqlalchemy.exc import IntegrityError
 from sqlmodel import Session, select
 
@@ -42,6 +44,7 @@ from transcribe_api.domain.assignments import add_assignment
 from transcribe_api.domain.models_dictation import (
     AuditLog,
     JurisdictionTemplate,
+    LiveTranscriptDraft,
     SettingVersion,
     Transcription,
     TranscriptionJob,
@@ -1108,12 +1111,40 @@ def test_judges_are_never_asked_a_required_legal_issues_question_with_nothing_to
     assert as_ltm().delete(f"{FRAMEWORKS}/wages").status_code == 204
     last = as_ltm().delete(f"{FRAMEWORKS}/unfair")
     assert last.status_code == 409
-    assert "judges must choose one in “ET judgment”" in last.json()["detail"]
+    assert "Judges must choose one in “ET judgment”" in last.json()["detail"]
     assert [f["id"] for f in as_ltm().get("/api/admin/document-content").json()["legal_frameworks"]] == ["unfair"]
-    # Back to draft, it goes.
+
+    # Back to draft, a judge's unfinished decision made from the required version still
+    # needs it (DIAAT-339: a draft keeps the version it started with), for a day.
+    with Session(jurisdiction_db) as session:
+        row = session.get(JurisdictionTemplate, UUID(template["id"]))
+        started_with = revision_of(row.sha256, row.fields)
+        judge = add_user(jurisdiction_db, "judge@et.test")
+        draft = LiveTranscriptDraft(
+            user_id=judge.id,
+            jurisdiction_id=et.id,
+            transcript={},
+            form_data={"template": {"id": template["id"], "values": {"Issues": ["unfair"]}, "revision": started_with}},
+        )
+        session.add(draft)
+        session.commit()
+        draft_id = draft.id
     back = as_admin().put(url, json=_issues_asked(required.json(), required=True, stage="draft"))
     assert back.status_code == 200
-    assert as_ltm().delete(f"{FRAMEWORKS}/unfair").status_code == 204
+    kept = as_ltm().delete(f"{FRAMEWORKS}/unfair")
+    assert kept.status_code == 409
+    assert "A judge's unfinished decision made from “ET judgment” must have one chosen" in kept.json()["detail"]
+    assert "Judges must choose one" not in kept.json()["detail"]
+    with Session(jurisdiction_db) as session:
+        # A day old (an UPDATE: every ORM save stamps updated_datetime with now).
+        session.execute(
+            update(LiveTranscriptDraft)
+            .where(LiveTranscriptDraft.id == draft_id)
+            .values(updated_datetime=datetime.now(UTC) - timedelta(hours=25))
+        )
+        session.commit()
+    gone = as_ltm().delete(f"{FRAMEWORKS}/unfair")
+    assert gone.status_code == 204, gone.text
 
     # Nor can going back to a version with the required question put it in front of judges.
     with_judges = as_admin().put(url, json=_issues_asked(back.json(), required=False, stage="test")).json()

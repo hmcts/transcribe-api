@@ -101,8 +101,10 @@ jurisdiction (DIAAT-415).
 Adding a jurisdiction's **first** legal framework turns its legal wording on; deleting
 its **last** turns it off (for the IAC too). There is no version/409 check: as before,
 the last save wins. The last one cannot be deleted (409, the message names the templates)
-while a template judges can choose (test or live) asks a required Legal issues question
-(DIAAT-415).
+while a template judges can choose (test or live) asks a required Legal issues question,
+or while a judge's unfinished decision (a draft of the last 24 hours) was started with a
+version of a template that does: a draft keeps the version it started with (DIAAT-339),
+whatever happens to the template since (DIAAT-415).
 
 Every change is audited as `jurisdiction.edit` with
 `detail = {"code", "fields": ["legal_wording"], "change", "item"}` (the item's id, never

@@ -67,7 +67,7 @@ from transcribe_api.domain.jurisdictions import (
     WORDING_KEYS,
     ActiveJurisdiction,
 )
-from transcribe_api.domain.models_dictation import Jurisdiction, JurisdictionTemplate
+from transcribe_api.domain.models_dictation import LIVE_DRAFT_MAX_AGE, Jurisdiction, JurisdictionTemplate
 from transcribe_api.runtime.db_connection import get_engine
 from transcribe_api.runtime.log_sanitization import sanitize_for_log
 
@@ -106,10 +106,29 @@ def _write_content(data: dict[str, Any], jurisdiction_id: UUID) -> None:
         raise HTTPException(status_code=500, detail=f"Unable to persist document content: {exc}") from exc
 
 
-def _templates_needing_frameworks(jurisdiction_id: UUID) -> list[str]:
-    """The jurisdiction's templates that keep its last legal framework (DIAAT-415)."""
+def _frameworks_needed(jurisdiction_id: UUID) -> jurisdiction_templates.FrameworksNeeded:
+    """What keeps the jurisdiction's last legal framework (DIAAT-415)."""
     with Session(get_engine()) as session:
-        return jurisdiction_templates.templates_needing_frameworks(session, jurisdiction_id)
+        return jurisdiction_templates.frameworks_needed(session, jurisdiction_id)
+
+
+def _last_framework_kept(needed: jurisdiction_templates.FrameworksNeeded) -> str:
+    """Why the last legal framework cannot be deleted yet, and what lets it go."""
+    reasons = ["This is the last legal framework."]
+    if needed.templates:
+        names = ", ".join(f"“{name}”" for name in needed.templates)
+        reasons.append(
+            f"Judges must choose one in {names}: make its Legal issues question optional, "
+            "or take it back to draft, first."
+        )
+    if needed.drafts:
+        names = ", ".join(f"“{name}”" for name in needed.drafts)
+        hours = int(LIVE_DRAFT_MAX_AGE.total_seconds() // 3600)
+        reasons.append(
+            f"A judge's unfinished decision made from {names} must have one chosen: it can be "
+            f"deleted once that decision is submitted or discarded, or after {hours} hours."
+        )
+    return " ".join(reasons)
 
 
 def _log_admin_content_change(*, admin_id: str, action: str, item_id: str) -> None:
@@ -359,16 +378,9 @@ async def delete_legal_framework(
     if len(data["legal_frameworks"]) == original_len:
         raise HTTPException(status_code=404, detail=f"Legal framework '{item_id}' not found")
     if not data["legal_frameworks"]:
-        needing = _templates_needing_frameworks(scope.jurisdiction.id)
-        if needing:
-            names = ", ".join(f"“{name}”" for name in needing)
-            raise HTTPException(
-                status_code=409,
-                detail=(
-                    f"This is the last legal framework, and judges must choose one in {names}. "
-                    "Make its Legal issues question optional, or take it back to draft, first."
-                ),
-            )
+        needed = _frameworks_needed(scope.jurisdiction.id)
+        if needed:
+            raise HTTPException(status_code=409, detail=_last_framework_kept(needed))
     _write_content(data, scope.jurisdiction.id)
     _record_content_change(scope, "deleted legal framework", item_id)
 
