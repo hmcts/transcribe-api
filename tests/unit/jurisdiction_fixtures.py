@@ -29,6 +29,7 @@ from transcribe_api.domain.models_dictation import (
     DocumentContent,
     Jurisdiction,
     JurisdictionTemplate,
+    LiveTranscriptDraft,
     MinuteVersion,
     RoleAssignment,
     SettingVersion,
@@ -65,6 +66,7 @@ JURISDICTION_TABLES = [
     Caller.__table__,
     SpeechBatchJob.__table__,
     TranscriptionJobPart.__table__,  # DIAAT-435: read for every job's progress
+    LiveTranscriptDraft.__table__,  # DIAAT-415: a draft keeps its template version's framework
 ]
 
 

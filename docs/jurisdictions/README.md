@@ -128,6 +128,9 @@ Details form; their document is the template with its boxes filled.
   then the judge's own text). Exactly one box takes the dictated text.
 - **Saving** is refused (400 `template_not_ready`) until every box has a complete field;
   `problems` names each box or field. Only then can it be enabled for judges.
+- **A required Legal issues question** keeps a template a draft while its jurisdiction
+  has no legal framework (400 `template_not_ready`, going to test or live or going back
+  to an earlier version): no judge could answer it (DIAAT-415).
 - **A new file** for a template (`?replace=<id>&version=<version>`) keeps the fields of
   the boxes it still has. A new box has no field yet, so the template is switched off
   for judges until the admin links it.

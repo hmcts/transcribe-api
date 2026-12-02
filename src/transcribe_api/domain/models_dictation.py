@@ -1,4 +1,4 @@
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from typing import Literal
 from uuid import UUID, uuid4
@@ -484,6 +484,10 @@ class AuditLog(SQLModel, table=True):
     # rows, on a global role's rows (no jurisdiction) and where no context was chosen.
     active_jurisdiction_id: UUID | None = Field(default=None)
     active_role: str | None = Field(default=None, max_length=32)
+
+
+# A draft not saved for this long is gone: deleted when next read (interface_dictation).
+LIVE_DRAFT_MAX_AGE = timedelta(hours=24)
 
 
 class LiveTranscriptDraft(BaseTable, table=True):

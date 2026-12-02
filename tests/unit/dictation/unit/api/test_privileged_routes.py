@@ -12,6 +12,7 @@ from fastapi.testclient import TestClient
 
 from tests.unit.jurisdiction_fixtures import IAC_JURISDICTION_ID
 from transcribe_api.domain.models_dictation import Transcription, TranscriptionJob, User
+from transcribe_api.jurisdiction_templates import FrameworksNeeded
 
 
 def _make_user(roles: list[str] | None = None, email: str = "admin@justice.gov.uk") -> User:
@@ -114,6 +115,10 @@ def mock_content(mocker):
     data = copy.deepcopy(SAMPLE_CONTENT)
     mocker.patch("transcribe_api.api.routes_dictation_privileged._read_content", return_value=data)
     mocker.patch("transcribe_api.api.routes_dictation_privileged._write_content")
+    mocker.patch(
+        "transcribe_api.api.routes_dictation_privileged._frameworks_needed",
+        return_value=FrameworksNeeded(templates=[], drafts=[]),
+    )
     return data
 
 
@@ -399,6 +404,26 @@ def test_delete_legal_framework_returns_204(client, as_user, mock_content):
     as_user(_make_user(roles=["LegalTextManager"]))
     response = client.delete("/api/admin/document-content/legal-frameworks/eea_deportation")
     assert response.status_code == 204
+
+
+def test_delete_legal_framework_returns_409_when_a_template_needs_the_last_one(client, as_user, mock_content, mocker):
+    """DIAAT-415: judges must choose one in a template they can use."""
+    mock_content["legal_frameworks"] = mock_content["legal_frameworks"][:1]
+    mocker.patch(
+        "transcribe_api.api.routes_dictation_privileged._frameworks_needed",
+        return_value=FrameworksNeeded(templates=["A", "B"], drafts=["C"]),
+    )
+    write = mocker.patch("transcribe_api.api.routes_dictation_privileged._write_content")
+    as_user(_make_user(roles=["LegalTextManager"]))
+    last = mock_content["legal_frameworks"][0]["id"]
+    response = client.delete(f"/api/admin/document-content/legal-frameworks/{last}")
+    assert response.status_code == 409
+    assert response.json()["detail"] == (
+        "This is the last legal framework. Judges must choose one in “A”, “B”: make its Legal issues question"
+        " optional, or take it back to draft, first. A judge's unfinished decision made from “C” must have one"
+        " chosen: it can be deleted once that decision is submitted or discarded, or after 24 hours."
+    )
+    write.assert_not_called()
 
 
 def test_delete_legal_framework_returns_404_when_not_found(client, as_user, mock_content):

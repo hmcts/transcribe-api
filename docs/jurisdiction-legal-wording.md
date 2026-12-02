@@ -43,18 +43,21 @@ Errors (same shapes as the screen wording editor):
   may not edit legal wording (was `jurisdiction_admin_required`). The refusal is audited
   (`ACCESS_DENIED`).
 - `403 context_required` (no context chosen) / `403 no_jurisdiction` (a global role): as everywhere else.
-- `404 {"detail": "Not available in this jurisdiction"}`: the jurisdiction does not use
-  the `iac_decision` template (it has no legal wording, as for its judges' form).
+- `404 {"detail": "Not available in this jurisdiction"}`: a hearing type or anonymity write
+  in a jurisdiction that does not use the `iac_decision` template, which alone uses them
+  (DIAAT-415). Its legal frameworks are read and written like any other's: its uploaded
+  templates' legal issues questions offer them and their legal framework boxes print them.
 
 Responses are `Cache-Control: no-store`.
 
 ## How the UI learns what to show
 
-- `GET /api/me/permissions` says what the user is acting as (`active.role`), and
-  `GET /api/jurisdictions/current` that the jurisdiction's `template == "iac_decision"`, which means
-  it has legal wording at all. Show the legal wording editor for a LegalTextManager (`legal_text.manage`) when it does.
+- `GET /api/me/permissions` says what the user is acting as (`active.role`). Show the legal
+  wording editor for a LegalTextManager (`legal_text.manage`), in any jurisdiction.
 - The editor's own `GET /api/admin/document-content` says which jurisdiction it edits
-  (`jurisdiction`) and whether it has legal wording (`has_legal_wording`).
+  (`jurisdiction`), whether it has legal wording (`has_legal_wording`) and whether it uses
+  the decision template (`decision_template`, DIAAT-415). Without it, show only the legal
+  frameworks: its hearing types and anonymity text are unused and cannot be changed.
 
 ## Read
 
@@ -64,6 +67,7 @@ Responses are `Cache-Control: no-store`.
 {
   "jurisdiction": {"code": "ET", "name": "Employment Tribunal"},
   "has_legal_wording": false,
+  "decision_template": true,
   "hearing_types": [{"id": "face_to_face", "title": "...", "hearing_title": "...", "hearing_description": "markdown"}],
   "legal_frameworks": [],
   "anonymity": {"statuses": [{"id": "granted", "title": "...", "content": "...", "identifier": "...",
@@ -90,9 +94,17 @@ wording (a jurisdiction's wording is created on its first save):
 | `DELETE /api/admin/document-content/legal-frameworks/{id}` | | 204; 404 |
 | `PUT /api/admin/document-content/anonymity-statuses/{id}` | anonymity status | 200 item; 404 |
 
+The hearing type and anonymity routes answer 404 "Not available in this jurisdiction" in a
+jurisdiction without the `iac_decision` template; the legal framework routes work in every
+jurisdiction (DIAAT-415).
+
 Adding a jurisdiction's **first** legal framework turns its legal wording on; deleting
 its **last** turns it off (for the IAC too). There is no version/409 check: as before,
-the last save wins.
+the last save wins. The last one cannot be deleted (409, the message names the templates)
+while a template judges can choose (test or live) asks a required Legal issues question,
+or while a judge's unfinished decision (a draft of the last 24 hours) was started with a
+version of a template that does: a draft keeps the version it started with (DIAAT-339),
+whatever happens to the template since (DIAAT-415).
 
 Every change is audited as `jurisdiction.edit` with
 `detail = {"code", "fields": ["legal_wording"], "change", "item"}` (the item's id, never

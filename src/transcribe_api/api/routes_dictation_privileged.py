@@ -67,7 +67,7 @@ from transcribe_api.domain.jurisdictions import (
     WORDING_KEYS,
     ActiveJurisdiction,
 )
-from transcribe_api.domain.models_dictation import Jurisdiction, JurisdictionTemplate
+from transcribe_api.domain.models_dictation import LIVE_DRAFT_MAX_AGE, Jurisdiction, JurisdictionTemplate
 from transcribe_api.runtime.db_connection import get_engine
 from transcribe_api.runtime.log_sanitization import sanitize_for_log
 
@@ -104,6 +104,31 @@ def _write_content(data: dict[str, Any], jurisdiction_id: UUID) -> None:
         save_document_content(jurisdiction_id, data)
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"Unable to persist document content: {exc}") from exc
+
+
+def _frameworks_needed(jurisdiction_id: UUID) -> jurisdiction_templates.FrameworksNeeded:
+    """What keeps the jurisdiction's last legal framework (DIAAT-415)."""
+    with Session(get_engine()) as session:
+        return jurisdiction_templates.frameworks_needed(session, jurisdiction_id)
+
+
+def _last_framework_kept(needed: jurisdiction_templates.FrameworksNeeded) -> str:
+    """Why the last legal framework cannot be deleted yet, and what lets it go."""
+    reasons = ["This is the last legal framework."]
+    if needed.templates:
+        names = ", ".join(f"“{name}”" for name in needed.templates)
+        reasons.append(
+            f"Judges must choose one in {names}: make its Legal issues question optional, "
+            "or take it back to draft, first."
+        )
+    if needed.drafts:
+        names = ", ".join(f"“{name}”" for name in needed.drafts)
+        hours = int(LIVE_DRAFT_MAX_AGE.total_seconds() // 3600)
+        reasons.append(
+            f"A judge's unfinished decision made from {names} must have one chosen: it can be "
+            f"deleted once that decision is submitted or discarded, or after {hours} hours."
+        )
+    return " ".join(reasons)
 
 
 def _log_admin_content_change(*, admin_id: str, action: str, item_id: str) -> None:
@@ -175,8 +200,10 @@ async def get_admin_roles(
 # text) of ONE jurisdiction: the one the request works in (the token's context, as for every
 # route). Who may: whoever holds ``legal_text.manage`` in it, which is the LegalTextManager
 # acting in that jurisdiction (DIAAT-373, DIAAT-406: no administrator edits legal text, and a
-# SystemAdministrator reads no jurisdiction's material). A jurisdiction without the IAC decision template has no legal wording to edit
-# (404, as for its judges).
+# SystemAdministrator reads no jurisdiction's material). Every jurisdiction has legal
+# frameworks to edit, for its uploaded templates' legal issues questions and legal
+# framework boxes (DIAAT-415). Hearing types and anonymity text are the IAC decision
+# template's alone: a jurisdiction without it cannot change them (404, as for its judges).
 # ---------------------------------------------------------------------------
 
 
@@ -194,13 +221,22 @@ def _legal_wording_scope(
     jurisdiction: ActiveJurisdiction = Depends(get_active_jurisdiction),
 ) -> LegalWordingScope:
     response.headers["Cache-Control"] = "no-store"
-    if jurisdiction.settings.template != TEMPLATE_IAC_DECISION:
-        raise HTTPException(status_code=404, detail="Not available in this jurisdiction")
     return LegalWordingScope(user=current_user, jurisdiction=jurisdiction)
 
 
+def _decision_wording_scope(scope: LegalWordingScope = Depends(_legal_wording_scope)) -> LegalWordingScope:
+    if not _uses_decision_template(scope.jurisdiction):
+        raise HTTPException(status_code=404, detail="Not available in this jurisdiction")
+    return scope
+
+
+def _uses_decision_template(jurisdiction: ActiveJurisdiction) -> bool:
+    return jurisdiction.settings.template == TEMPLATE_IAC_DECISION
+
+
 _LEGAL_WORDING_READ = _legal_wording_scope
-_LEGAL_WORDING_WRITE = _legal_wording_scope
+_FRAMEWORKS_WRITE = _legal_wording_scope
+_DECISION_WORDING_WRITE = _decision_wording_scope
 
 
 # ---------------------------------------------------------------------------
@@ -213,7 +249,8 @@ async def get_document_content(
     scope: LegalWordingScope = Depends(_LEGAL_WORDING_READ),
 ) -> AdminDocumentContentResponse:
     """Return the legal wording of the jurisdiction the admin is working in (and only
-    that one), with ``has_legal_wording`` and which jurisdiction it is."""
+    that one), with ``has_legal_wording``, which jurisdiction it is and whether it uses
+    the decision template (without it, only its legal frameworks are used)."""
     data = _read_content(scope.jurisdiction.id)
     return AdminDocumentContentResponse(
         hearing_types=data.get("hearing_types", []),
@@ -221,6 +258,7 @@ async def get_document_content(
         anonymity=data.get("anonymity", {}),
         has_legal_wording=has_legal_wording(data),
         jurisdiction=JurisdictionRef(code=scope.jurisdiction.code, name=scope.jurisdiction.current.name),
+        decision_template=_uses_decision_template(scope.jurisdiction),
     )
 
 
@@ -233,7 +271,7 @@ async def get_document_content(
 async def update_hearing_type(
     item_id: str,
     payload: HearingTypePayload,
-    scope: LegalWordingScope = Depends(_LEGAL_WORDING_WRITE),
+    scope: LegalWordingScope = Depends(_DECISION_WORDING_WRITE),
 ) -> dict[str, Any]:
     """Update an existing hearing type by ID."""
     data = _read_content(scope.jurisdiction.id)
@@ -250,7 +288,7 @@ async def update_hearing_type(
 @router.post("/document-content/hearing-types", status_code=201)
 async def create_hearing_type(
     payload: HearingTypePayload,
-    scope: LegalWordingScope = Depends(_LEGAL_WORDING_WRITE),
+    scope: LegalWordingScope = Depends(_DECISION_WORDING_WRITE),
 ) -> dict[str, Any]:
     """Create a new hearing type."""
     data = _read_content(scope.jurisdiction.id)
@@ -267,7 +305,7 @@ async def create_hearing_type(
 @router.delete("/document-content/hearing-types/{item_id}", status_code=204)
 async def delete_hearing_type(
     item_id: str,
-    scope: LegalWordingScope = Depends(_LEGAL_WORDING_WRITE),
+    scope: LegalWordingScope = Depends(_DECISION_WORDING_WRITE),
 ) -> None:
     """Delete a hearing type by ID."""
     data = _read_content(scope.jurisdiction.id)
@@ -289,7 +327,7 @@ async def delete_hearing_type(
 async def update_legal_framework(
     item_id: str,
     payload: LegalFrameworkPayload,
-    scope: LegalWordingScope = Depends(_LEGAL_WORDING_WRITE),
+    scope: LegalWordingScope = Depends(_FRAMEWORKS_WRITE),
 ) -> dict[str, Any]:
     """Update an existing legal framework by ID."""
     data = _read_content(scope.jurisdiction.id)
@@ -306,11 +344,12 @@ async def update_legal_framework(
 @router.post("/document-content/legal-frameworks", status_code=201)
 async def create_legal_framework(
     payload: LegalFrameworkPayload,
-    scope: LegalWordingScope = Depends(_LEGAL_WORDING_WRITE),
+    scope: LegalWordingScope = Depends(_FRAMEWORKS_WRITE),
 ) -> dict[str, Any]:
     """Create a new legal framework. A jurisdiction's first one turns its legal wording
-    on: its form gets the legal issues step and its documents the Issues and Legal
-    Framework sections."""
+    on: with the decision template, its form gets the legal issues step and its
+    documents the Issues and Legal Framework sections; its uploaded templates' legal
+    issues questions offer it either way."""
     data = _read_content(scope.jurisdiction.id)
     items: list[dict] = data.setdefault("legal_frameworks", [])
     if any(item.get("id") == payload.id for item in items):
@@ -327,16 +366,21 @@ async def create_legal_framework(
 @router.delete("/document-content/legal-frameworks/{item_id}", status_code=204)
 async def delete_legal_framework(
     item_id: str,
-    scope: LegalWordingScope = Depends(_LEGAL_WORDING_WRITE),
+    scope: LegalWordingScope = Depends(_FRAMEWORKS_WRITE),
 ) -> None:
     """Delete a legal framework by ID. Deleting the last one turns the jurisdiction's
-    legal wording off."""
+    legal wording off, so it is refused (409) while a template judges can choose asks a
+    required legal issues question (DIAAT-415): nobody could answer it."""
     data = _read_content(scope.jurisdiction.id)
     items: list[dict] = data.get("legal_frameworks", [])
     original_len = len(items)
     data["legal_frameworks"] = [item for item in items if item.get("id") != item_id]
     if len(data["legal_frameworks"]) == original_len:
         raise HTTPException(status_code=404, detail=f"Legal framework '{item_id}' not found")
+    if not data["legal_frameworks"]:
+        needed = _frameworks_needed(scope.jurisdiction.id)
+        if needed:
+            raise HTTPException(status_code=409, detail=_last_framework_kept(needed))
     _write_content(data, scope.jurisdiction.id)
     _record_content_change(scope, "deleted legal framework", item_id)
 
@@ -350,7 +394,7 @@ async def delete_legal_framework(
 async def update_anonymity_status(
     item_id: str,
     payload: AnonymityStatusPayload,
-    scope: LegalWordingScope = Depends(_LEGAL_WORDING_WRITE),
+    scope: LegalWordingScope = Depends(_DECISION_WORDING_WRITE),
 ) -> dict[str, Any]:
     """Update an existing anonymity status by ID."""
     data = _read_content(scope.jurisdiction.id)

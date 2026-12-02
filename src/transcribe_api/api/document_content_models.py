@@ -66,3 +66,6 @@ class AdminDocumentContentResponse(DocumentContentResponse):
     works in (X-Jurisdiction)."""
 
     jurisdiction: JurisdictionRef
+    # Whether it uses the IAC decision template (DIAAT-415): only then are its hearing
+    # types and anonymity text used, and editable. Its legal frameworks always are.
+    decision_template: bool

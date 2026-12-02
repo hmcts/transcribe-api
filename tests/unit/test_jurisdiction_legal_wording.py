@@ -56,10 +56,14 @@ def _app() -> FastAPI:
 
 
 @pytest.fixture
-def world(jurisdiction_db):
+def world(jurisdiction_db, monkeypatch):
     """The IAC and the ET (both on the decision template), the SSCS (no template), and a
     user of each kind. The "admin" users are LegalTextManagers: legal_text.manage is theirs alone."""
+    from transcribe_api.api import routes_dictation_privileged
+
     engine = jurisdiction_db
+    # Deleting a last framework looks for templates that need one (DIAAT-415).
+    monkeypatch.setattr(routes_dictation_privileged, "get_engine", lambda: engine)
     iac = add_iac_as_migrated(engine)
     et = add_jurisdiction(engine, "ET", settings=TEMPLATE)
     sscs = add_jurisdiction(engine, "SSCS")
@@ -234,9 +238,47 @@ def test_a_refusal_is_audited_without_the_wording(world):
     assert denied.resource == "GET /api/admin/document-content"
 
 
-def test_a_jurisdiction_without_the_decision_template_has_no_legal_wording_to_edit(world):
-    response = client(world, world.sscs_admin).get("/api/admin/document-content", headers={"X-Jurisdiction": "SSCS"})
-    assert (response.status_code, response.json()) == (404, {"detail": "Not available in this jurisdiction"})
+def test_a_jurisdiction_without_the_decision_template_edits_only_its_legal_frameworks(world):
+    """DIAAT-415: its uploaded templates use its legal frameworks, so its Legal Text Manager
+    keeps them; its hearing types and anonymity text are the decision template's, unused."""
+    c = client(world, world.sscs_admin)
+    sscs = {"X-Jurisdiction": "SSCS"}
+    seeded = seed_iac(world)
+
+    read = c.get("/api/admin/document-content", headers=sscs)
+    assert read.status_code == 200
+    assert (read.json()["decision_template"], read.json()["legal_frameworks"]) == (False, [])
+    assert read.json()["has_legal_wording"] is False
+
+    created = c.post("/api/admin/document-content/legal-frameworks", json=ET_FRAMEWORK, headers=sscs)
+    assert created.status_code == 201
+    edited = ET_FRAMEWORK | {"content": "Edited **text**."}
+    put = c.put(f"/api/admin/document-content/legal-frameworks/{ET_FRAMEWORK['id']}", json=edited, headers=sscs)
+    assert (put.status_code, put.json()["content"]) == (200, "Edited **text**.")
+    second = c.post("/api/admin/document-content/legal-frameworks", json=ET_FRAMEWORK | {"id": "second"}, headers=sscs)
+    assert second.status_code == 201
+    assert c.delete("/api/admin/document-content/legal-frameworks/second", headers=sscs).status_code == 204
+    read = c.get("/api/admin/document-content", headers=sscs).json()
+    assert ([f["content"] for f in read["legal_frameworks"]], read["has_legal_wording"]) == (["Edited **text**."], True)
+
+    hearing_type = {"id": "face_to_face", "title": "In person", "hearing_title": "T", "hearing_description": "D."}
+    status = BUNDLED["anonymity"]["statuses"][0]
+    refused = [
+        c.put("/api/admin/document-content/hearing-types/face_to_face", json=hearing_type, headers=sscs),
+        c.post("/api/admin/document-content/hearing-types", json=hearing_type | {"id": "new"}, headers=sscs),
+        c.delete("/api/admin/document-content/hearing-types/face_to_face", headers=sscs),
+        c.put(f"/api/admin/document-content/anonymity-statuses/{status['id']}", json=status, headers=sscs),
+    ]
+    assert {(r.status_code, r.json()["detail"]) for r in refused} == {(404, "Not available in this jurisdiction")}
+    assert row(world, world.sscs).content["hearing_types"] == BUNDLED["hearing_types"]
+    # The SSCS's frameworks are its own.
+    assert _iac_row_snapshot(world) == seeded
+    assert row(world, world.et) is None
+
+
+def test_a_jurisdiction_with_the_decision_template_says_so(world):
+    for user, headers in ((world.ltm, IAC), (world.ltm_et_only, ET)):
+        assert client(world, user).get("/api/admin/document-content", headers=headers).json()["decision_template"]
 
 
 # ---------------------------------------------------------------------------

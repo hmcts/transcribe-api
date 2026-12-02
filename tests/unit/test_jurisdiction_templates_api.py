@@ -20,12 +20,14 @@ import hashlib
 import json
 import tempfile
 import urllib.parse
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 from uuid import UUID, uuid4
 
 import pytest
 from fastapi import FastAPI
+from sqlalchemy import update
 from sqlalchemy.exc import IntegrityError
 from sqlmodel import Session, select
 
@@ -42,6 +44,7 @@ from transcribe_api.domain.assignments import add_assignment
 from transcribe_api.domain.models_dictation import (
     AuditLog,
     JurisdictionTemplate,
+    LiveTranscriptDraft,
     SettingVersion,
     Transcription,
     TranscriptionJob,
@@ -935,11 +938,17 @@ FRAMEWORK_TEMPLATE = make_template(
 
 
 def _framework_setup(jurisdiction_db, admin_app, judge_app, code: str, frameworks: list[dict], **framework):
-    """In jurisdiction ``code``: its Legal Text Manager's frameworks, a live template whose
-    Issues box asks for legal issues and whose LegalFramework box prints their text, and a
-    judge. The admin changes only the Issues box: the LegalFramework box is proposed."""
+    """In jurisdiction ``code`` (no decision template): the frameworks its Legal Text Manager
+    adds in the admin area, a live template whose Issues box asks for legal issues and whose
+    LegalFramework box prints their text, and a judge. The admin changes only the Issues
+    box: the LegalFramework box is proposed."""
     jurisdiction = add_jurisdiction(jurisdiction_db, code)
-    save_document_content(jurisdiction.id, {"legal_frameworks": frameworks})
+    legal_text_manager = add_user(jurisdiction_db, f"ltm@{code.lower()}.test")
+    add_member(jurisdiction_db, legal_text_manager, jurisdiction, role="LegalTextManager")
+    as_ltm = client_as(admin_app, jurisdiction_db, legal_text_manager, ctx=(code, "LegalTextManager"))
+    for framework_item in frameworks:
+        added = as_ltm.post("/api/admin/document-content/legal-frameworks", json=framework_item)
+        assert added.status_code == 201, added.text
     admin = add_user(jurisdiction_db, f"admin@{code.lower()}.test")
     add_member(jurisdiction_db, admin, jurisdiction, role="admin")
     as_admin = client_as(admin_app, jurisdiction_db, admin, ctx=(code, "JurisdictionAdministrator"))
@@ -1048,6 +1057,115 @@ def test_a_legal_framework_box_cannot_be_saved_without_a_legal_issues_question(a
         "“Legal framework” prints the text of the legal frameworks the judge chooses: link a box"
         " to a Legal issues question for them to choose from." in response.json()["detail"]["problems"]
     )
+
+
+FRAMEWORKS = "/api/admin/document-content/legal-frameworks"
+
+
+def _issues_asked(template: dict, *, required: bool, stage: str) -> dict:
+    """The admin's save with the Issues box as a Legal issues question, for the test group."""
+    body = complete(template, stage=stage, sign_off=None)
+    body["fields"] = [
+        {**f, "type": "legal_issues", "required": required} if f["tag"] == "Issues" else f for f in body["fields"]
+    ]
+    return body
+
+
+def test_judges_are_never_asked_a_required_legal_issues_question_with_nothing_to_choose(jurisdiction_db, admin_app, et):
+    """DIAAT-415: such a template cannot reach judges while its jurisdiction has no legal
+    framework, and the last framework cannot go while such a template is with judges."""
+    as_admin = _admin_of(jurisdiction_db, admin_app, "ET", et)
+    ltm = add_user(jurisdiction_db, "ltm@et.test")
+    add_member(jurisdiction_db, ltm, et, role="LegalTextManager")
+
+    def as_ltm():
+        return client_as(admin_app, jurisdiction_db, ltm, ctx=("ET", "LegalTextManager"))
+
+    template = upload(as_admin(), data=FRAMEWORK_TEMPLATE).json()
+    url = f"/api/admin/jurisdictions/ET/templates/{template['id']}"
+
+    # No framework yet: kept as a draft, never given to judges.
+    refused = as_admin().put(url, json=_issues_asked(template, required=True, stage="test"))
+    assert refused.status_code == 400
+    nothing_to_choose = (
+        "“Issues” must be answered, but this jurisdiction has no legal frameworks to choose from yet. Ask its"
+        " Legal Text Manager to add one in Document Content, or make the question optional."
+    )
+    assert refused.json()["detail"]["problems"] == [nothing_to_choose]
+    draft = as_admin().put(url, json=_issues_asked(template, required=True, stage="draft"))
+    assert draft.status_code == 200, draft.text
+    # An optional question can go to judges without one: the box prints its empty text.
+    optional = as_admin().put(url, json=_issues_asked(draft.json(), required=False, stage="test"))
+    assert optional.status_code == 200, optional.text
+
+    # Once its Legal Text Manager adds frameworks, the required question can go to judges.
+    for framework_item in (
+        {"id": "unfair", "title": "Unfair dismissal", "rank": 1, "content": "Section 98."},
+        {"id": "wages", "title": "Unlawful deductions", "rank": 2, "content": "Section 13."},
+    ):
+        assert as_ltm().post(FRAMEWORKS, json=framework_item).status_code == 201
+    required = as_admin().put(url, json=_issues_asked(optional.json(), required=True, stage="test"))
+    assert required.status_code == 200, required.text
+
+    # Any but the last can be deleted; the last stays while judges must choose one.
+    assert as_ltm().delete(f"{FRAMEWORKS}/wages").status_code == 204
+    last = as_ltm().delete(f"{FRAMEWORKS}/unfair")
+    assert last.status_code == 409
+    assert "Judges must choose one in “ET judgment”" in last.json()["detail"]
+    assert [f["id"] for f in as_ltm().get("/api/admin/document-content").json()["legal_frameworks"]] == ["unfair"]
+
+    # Back to draft, a judge's unfinished decision made from the required version still
+    # needs it (DIAAT-339: a draft keeps the version it started with), for a day.
+    with Session(jurisdiction_db) as session:
+        row = session.get(JurisdictionTemplate, UUID(template["id"]))
+        started_with = revision_of(row.sha256, row.fields)
+        judge = add_user(jurisdiction_db, "judge@et.test")
+        draft = LiveTranscriptDraft(
+            user_id=judge.id,
+            jurisdiction_id=et.id,
+            transcript={},
+            form_data={"template": {"id": template["id"], "values": {"Issues": ["unfair"]}, "revision": started_with}},
+        )
+        session.add(draft)
+        session.commit()
+        draft_id = draft.id
+    unfinished = "A judge's unfinished decision made from “ET judgment” must have one chosen"
+    # Only its stage changed: the draft's version is still the template's own.
+    moved = as_admin().put(url, json=_issues_asked(required.json(), required=True, stage="draft"))
+    assert moved.status_code == 200
+    kept = as_ltm().delete(f"{FRAMEWORKS}/unfair")
+    assert kept.status_code == 409
+    assert unfinished in kept.json()["detail"]
+    assert "Judges must choose one" not in kept.json()["detail"]
+    # Made optional, the template is a new version: the draft's is now an earlier one.
+    back = as_admin().put(url, json=_issues_asked(moved.json(), required=False, stage="draft"))
+    assert back.status_code == 200
+    with Session(jurisdiction_db) as session:
+        row = session.get(JurisdictionTemplate, UUID(template["id"]))
+        assert revision_of(row.sha256, row.fields) != started_with
+    kept = as_ltm().delete(f"{FRAMEWORKS}/unfair")
+    assert kept.status_code == 409
+    assert unfinished in kept.json()["detail"]
+    with Session(jurisdiction_db) as session:
+        # A day old (an UPDATE: every ORM save stamps updated_datetime with now).
+        session.execute(
+            update(LiveTranscriptDraft)
+            .where(LiveTranscriptDraft.id == draft_id)
+            .values(updated_datetime=datetime.now(UTC) - timedelta(hours=25))
+        )
+        session.commit()
+    gone = as_ltm().delete(f"{FRAMEWORKS}/unfair")
+    assert gone.status_code == 204, gone.text
+
+    # Nor can going back to a version with the required question put it in front of judges.
+    with_judges = as_admin().put(url, json=_issues_asked(back.json(), required=False, stage="test")).json()
+    versions = _template_history(as_admin(), template["id"])
+    # Newest first: upload, draft (required), test (optional), test (required), draft (required),
+    # draft (optional), test (optional).
+    assert len(versions) == 7
+    restored = _restore(as_admin(), with_judges, versions[-2]["number"])
+    assert restored.status_code == 400
+    assert "has no legal frameworks to choose from yet" in restored.json()["detail"]["problems"][0]
 
 
 # Text depending on an answer (DIAAT-411) --------------------------------------------

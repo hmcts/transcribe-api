@@ -1,6 +1,6 @@
 import logging
 from collections.abc import Callable
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from uuid import UUID, uuid4
 
 import pytz
@@ -16,6 +16,7 @@ from transcribe_api.domain.exceptions import (
     OwnershipConflictError,
 )
 from transcribe_api.domain.models_dictation import (
+    LIVE_DRAFT_MAX_AGE,
     BaseTable,
     DialogueEntry,
     LiveTranscriptDraft,
@@ -659,9 +660,6 @@ def remove_tag_from_transcription(transcription_id: UUID, tag_name: str, user_id
             session.commit()
 
 
-_LIVE_DRAFT_MAX_AGE = timedelta(hours=24)
-
-
 def _live_draft_of(user_id: UUID, jurisdiction_id: UUID):
     return select(LiveTranscriptDraft).where(
         LiveTranscriptDraft.user_id == user_id, LiveTranscriptDraft.jurisdiction_id == jurisdiction_id
@@ -677,7 +675,7 @@ def get_live_draft(user_id: UUID, jurisdiction_id: UUID) -> LiveTranscriptDraft 
         saved_at = draft.updated_datetime or draft.created_datetime
         if saved_at.tzinfo is None:
             saved_at = saved_at.replace(tzinfo=UTC)
-        if datetime.now(UTC) - saved_at > _LIVE_DRAFT_MAX_AGE:
+        if datetime.now(UTC) - saved_at > LIVE_DRAFT_MAX_AGE:
             session.delete(draft)
             session.commit()
             return None
