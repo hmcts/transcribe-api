@@ -52,13 +52,23 @@ jobs:
           COVERAGE_FILE: .coverage.unit
         run: |
           set -o pipefail
-          uv run --no-sync pytest tests/unit -rs --cov-report=xml:coverage-unit.xml --cov-fail-under=90 | tee pytest.log
+          uv run --no-sync pytest tests/unit -rs --cov-branch --cov-report=xml:coverage-unit.xml | tee pytest.log
 
-      - name: Report unit coverage
+      - name: Fail below 90% of lines
         if: ${{ !cancelled() }}
         run: |
-          total="$(uv run --no-sync coverage report --data-file=.coverage.unit --format=total --precision=2)"
-          echo "Unit line coverage of transcribe_api: ${total}% (the gate is 90%)" >> "$GITHUB_STEP_SUMMARY"
+          uv run --no-sync python - <<'EOF'
+          import os
+          import xml.etree.ElementTree as ET
+
+          report = ET.parse("coverage-unit.xml").getroot()
+          lines = 100 * float(report.get("line-rate"))
+          branches = 100 * float(report.get("branch-rate"))
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
+              summary.write(f"Unit coverage of transcribe_api: lines {lines:.2f}% (the gate is 90%), branches {branches:.2f}%\n")
+          if lines < 90:
+              raise SystemExit(f"Unit line coverage, {lines:.2f}%, is below 90%")
+          EOF
 
       - name: Keep the unit coverage report
         if: ${{ !cancelled() }}

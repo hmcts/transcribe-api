@@ -181,8 +181,9 @@ this history yet; moving them over needs a schema comparison and
 ```
 
 The "Postgres tests" GitHub Actions job runs `tests/unit` with Postgres and Azurite and fails when line coverage of
-`transcribe_api` is below 90% (DIAAT-409). The job summary shows the figure, and `coverage-unit.xml` is kept with the
-run. Jenkins measures the same suite without Postgres, for Sonar.
+`transcribe_api` is below 90% (DIAAT-409). It also measures branch coverage (`--cov-branch`, on that job's command
+only), and the gate reads the line figure. The job summary shows both, and `coverage-unit.xml` is kept with the run.
+Jenkins measures the same suite without Postgres or branches, for Sonar.
 
 ### Mutation testing
 
