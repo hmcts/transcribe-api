@@ -173,16 +173,15 @@ def test_a_system_administrators_view_of_another_users_job_is_refused_and_audite
 
 
 def test_list_view_writes_no_view_rows(mocker, audit_capture):
-    # The dashboard polls the list every 5 s: views are audited by GET /jobs/{id} only,
-    # even though the list returns the transcripts.
+    # Views are audited by GET /jobs/{id} only: the list returns no transcript.
     done, running = _job(), _job(status=JobStatus.RUNNING)
     mocker.patch(f"{ROUTES}.list_jobs_paginated", return_value=([done, running], 2))
 
     response = _client().get("/api/v1/jobs")
 
     assert response.status_code == 200
-    assert TRANSCRIPT_TEXT in response.text  # a transcript was returned...
-    assert audit_capture.inserts == []  # ...and still nothing was written
+    assert TRANSCRIPT_TEXT not in response.text
+    assert audit_capture.inserts == []
 
 
 def test_list_without_transcripts_writes_nothing(mocker, audit_capture):

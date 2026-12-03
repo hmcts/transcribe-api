@@ -8,6 +8,7 @@ from uuid import UUID
 from sqlalchemy import and_, case, exists, func, or_, text
 from sqlalchemy import delete as sa_delete
 from sqlalchemy import update as sa_update
+from sqlalchemy.orm import defer
 from sqlmodel import Session, col, select
 
 from transcribe_api.domain.models_recording import (
@@ -35,6 +36,15 @@ def save_job(session: Session, job: SpeechBatchJob) -> SpeechBatchJob:
     return merged
 
 
+def without_transcripts(*, raiseload: bool = False) -> tuple:
+    """Load options leaving out a job's transcript columns, which are megabytes for a long recording.
+    ``raiseload``: reading one then raises instead of loading it."""
+    return tuple(
+        defer(column, raiseload=raiseload)  # type: ignore[arg-type]
+        for column in (SpeechBatchJob.dialogue_entries, SpeechBatchJob.baseline_transcript)
+    )
+
+
 def get_job_by_id(session: Session, job_id: UUID) -> SpeechBatchJob | None:
     return session.get(SpeechBatchJob, job_id)
 
@@ -48,8 +58,8 @@ def list_jobs_paginated(
     *,
     jurisdiction_id: UUID,
 ) -> tuple[list[SpeechBatchJob], int]:
-    """List one user's jobs in one jurisdiction (DIAAT-334). The owner is required: nobody
-    lists another's jobs or the ownerless pre-migration ones (DIAAT-389, DIAAT-397)."""
+    """List one user's jobs in one jurisdiction (DIAAT-334), without their transcripts. The owner is
+    required: nobody lists another's jobs or the ownerless pre-migration ones (DIAAT-389, DIAAT-397)."""
     conditions = [SpeechBatchJob.jurisdiction_id == jurisdiction_id, SpeechBatchJob.user_id == user_id]
     if status is not None:
         conditions.append(SpeechBatchJob.status == status)
@@ -61,6 +71,7 @@ def list_jobs_paginated(
 
     jobs_stmt = (
         select(SpeechBatchJob)
+        .options(*without_transcripts(raiseload=True))
         .order_by(col(SpeechBatchJob.created_datetime).desc())
         .limit(limit)
         .offset(offset)

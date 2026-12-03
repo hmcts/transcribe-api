@@ -421,14 +421,13 @@ class JobProgressResponse(BaseModel):
     submitted_at: str | None = None
 
 
-class JobResponse(BaseModel):
+class JobSummaryResponse(BaseModel):
+    """A job as a list shows it: no transcript, nor anything worked out from one."""
+
     job_id: UUID
     status: str
     created_at: str
     updated_at: str | None = None
-    dialogue_entries: list[DialogueEntryResponse] | None = None
-    accuracy: AccuracyResponse | None = None
-    needs_review: list[NeedsReviewItemResponse] | None = None
     error_message: str | None = None
     metadata: dict = Field(default_factory=dict)
     # Run metadata (DIAAT-227): audio length, how long the transcription
@@ -448,8 +447,14 @@ class JobResponse(BaseModel):
     progress: JobProgressResponse | None = None
 
 
+class JobResponse(JobSummaryResponse):
+    dialogue_entries: list[DialogueEntryResponse] | None = None
+    accuracy: AccuracyResponse | None = None
+    needs_review: list[NeedsReviewItemResponse] | None = None
+
+
 class ListJobsResponse(BaseModel):
-    jobs: list[JobResponse]
+    jobs: list[JobSummaryResponse]
     total: int
     limit: int
     offset: int
@@ -613,10 +618,7 @@ def _to_response(
         ]
 
     return JobResponse(
-        job_id=job.id,
-        status=job.status.value,
-        created_at=job.created_datetime.isoformat(),
-        updated_at=job.updated_datetime.isoformat() if job.updated_datetime else None,
+        **dict(_to_summary(job, parts=parts)),
         dialogue_entries=[
             DialogueEntryResponse(
                 id=e.id,
@@ -685,6 +687,15 @@ def _to_response(
         else None,
         accuracy=accuracy,
         needs_review=needs_review,
+    )
+
+
+def _to_summary(job: SpeechBatchJob, *, parts: dict[UUID, PartCounts] | None = None) -> JobSummaryResponse:
+    return JobSummaryResponse(
+        job_id=job.id,
+        status=job.status.value,
+        created_at=job.created_datetime.isoformat(),
+        updated_at=job.updated_datetime.isoformat() if job.updated_datetime else None,
         error_message=job.error_message,
         metadata=job.metadata_,
         audio_duration_seconds=job.audio_duration_seconds,
@@ -1384,7 +1395,7 @@ async def list_jobs(
     )
     audit_records: list[AuditRecord] = []
     # DIAAT-285: defence in depth. The query is already filtered by user, so a
-    # foreign row here is a defect: drop it rather than return its transcript.
+    # foreign row here is a defect: drop it rather than return it.
     owned = []
     for job in jobs:
         refusal = _ownership_refusal(job, current_user, "transcript", "read")
@@ -1395,7 +1406,7 @@ async def list_jobs(
     jobs = owned
     parts = part_counts(session, [j.id for j in jobs])
     response = ListJobsResponse(
-        jobs=[_to_response(j, parts=parts) for j in jobs],
+        jobs=[_to_summary(j, parts=parts) for j in jobs],
         total=total,
         limit=limit,
         offset=offset,
@@ -2508,12 +2519,14 @@ async def get_hearing(
     current_user: AuthenticatedUser = Depends(require_permission("recording.own")),
     jurisdiction: ActiveJurisdiction = Depends(_recording_jurisdiction),
     day: UUID | None = Query(default=None, description="Only this day's transcript (a job_id of the hearing)"),
+    transcripts: bool = Query(default=True, description="false: no day's transcript, whatever ``day`` says"),
 ) -> HearingResponse:
-    """The hearing and every day in order, each with its transcript (with ``day``, only that day's). One
-    ``transcript.view`` of the hearing names the days whose transcript was returned; none while no day
-    has one yet."""
+    """The hearing and every day in order, each with its transcript (with ``day``, only that day's; with
+    ``transcripts=false``, none: a page loads each day's on its own, as a multi-day hearing's transcripts
+    together can be too big for one response). One ``transcript.view`` of the hearing names the days whose
+    transcript was returned; none while no day has one yet."""
     hearing = _own_hearing(session, hearing_id, current_user, jurisdiction, "transcript.view", TRANSCRIPT, READ)
-    days = days_of(session, hearing_id, transcripts=day is None)
+    days = days_of(session, hearing_id, transcripts=transcripts and day is None)
     if day is not None and day not in {d.id for d in days}:
         raise HTTPException(status_code=404, detail="Day not found")
     for each in days:
@@ -2522,7 +2535,8 @@ async def get_hearing(
     with audited("transcript.view", current_user.id, hearing_id, "hearing") as audit:
         responses = [
             HearingDayResponse(
-                **dict(_to_response(each, with_transcript=day in (None, each.id), parts=parts)), day_number=number
+                **dict(_to_response(each, with_transcript=transcripts and day in (None, each.id), parts=parts)),
+                day_number=number,
             )
             for number, each in enumerate(days, start=1)
         ]
