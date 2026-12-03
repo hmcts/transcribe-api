@@ -351,23 +351,19 @@ def speech_stub(monkeypatch: pytest.MonkeyPatch):
     return install_speech_stub(monkeypatch)
 
 
-@pytest.fixture(scope="session")
-def speech_stub_endpoint():
-    """The Speech stub serving HTTP on localhost for the session. Its jobs finish as soon as they are made."""
-    from tests.unit.speech_stubs import SpeechStubServer
+@pytest.fixture
+def speech_stub_server(monkeypatch: pytest.MonkeyPatch):
+    """Azure Speech as the Speech stub over HTTP on localhost, for integration tests (marked speech_stub). Its jobs
+    finish as soon as they are made.
+
+    The server runs for this test only: its loop calls ``asyncio.sleep``, which other tests replace."""
+    from tests.unit.speech_stubs import SpeechStubServer, point_speech_at
 
     server = SpeechStubServer(running_polls=0)
-    yield server.start()
+    endpoint = server.start()
+    point_speech_at(monkeypatch, endpoint)
+    yield endpoint
     server.stop()
-
-
-@pytest.fixture
-def speech_stub_server(speech_stub_endpoint: str, monkeypatch: pytest.MonkeyPatch) -> str:
-    """Azure Speech as the Speech stub over HTTP on localhost, for integration tests (marked speech_stub)."""
-    from tests.unit.speech_stubs import point_speech_at
-
-    point_speech_at(monkeypatch, speech_stub_endpoint)
-    return speech_stub_endpoint
 
 
 def pytest_collection_modifyitems(config, items):

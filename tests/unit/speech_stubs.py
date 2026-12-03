@@ -18,6 +18,7 @@ from fastapi import FastAPI
 STUB_PATH = Path(__file__).resolve().parents[2] / "charts" / "transcribe-api" / "files" / "speech_stub.py"
 STUB_KEY = "speech-stub"
 IN_PROCESS_ENDPOINT = "https://speech-stub.test"
+SERVER_THREAD_NAME = "speech-stub"
 
 _installed: FastAPI | None = None
 
@@ -87,7 +88,7 @@ class SpeechStubServer:
             speech_stub_module().create_app(**options), host="127.0.0.1", port=0, log_level="warning", lifespan="off"
         )
         self._server = uvicorn.Server(config)
-        self._thread = threading.Thread(target=self._server.run, name="speech-stub", daemon=True)
+        self._thread = threading.Thread(target=self._server.run, name=SERVER_THREAD_NAME, daemon=True)
 
     def start(self, timeout_s: float = 10.0) -> str:
         """Its endpoint, once it is listening."""

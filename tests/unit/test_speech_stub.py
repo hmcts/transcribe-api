@@ -1,19 +1,22 @@
 """The Speech stub (charts/transcribe-api/files/speech_stub.py) answering transcribe-api's own Speech clients in the test
-process: the transcripts it gives. And that it runs on its own, as PR previews run it."""
+process: the transcripts it gives. And that it runs on its own, as PR previews run it, and from a thread for one test."""
 
 import socket
 import subprocess
 import sys
+import threading
 import time
 
 import httpx
 import pytest
 
-from tests.unit.speech_stubs import STUB_KEY, STUB_PATH, silent_wav
+from tests.unit.speech_stubs import SERVER_THREAD_NAME, STUB_KEY, STUB_PATH, SpeechStubServer, silent_wav
 from transcribe_api.stt.batch_client import get_batch_job_status, get_batch_results, get_model_details, submit_batch_job
 from transcribe_api.stt.fast_client import transcribe_audio_with_azure
 
 AUDIO_URL = "https://teststorage.blob.core.windows.net/test-container/uploads/u1/hearing.wav"
+BASE_MODELS = "/speechtotext/v3.2/models/base?top=1"
+KEY = {"Ocp-Apim-Subscription-Key": STUB_KEY}
 
 
 async def _finished(job_url: str) -> dict:
@@ -83,7 +86,7 @@ def _first_answer(url: str, stub: subprocess.Popen, timeout_s: float = 20.0) -> 
     deadline = time.monotonic() + timeout_s
     while True:
         try:
-            return httpx.get(url, headers={"Ocp-Apim-Subscription-Key": STUB_KEY}, timeout=5)
+            return httpx.get(url, headers=KEY, timeout=5)
         except httpx.TransportError:
             if stub.poll() is not None:
                 raise AssertionError(f"the stub exited: {stub.stderr.read().decode()}") from None
@@ -104,10 +107,27 @@ def test_the_stub_runs_on_its_own_as_previews_run_it(tmp_path):
         stderr=subprocess.PIPE,
     )
     try:
-        response = _first_answer(f"http://127.0.0.1:{port}/speechtotext/v3.2/models/base?top=1", stub)
+        response = _first_answer(f"http://127.0.0.1:{port}{BASE_MODELS}", stub)
     finally:
         stub.terminate()
         stub.wait(timeout=10)
 
     assert response.status_code == 200
     assert len(response.json()["values"]) == 1
+
+
+@pytest.mark.speech_stub
+def test_the_stub_served_from_a_thread_is_gone_once_stopped():
+    server = SpeechStubServer()
+    url = f"{server.start()}{BASE_MODELS}"
+    assert httpx.get(url, headers=KEY, timeout=5).status_code == 200
+
+    server.stop()
+
+    with pytest.raises(httpx.ConnectError):
+        httpx.get(url, headers=KEY, timeout=5)
+
+
+def test_no_stub_server_is_left_running_between_tests():
+    """A server left running would share ``asyncio.sleep`` with the tests that replace it, and die when they do."""
+    assert SERVER_THREAD_NAME not in {thread.name for thread in threading.enumerate()}
