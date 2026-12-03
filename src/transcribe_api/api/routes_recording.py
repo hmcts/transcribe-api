@@ -202,13 +202,20 @@ def _reject_private_url(url: str, field: str = "url") -> None:
     service at the Azure metadata service (169.254.169.254), internal
     Postgres, or other VNet-internal hosts.
     Allowed in local environment to support docker-compose development.
+    Allowed on this service's own storage account, whose URLs the upload
+    endpoint issues: a PR preview's account is Azurite, under a name that
+    resolves nowhere.
     """
-    if get_settings().ENVIRONMENT in ("local", "test"):
+    settings = get_settings()
+    if settings.ENVIRONMENT in ("local", "test"):
         return
     parsed = urlparse(url)
     if parsed.scheme not in ("http", "https"):
         raise ValueError(f"{field} must use http or https")
     host = parsed.hostname or ""
+    own_storage = f"{settings.AZURE_STORAGE_ACCOUNT_NAME.lower()}.blob.core.windows.net"
+    if settings.AZURE_STORAGE_ACCOUNT_NAME and parsed.scheme == "https" and parsed.port is None and host == own_storage:
+        return
     try:
         # getaddrinfo returns all A/AAAA records; reject if any resolves to a restricted range.
         results = socket.getaddrinfo(host, None)
