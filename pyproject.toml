@@ -146,6 +146,7 @@ pytest_add_cli_args_test_selection = ["tests/unit/"]
 # Azurite needs Docker; the in-memory store runs the same storage contract.
 pytest_add_cli_args = ["-p", "no:cacheprovider", "--no-cov", "-m", "not azurite"]
 also_copy = [
+    ".github/scripts/",
     "alembic/",
     "alembic.ini",
     "build_utils/",

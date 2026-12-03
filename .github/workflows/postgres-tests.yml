@@ -70,12 +70,18 @@ jobs:
               raise SystemExit(f"Unit line coverage, {lines:.2f}%, is below 90%")
           EOF
 
-      - name: Keep the unit coverage report
+      - name: Draw the coverage badge
+        if: ${{ !cancelled() }}
+        run: python3 .github/scripts/coverage_badges.py unit-coverage coverage-unit.xml badges/unit-coverage.svg
+
+      - name: Keep the unit coverage report and the badge
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: coverage-unit
-          path: coverage-unit.xml
+          path: |
+            coverage-unit.xml
+            badges/unit-coverage.svg
           if-no-files-found: ignore
 
       - name: Fail if any Postgres test was skipped
@@ -91,3 +97,25 @@ jobs:
             echo "::error::Azurite-backed tests were skipped although Docker is there for Testcontainers"
             exit 1
           fi
+
+  badge:
+    name: Publish the coverage badge
+    needs: unit
+    if: ${{ !cancelled() && github.event_name == 'push' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    concurrency:
+      group: badges
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: coverage-unit
+          path: ${{ runner.temp }}/coverage-unit
+
+      - name: Put the badge on the badges branch
+        run: .github/scripts/publish-badge.sh "$RUNNER_TEMP/coverage-unit/badges/unit-coverage.svg" unit-coverage.svg

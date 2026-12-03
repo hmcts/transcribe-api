@@ -52,7 +52,7 @@ def _score(counts: Counter) -> tuple[int, int, float]:
     return caught, tested, 100 * caught / tested if tested else 0.0
 
 
-def combine(floor: float, files: list[Path]) -> int:
+def combine(floor: float, files: list[Path], out: Path | None = None) -> int:
     jobs = [json.loads(file.read_text()) for file in files]
     total: Counter = Counter()
     rows = [
@@ -75,7 +75,8 @@ def combine(floor: float, files: list[Path]) -> int:
 
     problems = []
     seen = {job["all_mutants"] for job in jobs}
-    if len(seen) != 1 or sum(total.values()) != seen.pop():
+    covered_once = len(seen) == 1 and sum(total.values()) == seen.pop()
+    if not covered_once:
         problems.append("the jobs did not cover every mutant exactly once: give each module a job")
     if total["not checked"]:
         problems.append(f"{total['not checked']} mutants were not checked")
@@ -87,6 +88,9 @@ def combine(floor: float, files: list[Path]) -> int:
     if step_summary := os.environ.get("GITHUB_STEP_SUMMARY"):
         with open(step_summary, "a") as file:
             file.write(summary + "\n")
+    # For the badge (coverage_badges.py): only a score over every mutant.
+    if out and covered_once and not total["not checked"]:
+        out.write_text(json.dumps({"score": score, "mutants": sum(total.values()), "caught": caught}, indent=2) + "\n")
     return 1 if problems else 0
 
 
@@ -100,11 +104,12 @@ def main() -> int:
     combine_parser = commands.add_parser("combine")
     combine_parser.add_argument("--floor", type=float, required=True)
     combine_parser.add_argument("files", nargs="+", type=Path)
+    combine_parser.add_argument("--out", type=Path)
     args = parser.parse_args()
     if args.command == "count":
         count(args.job, args.patterns, args.out)
         return 0
-    return combine(args.floor, args.files)
+    return combine(args.floor, args.files, args.out)
 
 
 if __name__ == "__main__":

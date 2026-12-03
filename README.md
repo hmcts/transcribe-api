@@ -1,5 +1,8 @@
 # transcribe-api
 
+[![Unit test coverage](https://raw.githubusercontent.com/hmcts/transcribe-api/badges/unit-coverage.svg)](https://github.com/hmcts/transcribe-api/actions/workflows/postgres-tests.yml?query=branch%3Amaster)
+[![Mutation score](https://raw.githubusercontent.com/hmcts/transcribe-api/badges/mutation-score.svg)](https://github.com/hmcts/transcribe-api/actions/workflows/mutation-tests.yml)
+
 The single HMCTS Transcribe backend — one CNP component (`product: transcribe`,
 `component: api`) merging the two upstream services.
 
@@ -184,6 +187,14 @@ The "Postgres tests" GitHub Actions job runs `tests/unit` with Postgres and Azur
 `transcribe_api` is below 90% (DIAAT-409). It also measures branch coverage (`--cov-branch`, on that job's command
 only), and the gate reads the line figure. The job summary shows both, and `coverage-unit.xml` is kept with the run.
 Jenkins measures the same suite without Postgres or branches, for Sonar.
+
+### Badges
+
+The badges at the top show master's figures: unit line coverage from the "Postgres tests" job on each push to master,
+and the mutation score from the nightly "Mutation tests" run. Each links to its workflow's runs. They are whole
+percentages, rounded down, green at or above the target (90% coverage, 70% mutation score) and amber below.
+`.github/scripts/coverage_badges.py` draws them, and the workflows commit them to the `badges` branch, which holds
+nothing else. GitHub can show a badge up to about five minutes after it changes.
 
 ### Mutation testing
 
