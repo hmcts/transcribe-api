@@ -365,7 +365,7 @@ sequenceDiagram
     U->>W: Poll the job list or job
     W->>A: GET /api/v1/jobs
     A->>D: Read jobs (own jobs only: nobody sees another user's)
-    A-->>U: Status and transcript
+    A-->>U: Status (a job read on its own also has its transcript)
   end
   U->>A: Play audio (GET /api/v1/jobs/id/audio, via web)
   A->>B: Stream the WAV

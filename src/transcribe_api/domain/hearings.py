@@ -23,9 +23,9 @@ from sqlalchemy import and_, distinct, func, or_
 from sqlalchemy import delete as sa_delete
 from sqlalchemy import update as sa_update
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import defer
 from sqlmodel import Session, col, select
 
+from transcribe_api.domain.interface_recording import without_transcripts
 from transcribe_api.domain.models_recording import Hearing, JobStatus, SpeechBatchJob
 
 LONDON = ZoneInfo("Europe/London")
@@ -127,10 +127,6 @@ def _unstored(job: SpeechBatchJob) -> HearingRecord:
     )
 
 
-def _without_transcripts():
-    return (defer(SpeechBatchJob.dialogue_entries), defer(SpeechBatchJob.baseline_transcript))  # type: ignore[arg-type]
-
-
 def find_hearing(session: Session, hearing_id: UUID, *, lock: bool = False) -> HearingRecord | None:
     """The hearing, or the job from before hearings with this id. ``lock`` holds the hearing's row
     against deletion until the transaction ends (a day being added to it)."""
@@ -142,7 +138,7 @@ def find_hearing(session: Session, hearing_id: UUID, *, lock: bool = False) -> H
         return _record(hearing)
     job = session.exec(
         select(SpeechBatchJob)
-        .options(*_without_transcripts())
+        .options(*without_transcripts())
         .where(SpeechBatchJob.id == hearing_id, col(SpeechBatchJob.hearing_id).is_(None))
     ).first()
     return _unstored(job) if job is not None else None
@@ -204,7 +200,7 @@ def _in_hearing(hearing_id: UUID):
 def days_of(session: Session, hearing_id: UUID, *, transcripts: bool = True) -> list[SpeechBatchJob]:
     query = select(SpeechBatchJob).where(_in_hearing(hearing_id))
     if not transcripts:
-        query = query.options(*_without_transcripts())
+        query = query.options(*without_transcripts())
     return order_days(list(session.exec(query).all()))
 
 
@@ -241,7 +237,8 @@ def list_hearings_paginated(
     if not keys:
         return [], total
     days: dict[UUID, list[SpeechBatchJob]] = {k: [] for k in keys}
-    for job in session.exec(select(SpeechBatchJob).options(*_without_transcripts()).where(*mine, key.in_(keys))).all():
+    query = select(SpeechBatchJob).options(*without_transcripts(raiseload=True)).where(*mine, key.in_(keys))
+    for job in session.exec(query).all():
         days[hearing_of(job)].append(job)
     stored = {h.id: _record(h) for h in session.exec(select(Hearing).where(col(Hearing.id).in_(keys))).all()}
     entries = []

@@ -133,6 +133,11 @@ How far a job has got (DIAAT-435): every job (`GET /jobs`, `GET /jobs/{id}`) and
 `parts_total`, `parts_done` and `submitted_at`. How each is derived is in
 [`docs/long-recordings.md`](docs/long-recordings.md#progress-diaat-435).
 
+Transcripts (DIAAT-457): a transcript can be megabytes, so only `GET /jobs/{id}` and `GET /hearings/{id}` return one.
+`GET /jobs` and `GET /hearings` return no transcript and do not read one from the database. `GET /hearings/{id}` returns
+every day's transcript, only one day's with `?day=<job_id>`, or none with `?transcripts=false`: the hearing page asks
+for none, then for the transcript of the day it shows with `GET /jobs/{id}`.
+
 ## Database migrations
 
 One Alembic history in `alembic/`. Its first revision, `0001_baseline`, replaced

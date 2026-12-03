@@ -705,3 +705,107 @@ def test_the_parts_of_every_day_listed_are_read_in_one_query(client, engine):
     finally:
         event.remove(engine, "before_cursor_execute", record)
     assert (hearings_reads, jobs_reads) == (1, 1)
+
+
+# No transcripts in lists (DIAAT-457) -------------------------------------------------------------------
+
+TRANSCRIPT_COLUMNS = ("transcription_job.dialogue_entries", "transcription_job.baseline_transcript")
+LIST_ONLY_FIELDS = ("dialogue_entries", "accuracy", "needs_review")
+
+
+def _statements(engine, request) -> list[str]:
+    statements: list[str] = []
+
+    def record(_conn, _cursor, statement, *_args):
+        statements.append(statement)
+
+    event.listen(engine, "before_cursor_execute", record)
+    try:
+        assert request().status_code == 200
+    finally:
+        event.remove(engine, "before_cursor_execute", record)
+    return statements
+
+
+def _reads_a_transcript(statements: list[str]) -> bool:
+    return any(column in s for s in statements for column in TRANSCRIPT_COLUMNS)
+
+
+def _transcribed_day(engine, hearing_id: UUID | None, **fields) -> SpeechBatchJob:
+    return _day(engine, hearing_id, baseline_transcript=SPOKEN, **fields)
+
+
+def test_the_job_list_has_no_transcript_nor_anything_worked_out_from_one(client, engine):
+    done = _transcribed_day(
+        engine, _hearing(engine), metadata_={"audio_file_name": "a.mp3"}, audio_duration_seconds=60.0
+    )
+    running = _day(engine, _hearing(engine), status=JobStatus.RUNNING)
+
+    response = client.get("/api/v1/jobs")
+
+    jobs = {job["job_id"]: job for job in response.json()["jobs"]}
+    assert set(jobs) == {str(done.id), str(running.id)}
+    assert SPOKEN not in response.text
+    assert not any(field in job for job in jobs.values() for field in LIST_ONLY_FIELDS)
+    listed = jobs[str(done.id)]
+    assert (listed["status"], listed["metadata"]["audio_file_name"], listed["audio_duration_seconds"]) == (
+        "succeeded",
+        "a.mp3",
+        60.0,
+    )
+
+
+def test_listing_jobs_or_hearings_does_not_read_a_transcript_from_the_database(client, engine):
+    hearing_id = _hearing(engine)
+    _transcribed_day(engine, hearing_id, day=date(2026, 11, 2))
+    _transcribed_day(engine, hearing_id, day=date(2026, 11, 3))
+    _transcribed_day(engine, None)
+
+    assert not _reads_a_transcript(_statements(engine, lambda: client.get("/api/v1/jobs")))
+    assert not _reads_a_transcript(_statements(engine, lambda: client.get("/api/v1/hearings")))
+
+
+def test_a_job_still_has_its_transcript_and_what_is_worked_out_from_it(client, engine):
+    job = _transcribed_day(engine, _hearing(engine))
+
+    body = client.get(f"/api/v1/jobs/{job.id}").json()
+
+    assert body["dialogue_entries"][0]["text"] == SPOKEN
+    assert body["accuracy"]["words_transcribed"] == len(SPOKEN.split())
+    assert body["accuracy"]["has_baseline"] is True
+    assert body["accuracy"]["baseline_word_error_rate"] == 0.0
+    assert [(item["start_time"], item["job_id"]) for item in body["needs_review"]] == [(0.0, str(job.id))]
+
+
+def test_a_hearing_can_be_asked_for_without_any_transcript_and_that_is_not_a_view(client, engine, audit_capture):
+    hearing_id = _hearing(engine, case_reference="PA/1")
+    day_1 = _transcribed_day(engine, hearing_id, day=date(2026, 11, 2))
+    day_2 = _transcribed_day(engine, hearing_id, day=date(2026, 11, 3))
+
+    url = f"/api/v1/hearings/{hearing_id}"
+    statements = _statements(engine, lambda: client.get(url, params={"transcripts": "false"}))
+    body = client.get(url, params={"transcripts": "false"}).json()
+
+    assert not _reads_a_transcript(statements)
+    assert (body["case_reference"], body["status"], body["days_complete"]) == ("PA/1", "completed", 2)
+    assert [(d["job_id"], d["status"], d["dialogue_entries"], d["accuracy"]) for d in body["days"]] == [
+        (str(day_1.id), "succeeded", None, None),
+        (str(day_2.id), "succeeded", None, None),
+    ]
+    assert audit_capture.rows == []
+
+
+def test_one_day_of_a_hearing_reads_only_that_days_transcript_with_its_accuracy(client, engine):
+    hearing_id = _hearing(engine)
+    other = {"id": "seg_x", "speaker": "S", "text": "other day", "start_time": 0.0, "end_time": 1.0}
+    _transcribed_day(engine, hearing_id, day=date(2026, 11, 2), dialogue_entries=[other])
+    day_2 = _transcribed_day(engine, hearing_id, day=date(2026, 11, 3))
+
+    url = f"/api/v1/hearings/{hearing_id}"
+    statements = _statements(engine, lambda: client.get(url, params={"day": str(day_2.id)}))
+    body = client.get(url, params={"day": str(day_2.id)}).json()
+
+    assert sum("transcription_job.dialogue_entries" in s for s in statements) == 1
+    assert body["days"][0]["dialogue_entries"] is None
+    assert body["days"][1]["dialogue_entries"][0]["text"] == SPOKEN
+    assert body["days"][1]["accuracy"]["words_transcribed"] == len(SPOKEN.split())
