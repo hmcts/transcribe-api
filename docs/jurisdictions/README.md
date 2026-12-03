@@ -138,6 +138,9 @@ Details form; their document is the template with its boxes filled.
   empty (an unused party or panel member leaves no line). Text outside the boxes stays,
   so an "and" between parties in a paragraph of its own is left behind until template
   owners group each party block in one content control.
+- **The document has no boxes** (DIAAT-437): once filled, every content control is taken
+  out, leaving its text and formatting in place, so the judge gets an ordinary Word
+  document to edit. The admin's preview is the same.
 
 The upload is the raw request body, `POST /api/admin/jurisdictions/{code}/templates`
 with `Content-Type: application/octet-stream` and the file's name in

@@ -179,6 +179,20 @@ class WordDocument:
             elements.extend(hf_element.xpath(".//*[local-name()='sdt']"))
         return elements
 
+    def remove_content_controls(self) -> None:
+        """Take every content control out of the body, headers and footers, leaving what
+        it holds in its place (DIAAT-437): runs in their line, paragraphs and tables in
+        theirs, rows and cells in their table, with their formatting. Inner controls go
+        first, so a control holding others leaves only their contents."""
+        for sdt in reversed(self.iter_content_control_elements()):
+            parent = sdt.getparent()
+            if parent is None:
+                continue
+            content = sdt.find(qn("w:sdtContent"))
+            for child in list(content) if content is not None else []:
+                sdt.addprevious(child)
+            parent.remove(sdt)
+
     def set_content_control_text(self, sdt: _Element, value: str) -> None:
         """Fill one content control (``\\n\\n`` separates paragraphs); see _set_control_text."""
         self._set_control_text(sdt, value)

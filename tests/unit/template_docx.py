@@ -104,6 +104,17 @@ def document_text(data: bytes, part: str = "word/document.xml") -> list[str]:
     return texts
 
 
+def content_controls(data: bytes) -> dict[str, int]:
+    """How many content controls each part of the file has, for the parts with any."""
+    with zipfile.ZipFile(io.BytesIO(data)) as package:
+        counts = {
+            name: package.read(name).count(b"<w:sdt>") + package.read(name).count(b"<w:sdt ")
+            for name in package.namelist()
+            if name.endswith(".xml")
+        }
+    return {name: count for name, count in counts.items() if count}
+
+
 def header_part(data: bytes) -> str:
     names = [n for n in zipfile.ZipFile(io.BytesIO(data)).namelist() if n.startswith("word/header")]
     return names[0]
