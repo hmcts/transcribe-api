@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="129" height="20" role="img" aria-label="mutation score: 73%">
+  <title>mutation score: 73%</title>
+  <clipPath id="round"><rect width="129" height="20" rx="3"/></clipPath>
+  <g clip-path="url(#round)">
+    <rect width="93" height="20" fill="#505a5f"/>
+    <rect x="93" width="36" height="20" fill="#00703c"/>
+  </g>
+  <g fill="#fff" font-family="Verdana,DejaVu Sans,sans-serif" font-size="11" text-anchor="middle">
+    <text x="46.5" y="14" textLength="83">mutation score</text>
+    <text x="111" y="14" textLength="26">73%</text>
+  </g>
+</svg>
