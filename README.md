@@ -77,7 +77,6 @@ export DATABASE_CONNECTION_STRING=postgresql://transcribe:transcribe@localhost:5
 .venv/bin/alembic upgrade head
 .venv/bin/python tests/data/seed_local.py   # dev personas and demo recording jobs; safe to run again
 ./run-local.sh                # http://127.0.0.1:8000/docs
-uv run python charts/transcribe-api/files/speech_stub.py   # Azure Speech, in another terminal
 ```
 
 `ENVIRONMENT=local` lets `POST /api/auth/session` sign in as a **dev persona**
@@ -99,7 +98,9 @@ Azure Speech is called with the pod's workload identity (an Entra token for the
 custom-subdomain `AZURE_SPEECH_ENDPOINT`, `stt/speech_auth.py`); set
 `AZURE_SPEECH_KEY` only for local development against a key-enabled account.
 Locally, `.env.example` points `AZURE_SPEECH_ENDPOINT` at the Speech stub on port 5100, which gives every
-recording and dictation upload a fixed transcript and accepts any key.
+recording and dictation upload a fixed transcript and accepts any key. `run-local.sh` starts the stub with the
+API when the endpoint is on this machine, and stops it with the API. To run the stub on its own:
+`uv run python charts/transcribe-api/files/speech_stub.py`.
 
 Uploads are converted with `ffmpeg` and probed with `ffprobe`, which the image
 provides (Dockerfile). Install both to exercise uploads locally; deployed pods
