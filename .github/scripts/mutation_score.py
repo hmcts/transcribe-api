@@ -1,8 +1,9 @@
 """Mutation score for the nightly mutmut jobs (DIAAT-409).
 
-`count` writes one job's share of `mutmut results --all true` as JSON. `combine`
-adds the jobs up, and fails below the floor, if a mutant was left unchecked, or if
-the jobs did not cover every mutant exactly once.
+`count` writes one job's share of `mutmut results --all true` as JSON, with the name
+of every mutant mutmut generated. `combine` adds the jobs up, and fails below the
+floor, if a mutant was left unchecked, or if the jobs did not cover every mutant
+exactly once, which it checks by name.
 """
 
 import argparse
@@ -11,7 +12,8 @@ import json
 import os
 import subprocess
 import sys
-from collections import Counter
+from collections import Counter, defaultdict
+from collections.abc import Iterable
 from pathlib import Path
 
 CAUGHT = ("killed", "timeout")
@@ -35,8 +37,8 @@ def count(job: str, patterns: list[str], out: Path) -> None:
         json.dumps(
             {
                 "job": job,
-                "all_mutants": len(statuses),
-                "counts": Counter(mine.values()),
+                "all_mutants": sorted(statuses),
+                "statuses": dict(sorted(mine.items())),
                 "not_caught": sorted(name for name, status in mine.items() if status in NOT_CAUGHT),
             },
             indent=2,
@@ -60,7 +62,7 @@ def combine(floor: float, files: list[Path], out: Path | None = None) -> int:
         "|---|---|---|---|---|---|---|",
     ]
     for job in jobs:
-        counts = Counter(job["counts"])
+        counts = Counter(job["statuses"].values())
         total.update(counts)
         caught, _, score = _score(counts)
         rows.append(
@@ -73,11 +75,8 @@ def combine(floor: float, files: list[Path], out: Path | None = None) -> int:
         f"| {total['no tests']} | {total['not checked']} | **{score:.1f}%** |"
     )
 
-    problems = []
-    seen = {job["all_mutants"] for job in jobs}
-    covered_once = len(seen) == 1 and sum(total.values()) == seen.pop()
-    if not covered_once:
-        problems.append("the jobs did not cover every mutant exactly once: give each module a job")
+    problems = _not_covered_once(jobs)
+    covered_once = not problems
     if total["not checked"]:
         problems.append(f"{total['not checked']} mutants were not checked")
     if score < floor:
@@ -92,6 +91,33 @@ def combine(floor: float, files: list[Path], out: Path | None = None) -> int:
     if out and covered_once and not total["not checked"]:
         out.write_text(json.dumps({"score": score, "mutants": sum(total.values()), "caught": caught}, indent=2) + "\n")
     return 1 if problems else 0
+
+
+def _not_covered_once(jobs: list[dict]) -> list[str]:
+    generated = [frozenset(job["all_mutants"]) for job in jobs]
+    if len(set(generated)) > 1:
+        seen = ", ".join(f"{job['job']} saw {len(names)}" for job, names in zip(jobs, generated, strict=True))
+        return [f"the jobs did not see the same mutants: {seen}"]
+    owners: defaultdict[str, list[str]] = defaultdict(list)
+    for job in jobs:
+        for name in job["statuses"]:
+            owners[name].append(job["job"])
+    problems = []
+    if shared := [name for name, names in owners.items() if len(names) > 1]:
+        problems.append(f"mutants in more than one job: {_by_module(shared, owners)}; give each module only one job")
+    if missing := generated[0].difference(owners):
+        problems.append(f"mutants in no job: {_by_module(missing, owners)}; give each module a job")
+    if unknown := set(owners).difference(generated[0]):
+        problems.append(f"mutants that mutmut did not generate: {_by_module(unknown, owners)}")
+    return problems
+
+
+def _by_module(names: Iterable[str], owners: dict[str, list[str]]) -> str:
+    """mutmut names a mutant `<module>.<function>__mutmut_<n>`."""
+    groups = Counter((name.rpartition(".")[0], ", ".join(owners.get(name, []))) for name in names)
+    return ", ".join(
+        f"{number} in `{module}`" + (f" ({jobs})" if jobs else "") for (module, jobs), number in sorted(groups.items())
+    )
 
 
 def main() -> int:

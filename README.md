@@ -203,8 +203,9 @@ the share it catches. The "Mutation tests" GitHub Actions workflow runs it on we
 takes over six hours on four cores, longer than a GitHub job may run, so five jobs share the modules (`api`, `documents`,
 `domain` with the top-level modules, `runtime`, `stt`). A last job adds them up with `.github/scripts/mutation_score.py`
 and fails when the score is below `MUTATION_SCORE_FLOOR` in the workflow, a mutant went unchecked, or a module has no
-job. The floor is raised as tests are added, up to 70% (DIAAT-409). The job summary shows each job's score, and each
-job keeps the names of the mutants it did not catch.
+job or more than one, which it checks mutant by mutant, by name. The floor is raised as tests are added; DIAAT-409's
+target is 70%. The job summary shows each job's score and names any module at fault, and each job keeps the names of
+the mutants it did not catch.
 
 ```bash
 uv sync --group mutation

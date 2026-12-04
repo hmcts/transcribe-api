@@ -1,5 +1,6 @@
 import importlib.util
 import json
+from collections.abc import Iterable
 from pathlib import Path
 
 import pytest
@@ -75,17 +76,28 @@ def test_refuses_a_report_without_the_figure(tmp_path):
         badges.badge("unit-coverage", _coverage(tmp_path, 0, 0))
 
 
-def _job(tmp_path: Path, name: str, counts: dict[str, int], all_mutants: int) -> Path:
+API, STT = "transcribe_api.api.x_upload__mutmut_1", "transcribe_api.stt.x_poll__mutmut_1"
+
+
+def _job(tmp_path: Path, name: str, statuses: dict[str, str], all_mutants: Iterable[str]) -> Path:
     job = tmp_path / f"mutmut-{name}.json"
-    job.write_text(json.dumps({"job": name, "counts": counts, "all_mutants": all_mutants}))
+    job.write_text(json.dumps({"job": name, "all_mutants": sorted(all_mutants), "statuses": statuses}))
     return job
 
 
+def _mutants(module: str, counts: dict[str, int]) -> dict[str, str]:
+    statuses = [status for status, number in counts.items() for _ in range(number)]
+    return {f"{module}.x_f__mutmut_{n}": status for n, status in enumerate(statuses, start=1)}
+
+
+def _problems(capsys) -> list[str]:
+    return [line.removeprefix("- ") for line in capsys.readouterr().out.splitlines() if line.startswith("- ")]
+
+
 def test_combine_writes_the_score_the_badge_reads_even_below_the_floor(tmp_path):
-    jobs = [
-        _job(tmp_path, "api", {"killed": 6, "survived": 4}, 20),
-        _job(tmp_path, "stt", {"killed": 7, "timeout": 1, "survived": 2}, 20),
-    ]
+    api = _mutants("transcribe_api.api", {"killed": 6, "survived": 4})
+    stt = _mutants("transcribe_api.stt", {"killed": 7, "timeout": 1, "survived": 2})
+    jobs = [_job(tmp_path, "api", api, api | stt), _job(tmp_path, "stt", stt, api | stt)]
     out = tmp_path / "mutation-score.json"
 
     assert mutation_score.combine(80, jobs, out) == 1
@@ -93,8 +105,60 @@ def test_combine_writes_the_score_the_badge_reads_even_below_the_floor(tmp_path)
 
 
 def test_combine_writes_no_score_when_a_mutant_was_not_checked(tmp_path):
-    jobs = [_job(tmp_path, "api", {"killed": 6, "not checked": 4}, 10)]
+    api = _mutants("transcribe_api.api", {"killed": 6, "not checked": 4})
     out = tmp_path / "mutation-score.json"
 
-    assert mutation_score.combine(50, jobs, out) == 1
+    assert mutation_score.combine(50, [_job(tmp_path, "api", api, api)], out) == 1
+    assert not out.exists()
+
+
+@pytest.mark.parametrize(
+    ("one", "two", "problems"),
+    [
+        pytest.param(
+            [API],
+            [API],
+            [
+                "mutants in more than one job: 1 in `transcribe_api.api` (one, two); give each module only one job",
+                "mutants in no job: 1 in `transcribe_api.stt`; give each module a job",
+            ],
+            id="in-two-jobs-hiding-one-in-none",
+        ),
+        pytest.param(
+            [API, STT],
+            [STT],
+            ["mutants in more than one job: 1 in `transcribe_api.stt` (one, two); give each module only one job"],
+            id="in-two-jobs",
+        ),
+        pytest.param([API], [], ["mutants in no job: 1 in `transcribe_api.stt`; give each module a job"], id="in-none"),
+    ],
+)
+def test_combine_names_the_modules_of_mutants_not_in_exactly_one_job_and_writes_no_score(
+    tmp_path, capsys, one, two, problems
+):
+    jobs = [
+        _job(tmp_path, "one", dict.fromkeys(one, "killed"), [API, STT]),
+        _job(tmp_path, "two", dict.fromkeys(two, "killed"), [API, STT]),
+    ]
+    out = tmp_path / "mutation-score.json"
+
+    assert mutation_score.combine(0, jobs, out) == 1
+    assert _problems(capsys) == problems
+    assert not out.exists()
+
+
+def test_combine_writes_no_score_when_the_jobs_saw_different_mutants(tmp_path, capsys):
+    jobs = [_job(tmp_path, "one", {API: "killed"}, [API, STT]), _job(tmp_path, "two", {STT: "killed"}, [STT])]
+    out = tmp_path / "mutation-score.json"
+
+    assert mutation_score.combine(0, jobs, out) == 1
+    assert _problems(capsys) == ["the jobs did not see the same mutants: one saw 2, two saw 1"]
+    assert not out.exists()
+
+
+def test_combine_writes_no_score_when_a_job_counts_a_mutant_mutmut_did_not_generate(tmp_path, capsys):
+    out = tmp_path / "mutation-score.json"
+
+    assert mutation_score.combine(0, [_job(tmp_path, "one", {API: "killed", STT: "killed"}, [API])], out) == 1
+    assert _problems(capsys) == ["mutants that mutmut did not generate: 1 in `transcribe_api.stt` (one)"]
     assert not out.exists()
