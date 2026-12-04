@@ -7,6 +7,9 @@ Run it once the migrations are applied, from the repository root:
 Safe to run again: missing jurisdictions, users and assignments are added, nothing of theirs is deleted, and
 the demo jobs are replaced. It refuses to run unless ENVIRONMENT is local and the database is the developer's
 own (runtime/local_dev_database.py).
+
+The demo jobs' audio goes to Azurite, where the API reads it, and the seed creates the storage containers the API
+expects to find. It only ever writes to an Azurite on this machine.
 """
 
 from __future__ import annotations
@@ -15,11 +18,15 @@ import io
 import os
 import sys
 import wave
+from contextlib import suppress
 from functools import cache
+from urllib.parse import urlsplit
 from uuid import UUID, uuid4
 
 os.environ.setdefault("ENVIRONMENT", "local")
 
+from azure.core.exceptions import AzureError, ResourceExistsError, ResourceNotFoundError
+from azure.storage.blob import BlobServiceClient, ContainerClient, ContentSettings
 from sqlalchemy.engine import Engine
 from sqlmodel import Session, col, create_engine, select
 
@@ -37,13 +44,16 @@ from transcribe_api.domain.models_recording import (
     WordCorrection,
     WordInfo,
 )
+from transcribe_api.runtime import settings_dictation
+from transcribe_api.runtime.blob_recording import AsyncAzureBlobManager
 from transcribe_api.runtime.local_dev_database import UnsafeDatabaseURLError, local_dev_database_url
 from transcribe_api.runtime.settings_recording import get_settings
-from transcribe_api.stt import local_storage
 
 DEMO_JOB_OWNER = "judge-iac"
 DEMO_JOB_JURISDICTION = "IAC"
 LOCAL_API_URL = "http://127.0.0.1:8000"
+AZURITE_ACCOUNT = "devstoreaccount1"
+_LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 
 # The ET has no template, and hearing recordings on, so its judge can try the recording pages.
 _ET_SETTINGS = {"features": {"hearing_recordings": True}}
@@ -103,13 +113,50 @@ def seed_personas(session: Session) -> dict[str, list[str]]:
 
 
 def demo_audio_unavailable() -> str | None:
-    """Why the demo jobs' audio cannot be stored where the API reads it, or None if it can."""
-    settings = get_settings()
-    if settings.AUDIO_STORAGE_BACKEND != "local":
-        return "AUDIO_STORAGE_BACKEND is not local"
-    if not settings.LOCAL_AUDIO_BASE_URL:
-        return "LOCAL_AUDIO_BASE_URL is not set"
+    """Why the demo jobs' audio cannot be stored where the API reads it, or None if it can: only in an Azurite on
+    this machine, whatever a misconfigured .env names."""
+    connection_string = get_settings().AZURE_STORAGE_CONNECTION_STRING
+    if not connection_string:
+        return "AZURE_STORAGE_CONNECTION_STRING is not set"
+    parts = dict(part.split("=", 1) for part in connection_string.split(";") if "=" in part)
+    if parts.get("AccountName") != AZURITE_ACCOUNT:
+        return "AZURE_STORAGE_CONNECTION_STRING is not Azurite's"
+    if urlsplit(parts.get("BlobEndpoint", "")).hostname not in _LOCAL_HOSTS:
+        return "AZURE_STORAGE_CONNECTION_STRING is not on this machine"
     return None
+
+
+def create_containers(service: BlobServiceClient) -> list[str]:
+    """The containers the API expects, which nothing else creates locally. Returns the ones it made."""
+    names = [
+        get_settings().AZURE_STORAGE_CONTAINER_NAME,
+        settings_dictation.get_settings().AZURE_STORAGE_TRANSCRIPTION_CONTAINER,
+    ]
+    made = []
+    for name in dict.fromkeys(filter(None, names)):
+        try:
+            service.create_container(name)
+        except ResourceExistsError:
+            continue
+        made.append(name)
+    return made
+
+
+def open_azurite() -> tuple[BlobServiceClient | None, str | None]:
+    """Azurite with its containers made, or why the demo jobs' audio has nowhere to go."""
+    unavailable = demo_audio_unavailable()
+    if unavailable:
+        return None, unavailable
+    service = BlobServiceClient.from_connection_string(
+        get_settings().AZURE_STORAGE_CONNECTION_STRING, retry_total=0, connection_timeout=5
+    )
+    try:
+        made = create_containers(service)
+    except AzureError as exc:
+        service.close()
+        return None, f"Azurite is not answering ({type(exc).__name__})"
+    print(f"storage containers: {', '.join(made) if made else 'already there'}")
+    return service, None
 
 
 @cache
@@ -146,10 +193,9 @@ def _entry(speaker: str, text: str, start: float, end: float, confidence: float)
 
 def _base_job(scenario: str, owner_id: UUID) -> SpeechBatchJob:
     blob_name = f"uploads/seed/{scenario}-{uuid4()}.wav"
-    local_storage.save(_silent_wav(), blob_name)
     return SpeechBatchJob(
         user_id=owner_id,
-        audio_url=local_storage.build_url(blob_name),
+        audio_url=AsyncAzureBlobManager().build_blob_url(blob_name),
         audio_blob_path=blob_name,
         audio_duration_seconds=_AUDIO_SECONDS,
         locale="en-GB",
@@ -290,14 +336,26 @@ def seed_demo_jobs(session: Session) -> tuple[list[SpeechBatchJob], list[str]]:
     return jobs, [job.audio_blob_path for job in replaced if job.audio_blob_path]
 
 
-def seed(engine: Engine, *, with_demo_jobs: bool) -> tuple[dict[str, list[str]], list[SpeechBatchJob]]:
-    """Seed the personas, and the demo jobs if asked, in one transaction."""
+def seed(engine: Engine, *, audio: ContainerClient | None) -> tuple[dict[str, list[str]], list[SpeechBatchJob]]:
+    """Seed the personas, and the demo jobs if there is a container for their audio, in one transaction."""
+    jobs: list[SpeechBatchJob] = []
+    replaced_audio: list[str] = []
     with Session(engine, expire_on_commit=False) as session:
         created = seed_personas(session)
-        jobs, replaced_audio = seed_demo_jobs(session) if with_demo_jobs else ([], [])
+        if audio is not None:
+            jobs, replaced_audio = seed_demo_jobs(session)
+            for job in jobs:
+                audio.upload_blob(
+                    job.audio_blob_path,
+                    _silent_wav(),
+                    overwrite=True,
+                    content_settings=ContentSettings(content_type="audio/wav"),
+                )
         session.commit()
-    for blob_name in replaced_audio:
-        local_storage.delete(blob_name)
+    if audio is not None:
+        for blob_name in replaced_audio:
+            with suppress(ResourceNotFoundError):
+                audio.delete_blob(blob_name)
     return created, jobs
 
 
@@ -311,12 +369,15 @@ def main() -> int:
         print(f"Refusing to run against DATABASE_CONNECTION_STRING: {exc}. Check your .env.")
         return 1
 
-    audio_unavailable = demo_audio_unavailable()
+    service, audio_unavailable = open_azurite()
     engine = create_engine(url)
     try:
-        created, jobs = seed(engine, with_demo_jobs=audio_unavailable is None)
+        audio = service.get_container_client(get_settings().AZURE_STORAGE_CONTAINER_NAME) if service else None
+        created, jobs = seed(engine, audio=audio)
     finally:
         engine.dispose()
+        if service:
+            service.close()
 
     for kind, items in created.items():
         print(f"{kind}: {', '.join(items) if items else 'already there'}")
@@ -325,9 +386,8 @@ def main() -> int:
         print(f"demo jobs for {DEMO_JOB_OWNER} in {DEMO_JOB_JURISDICTION}: {scenarios}")
     else:
         print(
-            f"demo jobs: not seeded, {audio_unavailable}. Their audio is kept on local disk: set "
-            f"AUDIO_STORAGE_BACKEND=local and LOCAL_AUDIO_BASE_URL={LOCAL_API_URL} in .env, restart the API "
-            "and run this again."
+            f"demo jobs: not seeded, {audio_unavailable}. Their audio goes to Azurite: start it (docker compose "
+            "up -d), copy AZURE_STORAGE_CONNECTION_STRING from .env.example into .env and run this again."
         )
     print()
     print(f"Sign in with: curl -X POST {LOCAL_API_URL}/api/auth/session -H 'X-Dev-Persona: judge-et'")

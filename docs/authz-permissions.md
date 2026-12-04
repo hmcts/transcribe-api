@@ -166,7 +166,6 @@ the shared routes.)
 | `GET` | `/api/v1/health` | (exempt: public) | - |
 | `GET` | `/api/v1/version` | (exempt: public) | - |
 | `POST` | `/api/v1/uploads` | `recording.upload` | Judge |
-| `GET` | `/api/v1/local-audio/{blob_name}` | (exempt: signed_url) | - |
 | `POST` | `/api/v1/jobs` | `recording.upload` | Judge |
 | `GET` | `/api/v1/jobs` | `recording.own` | Judge |
 | `GET` | `/api/v1/jobs/{job_id}` | `recording.own` | Judge |
@@ -195,7 +194,6 @@ the shared routes.)
 | `public_endpoint` | `GET /health`, `/api/health`, `/api/healthcheck`, `/api/health/dependencies`, `/api/v1/health`, `/api/v1/version` | health and version, for probes: no authentication. `/api/health/dependencies` shows names and states only |
 | `sign_in_endpoint` | `POST /api/auth/session` | authenticates by the Entra ID token (or, locally, a dev persona) and mints the BenchNotes token |
 | `signed_in_endpoint` | `GET /api/me/permissions`, `PUT /api/me/context`, `DELETE /api/me/jurisdictions/{code}`, `GET /api/jurisdictions/public`, `GET /api/flags`, `POST /api/access-requests`, `GET /api/access-requests/mine`, `POST /api/access-requests/{request_id}/withdraw` | any signed-in user, with or without a context or a role (contract section 3): a user with no role is who asks for one |
-| `signed_url_endpoint` | `GET /api/v1/local-audio/{blob_name}` | Azure Speech fetches it without our token; see the decision below |
 
 `/api/openapi.json` (FastAPI's own, not an API route) is not guarded by the application; `/docs` is on only in local and dev.
 
@@ -272,9 +270,7 @@ the shared routes.)
 * **`GET /api/healthcheck/azure-storage` is `system.settings`** (a SystemAdministrator). It was open, called storage on every request and answered with the
   container name and the exception text. Nothing in the repository or the chart calls it; `GET /api/health/dependencies` has the storage state for probes.
 * **`POST /api/security/alert-test` is `security.alert_test`** (unchanged in effect: SystemAdministrator, and 404 unless the test is enabled).
-* **`GET /api/v1/local-audio/{blob_name}` stays exempt, because its URL is now signed**: `local_storage.build_url` appends `expires` and an HMAC `sig` (key derived from
-  `APP_JWT_SIGNING_KEY`, 24 hours), and the route answers 404 for a missing, wrong or expired signature, and for everything unless `AUDIO_STORAGE_BACKEND=local`.
-  Before, the unguessable blob name was the only protection. A `sig` with non-ASCII characters is a 404 like any other wrong signature.
+* **`GET /api/v1/local-audio/{blob_name}`** was exempt behind a signed, expiring URL; DIAAT-365 removed it with the local audio storage.
 * **The upload and job-submission rate limits (`POST /api/v1/uploads` 50/hour, `POST /api/v1/jobs` 100/hour) are per user**: keyed on the `sub` of the verified token,
   not on the token string (a new token every few minutes, and on demand from `PUT /api/me/context`, would otherwise be a new bucket each time). A request with
   no valid token is keyed on its address.

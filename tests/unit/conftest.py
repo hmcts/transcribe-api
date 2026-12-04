@@ -45,12 +45,10 @@ TEST_ENV: dict[str, str] = {
     "AZURE_STORAGE_CONTAINER_NAME": "test-container",
     "AZURE_STORAGE_TRANSCRIPTION_CONTAINER": "test-transcription-container",
     "AZURE_STORAGE_CONNECTION_STRING": "",
-    # Pinned so a developer's local .env (AUDIO_STORAGE_BACKEND=local — see
-    # runtime/settings_recording.py) can never change what these tests actually
-    # exercise: real env vars outrank env_file in pydantic-settings, but only for
-    # keys this dict sets.
-    "AUDIO_STORAGE_BACKEND": "azure",
-    "LOCAL_AUDIO_BASE_URL": "",
+    # Pinned so a developer's local .env (a tunnel's AZURE_STORAGE_PUBLIC_BLOB_ENDPOINT — see
+    # runtime/settings_recording.py) can never change what these tests actually exercise: real env vars outrank
+    # env_file in pydantic-settings, but only for keys this dict sets.
+    "AZURE_STORAGE_PUBLIC_BLOB_ENDPOINT": "",
     "DATABASE_CONNECTION_STRING": "postgresql://test:test@localhost:5432/test_db",
     "GOOGLE_APPLICATION_CREDENTIALS_JSON_OBJECT": "{}",
     "GOV_NOTIFY_API_KEY": "test-notify-key",
@@ -86,7 +84,7 @@ os.environ.update(TEST_ENV)
 
 # TEST_ENV only protects keys it lists — a test that does
 # monkeypatch.delenv("SOME_KEY") to exercise the "not configured" branch (e.g.
-# test_local_storage.py's test_raises_when_base_url_not_configured) falls
+# test_session_api.py's test_an_environment_that_was_never_set_needs_the_signing_key) falls
 # straight through to whatever a developer's own .env has set, since removing
 # the real env var exposes the next-highest-priority source. Disabling
 # env_file here for the whole test session is the only way to make the suite
@@ -296,6 +294,25 @@ def fresh_postgres():
         engine.dispose()
 
 
+@pytest.fixture(scope="session")
+def azurite_connection_string():
+    """An Azurite for the session: TEST_AZURITE_CONNECTION_STRING's, or one Testcontainers starts. Skipped without."""
+    from tests.unit.recording.blob_stores import AZURITE_BLOB_PORT, azurite_connection_string_for, start_azurite
+
+    configured = os.getenv("TEST_AZURITE_CONNECTION_STRING")
+    if configured:
+        yield configured
+        return
+    try:
+        container = start_azurite()
+    except Exception as exc:
+        pytest.skip(f"needs Azurite: Docker for Testcontainers, or TEST_AZURITE_CONNECTION_STRING ({type(exc).__name__})")
+    try:
+        yield azurite_connection_string_for(container.get_container_host_ip(), container.get_exposed_port(AZURITE_BLOB_PORT))
+    finally:
+        container.stop()
+
+
 @pytest.fixture
 def jurisdiction_app():
     """DIAAT-322: the dictation and jurisdiction routes; sign in with
@@ -368,8 +385,11 @@ def speech_stub_server(monkeypatch: pytest.MonkeyPatch):
 
 def pytest_collection_modifyitems(config, items):
     for item in items:
-        if "speech_stub_server" in getattr(item, "fixturenames", ()):
+        fixtures = getattr(item, "fixturenames", ())
+        if "speech_stub_server" in fixtures:
             item.add_marker(pytest.mark.speech_stub)
+        if "azurite_connection_string" in fixtures:
+            item.add_marker(pytest.mark.azurite)
 
 
 def pytest_sessionstart(session):

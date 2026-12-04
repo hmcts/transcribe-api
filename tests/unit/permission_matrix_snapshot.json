@@ -193,9 +193,6 @@
   "GET /api/v1/jobs/{job_id}/history": [
     "recording.audit.read"
   ],
-  "GET /api/v1/local-audio/{blob_name}": [
-    "exempt:signed_url"
-  ],
   "GET /api/v1/version": [
     "exempt:public"
   ],

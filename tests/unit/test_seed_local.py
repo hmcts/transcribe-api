@@ -1,9 +1,16 @@
 """tests/data/seed_local.py: what it refuses, the personas it creates, and a full seed of a migrated database."""
 
+import os
+from contextlib import suppress
+from uuid import uuid4
+
 import pytest
+from azure.core.exceptions import ResourceNotFoundError
+from azure.storage.blob import BlobServiceClient
 from sqlmodel import Session, select
 
 from tests.data import seed_local
+from tests.unit.recording.blob_stores import AZURITE_ACCOUNT, AZURITE_KEY, storage_settings
 
 CONTRACT_PERSONAS = {
     "judge-et": ([("ET", "Judge")], False),
@@ -30,13 +37,32 @@ def _clear_settings_caches():
     settings_recording.get_settings.cache_clear()
 
 
+def _connection_string(
+    account: str = AZURITE_ACCOUNT, endpoint: str = "http://127.0.0.1:10000/devstoreaccount1"
+) -> str:
+    return f"DefaultEndpointsProtocol=http;AccountName={account};AccountKey={AZURITE_KEY};BlobEndpoint={endpoint};"
+
+
+def _container_names() -> list[str]:
+    from transcribe_api.runtime import settings_dictation, settings_recording
+
+    return [
+        settings_recording.get_settings().AZURE_STORAGE_CONTAINER_NAME,
+        settings_dictation.get_settings().AZURE_STORAGE_TRANSCRIPTION_CONTAINER,
+    ]
+
+
 @pytest.fixture
-def local_audio(monkeypatch, tmp_path):
-    monkeypatch.setenv("AUDIO_STORAGE_BACKEND", "local")
-    monkeypatch.setenv("LOCAL_AUDIO_BASE_URL", seed_local.LOCAL_API_URL)
-    monkeypatch.setenv("LOCAL_AUDIO_STORAGE_DIR", str(tmp_path))
-    _clear_settings_caches()
-    yield tmp_path
+def azurite(azurite_connection_string, monkeypatch):
+    """Azurite as the storage the settings name, with container names nothing has made yet."""
+    audio, transcriptions = f"seed-audio-{uuid4().hex[:12]}", f"seed-text-{uuid4().hex[:12]}"
+    monkeypatch.setenv("AZURE_STORAGE_TRANSCRIPTION_CONTAINER", transcriptions)
+    storage_settings(monkeypatch, connection_string=azurite_connection_string, container=audio)
+    with BlobServiceClient.from_connection_string(azurite_connection_string) as service:
+        yield service
+        for name in (audio, transcriptions):
+            with suppress(ResourceNotFoundError):
+                service.delete_container(name)
     _clear_settings_caches()
 
 
@@ -112,28 +138,70 @@ def test_leaves_an_existing_iac_and_existing_assignments_as_they_are(jurisdictio
     assert row.id == iac.id and row.settings == iac.settings
 
 
-def test_demo_jobs_need_local_audio_storage(monkeypatch):
-    assert seed_local.demo_audio_unavailable() == "AUDIO_STORAGE_BACKEND is not local"
-
-    monkeypatch.setenv("AUDIO_STORAGE_BACKEND", "local")
+@pytest.mark.parametrize(
+    ("connection_string", "reason"),
+    [
+        ("", "AZURE_STORAGE_CONNECTION_STRING is not set"),
+        (
+            _connection_string(account="sharedaccount", endpoint="https://sharedaccount.blob.core.windows.net"),
+            "AZURE_STORAGE_CONNECTION_STRING is not Azurite's",
+        ),
+        (
+            _connection_string(endpoint="http://azurite.shared.example.test:10000/devstoreaccount1"),
+            "AZURE_STORAGE_CONNECTION_STRING is not on this machine",
+        ),
+        (_connection_string(), None),
+        (_connection_string(endpoint="http://localhost:10000/devstoreaccount1"), None),
+    ],
+)
+def test_demo_jobs_need_an_azurite_on_this_machine(monkeypatch, connection_string, reason):
+    monkeypatch.setenv("AZURE_STORAGE_CONNECTION_STRING", connection_string)
     _clear_settings_caches()
-    assert seed_local.demo_audio_unavailable() == "LOCAL_AUDIO_BASE_URL is not set"
 
-    monkeypatch.setenv("LOCAL_AUDIO_BASE_URL", seed_local.LOCAL_API_URL)
+    assert seed_local.demo_audio_unavailable() == reason
+
+
+def test_an_azurite_that_does_not_answer_leaves_the_demo_jobs_out(monkeypatch, unused_tcp_port):
+    endpoint = f"http://127.0.0.1:{unused_tcp_port}/devstoreaccount1"
+    monkeypatch.setenv("AZURE_STORAGE_CONNECTION_STRING", _connection_string(endpoint=endpoint))
     _clear_settings_caches()
-    assert seed_local.demo_audio_unavailable() is None
+
+    service, unavailable = seed_local.open_azurite()
+
+    assert service is None and unavailable.startswith("Azurite is not answering")
+
+
+def test_creates_the_containers_the_api_expects_once(azurite):
+    names = _container_names()
+
+    assert seed_local.create_containers(azurite) == names
+    assert seed_local.create_containers(azurite) == []
+    assert all(azurite.get_container_client(name).exists() for name in names)
+
+
+def test_opening_azurite_makes_its_containers(azurite, monkeypatch, capsys):
+    # Testcontainers' Azurite is not on localhost on every CI host.
+    monkeypatch.setattr(seed_local, "demo_audio_unavailable", lambda: None)
+
+    service, unavailable = seed_local.open_azurite()
+
+    assert unavailable is None
+    with service:
+        assert all(service.get_container_client(name).exists() for name in _container_names())
+    assert "storage containers: seed-audio-" in capsys.readouterr().out
 
 
 @pytest.mark.real_jurisdictions
-def test_seeds_a_freshly_migrated_database_and_replaces_its_demo_jobs_when_run_again(fresh_postgres, local_audio):
+def test_seeds_a_freshly_migrated_database_and_replaces_its_demo_jobs_when_run_again(fresh_postgres, azurite):
     """Run against every migration: a migration that breaks the seed fails here, before it is pushed."""
     from transcribe_api.domain.auth.dev_personas import PERSONAS
     from transcribe_api.domain.models_dictation import Jurisdiction, RoleAssignment, User
     from transcribe_api.domain.models_recording import SpeechBatchJob
-    from transcribe_api.stt import local_storage
 
-    first_personas, first_jobs = seed_local.seed(fresh_postgres, with_demo_jobs=True)
-    second_personas, second_jobs = seed_local.seed(fresh_postgres, with_demo_jobs=True)
+    seed_local.create_containers(azurite)
+    audio = azurite.get_container_client(_container_names()[0])
+    first_personas, first_jobs = seed_local.seed(fresh_postgres, audio=audio)
+    second_personas, second_jobs = seed_local.seed(fresh_postgres, audio=audio)
 
     with Session(fresh_postgres) as session:
         owner = session.exec(select(User).where(User.azure_user_id == PERSONAS["judge-iac"].azure_user_id)).one()
@@ -149,18 +217,29 @@ def test_seeds_a_freshly_migrated_database_and_replaces_its_demo_jobs_when_run_a
     assert {job.id for job in jobs} == {job.id for job in second_jobs}
     assert sorted(job.metadata_["seed_scenario"] for job in jobs) == DEMO_SCENARIOS
     assert all(job.user_id == owner.id and job.jurisdiction_id == iac.id for job in jobs)
-    assert all(local_storage.size(job.audio_blob_path) > 0 for job in second_jobs)
-    for replaced in first_jobs:
-        with pytest.raises(FileNotFoundError):
-            local_storage.size(replaced.audio_blob_path)
+    assert all(audio.get_blob_client(job.audio_blob_path).get_blob_properties().size > 0 for job in second_jobs)
+    assert not any(audio.get_blob_client(job.audio_blob_path).exists() for job in first_jobs)
 
 
 @pytest.mark.real_jurisdictions
 def test_seeds_only_the_personas_without_demo_jobs(fresh_postgres):
     from transcribe_api.domain.models_recording import SpeechBatchJob
 
-    created, jobs = seed_local.seed(fresh_postgres, with_demo_jobs=False)
+    created, jobs = seed_local.seed(fresh_postgres, audio=None)
 
     with Session(fresh_postgres) as session:
         assert session.exec(select(SpeechBatchJob)).all() == []
     assert len(created["users"]) == 10 and jobs == []
+
+
+@pytest.mark.real_jurisdictions
+def test_the_script_seeds_the_personas_and_says_why_there_are_no_demo_jobs(fresh_postgres, monkeypatch, capsys):
+    monkeypatch.setenv("ENVIRONMENT", "local")
+    monkeypatch.setenv("DATABASE_CONNECTION_STRING", os.environ["TEST_POSTGRES_URL"])
+    _clear_settings_caches()
+
+    assert seed_local.main() == 0
+
+    out = capsys.readouterr().out
+    assert "demo jobs: not seeded, AZURE_STORAGE_CONNECTION_STRING is not set" in out
+    assert "docker compose up -d" in out and "Personas: judge-et" in out

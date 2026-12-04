@@ -43,7 +43,6 @@ def storage_settings(monkeypatch: Any, *, connection_string: str, container: str
     from transcribe_api.runtime import blob_recording, settings_dictation, settings_recording
     from transcribe_api.stt import audio_storage
 
-    monkeypatch.setenv("AUDIO_STORAGE_BACKEND", "azure")
     monkeypatch.setenv("AZURE_STORAGE_CONNECTION_STRING", connection_string)
     if container is not None:
         monkeypatch.setenv("AZURE_STORAGE_CONTAINER_NAME", container)

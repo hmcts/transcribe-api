@@ -129,7 +129,7 @@ addopts = "--cov=transcribe_api"
 markers = [
     "real_jurisdictions: use the real jurisdiction lookup, not every user an IAC judge (tests/unit/conftest.py)",
     "real_feature_flags: read the system_feature_flag table, not assume no flag has a row (tests/unit/conftest.py)",
-    "azurite: storage is Azurite (Testcontainers, or TEST_AZURITE_CONNECTION_STRING), skipped without (tests/unit/recording/conftest.py)",
+    "azurite: storage is Azurite (Testcontainers, or TEST_AZURITE_CONNECTION_STRING), skipped without (tests/unit/conftest.py)",
     "speech_stub: integration tests on the Speech stub serving HTTP on localhost (tests/unit/speech_stubs.py)",
     "azure_speech: the Speech contract on real Azure Speech, opt-in (TEST_AZURE_SPEECH_*, tests/unit/test_speech_contract.py)",
 ]

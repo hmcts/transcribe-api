@@ -3,13 +3,14 @@
 import logging
 import mimetypes
 from collections.abc import AsyncIterator
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from urllib.parse import quote
 
 import anyio
 from azure.core.exceptions import ResourceExistsError, ResourceNotFoundError
 from azure.identity.aio import DefaultAzureCredential
-from azure.storage.blob import ContentSettings
+from azure.storage.blob import BlobSasPermissions, BlobServiceClient, ContentSettings, generate_blob_sas
 from azure.storage.blob.aio import BlobServiceClient as AsyncBlobServiceClient
 
 from transcribe_api.runtime.settings_recording import get_settings
@@ -19,6 +20,7 @@ logger = logging.getLogger(__name__)
 
 
 _FILE_UPLOAD_BLOCK_BYTES = 4 * 1024 * 1024
+_TUNNELLED_URL_TTL = timedelta(hours=24)
 
 
 def _sanitize_for_log(value: object) -> str:
@@ -104,9 +106,18 @@ class AsyncAzureBlobManager:
         Microsoft's docs say a SAS alongside managed-identity access makes the
         request fail. The user-delegation SAS helpers in stt/utils.py are for
         browser uploads and downloads, not for Speech.
+
+        The one exception is a developer's Azurite reached through a tunnel
+        (AZURE_STORAGE_PUBLIC_BLOB_ENDPOINT, with a connection string): Azurite
+        has no identity Speech could use, so that URL is on the tunnel and
+        carries a read-only SAS that expires.
         """
         container = container_name or self.container_name
-        return f"{self.account_url}/{container}/{quote(blob_name, safe='/')}"
+        path = f"{container}/{quote(blob_name, safe='/')}"
+        public_endpoint = get_settings().AZURE_STORAGE_PUBLIC_BLOB_ENDPOINT
+        if self._connection_string and public_endpoint:
+            return f"{public_endpoint.rstrip('/')}/{path}?{_read_sas(self._connection_string, container, blob_name)}"
+        return f"{self.account_url}/{path}"
 
     async def create_blob_from_bytes(
         self, content: bytes, blob_name: str, container_name: str | None = None
@@ -545,3 +556,15 @@ class AsyncAzureBlobManager:
             return False
         else:
             return True
+
+
+def _read_sas(connection_string: str, container: str, blob_name: str) -> str:
+    with BlobServiceClient.from_connection_string(connection_string) as service:
+        return generate_blob_sas(
+            account_name=service.account_name,
+            container_name=container,
+            blob_name=blob_name,
+            account_key=service.credential.account_key,
+            permission=BlobSasPermissions(read=True),
+            expiry=datetime.now(UTC) + _TUNNELLED_URL_TTL,
+        )

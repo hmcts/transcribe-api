@@ -35,8 +35,6 @@ SystemAdministrator context, ``sysadmin``: domain/auth/permissions.py).
 
 from __future__ import annotations
 
-import hashlib
-import hmac
 import logging
 import secrets
 import threading
@@ -157,12 +155,6 @@ def _signing_key() -> str:
             _ephemeral_key = secrets.token_urlsafe(48)
             logger.warning("APP_JWT_SIGNING_KEY is not set: using a key for this process only (local or preview)")
         return _ephemeral_key
-
-
-def derived_key(purpose: str) -> bytes:
-    """A key for ``purpose`` derived from the signing key (HMAC-SHA256), so something else that needs
-    a signature (the signed local-audio URLs) never signs with the token key itself."""
-    return hmac.new(_signing_key().encode(), f"benchnotes:{purpose}".encode(), hashlib.sha256).digest()
 
 
 def ttl_seconds() -> int:

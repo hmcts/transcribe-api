@@ -52,7 +52,7 @@ from transcribe_api.domain.audit_recording import (
 from transcribe_api.domain.auth import app_token
 from transcribe_api.domain.auth.app_token import AppTokenError
 from transcribe_api.domain.auth.auth_models_recording import AuthenticatedUser
-from transcribe_api.domain.auth.authorisation import public_endpoint, signed_url_endpoint
+from transcribe_api.domain.auth.authorisation import public_endpoint
 from transcribe_api.domain.auth.context import context_of
 from transcribe_api.domain.auth.dependencies_recording import get_active_jurisdiction, require_permission
 from transcribe_api.domain.hearings import (
@@ -117,7 +117,6 @@ from transcribe_api.runtime.telemetry import (
     upload_id_from_blob,
 )
 from transcribe_api.runtime.version import APP_VERSION
-from transcribe_api.stt import local_storage
 from transcribe_api.stt.accuracy import DEFAULT_CONFIDENCE_THRESHOLD, compute_accuracy
 from transcribe_api.stt.audio_storage import (
     AUDIO_EXTENSIONS,
@@ -984,14 +983,6 @@ async def _upload_audio(
                 )
             upload_stage.set_attribute("audio.duration_seconds", duration)
 
-        if get_settings().AUDIO_STORAGE_BACKEND == "local":
-            local_storage.save_file(wav_path, blob_name)
-            try:
-                audio_url = local_storage.build_url(blob_name)
-            except ValueError as exc:
-                raise HTTPException(status_code=500, detail=str(exc)) from exc
-            return UploadResponse(audio_url=audio_url, blob_name=blob_name)
-
         async with AsyncAzureBlobManager() as blob_manager:
             uploaded = await blob_manager.create_blob_from_file(wav_path, blob_name)
             if not uploaded:
@@ -1060,8 +1051,6 @@ async def _accept_for_preparation(
     try:
         stored = await storage.upload(input_path, source_name, concurrency=get_settings().BLOB_UPLOAD_CONCURRENCY)
         audio_url = await storage.url(blob_name)
-    except ValueError as exc:  # the local backend has no LOCAL_AUDIO_BASE_URL
-        raise HTTPException(status_code=500, detail=str(exc)) from exc
     except Exception as exc:
         logger.error("Could not store the upload's original (%s)", type(exc).__name__)
         stored = False
@@ -1069,31 +1058,6 @@ async def _accept_for_preparation(
         upload_stage.error("storage.write_failed")  # server-side: counts as an error
         raise HTTPException(status_code=502, detail="Failed to store audio file")
     return UploadResponse(audio_url=audio_url, blob_name=blob_name)
-
-
-@router.get("/local-audio/{blob_name:path}", dependencies=[Depends(signed_url_endpoint)])
-async def get_local_audio(blob_name: str, expires: int | None = None, sig: str | None = None) -> Response:
-    """Serve locally-stored audio — only active in AUDIO_STORAGE_BACKEND=local.
-
-    Not behind a bearer token: Azure Speech Batch fetches contentUrls directly and cannot
-    send ours. It is protected by the URL itself, which ``local_storage.build_url`` signs
-    (HMAC over the blob name and an expiry, keyed from APP_JWT_SIGNING_KEY): without a valid,
-    unexpired signature it is the 404 of a file that is not there (DIAAT-376: it was open
-    on the secrecy of the blob name alone). It also 404s outright unless a developer has
-    explicitly opted into local storage, which never happens in a deployed environment.
-    """
-    if get_settings().AUDIO_STORAGE_BACKEND != "local":
-        raise HTTPException(status_code=404)
-    if not local_storage.signature_is_valid(blob_name, expires, sig):
-        raise HTTPException(status_code=404, detail="Audio file not found")
-
-    try:
-        content = local_storage.read(blob_name)
-    except (FileNotFoundError, ValueError):
-        raise HTTPException(status_code=404, detail="Audio file not found") from None
-
-    media_type = mimetypes.guess_type(blob_name)[0] or "application/octet-stream"
-    return Response(content=content, media_type=media_type)
 
 
 # DIAAT-285: the controlled security alert test is POST /api/security/alert-test
@@ -2212,18 +2176,10 @@ async def _job_audio_response(job: SpeechBatchJob, request: Request, audit: Audi
     if not job.audio_blob_path:
         raise HTTPException(status_code=404, detail="Audio not available for this job")
 
-    is_local = get_settings().AUDIO_STORAGE_BACKEND == "local"
-
-    if is_local:
-        try:
-            total_size = local_storage.size(job.audio_blob_path)
-        except (FileNotFoundError, ValueError):
-            raise _audio_missing(job) from None
-    else:
-        async with AsyncAzureBlobManager() as blob_manager:
-            total_size = await blob_manager.get_blob_size(job.audio_blob_path)
-        if total_size is None:
-            raise _audio_missing(job)
+    async with AsyncAzureBlobManager() as blob_manager:
+        total_size = await blob_manager.get_blob_size(job.audio_blob_path)
+    if total_size is None:
+        raise _audio_missing(job)
 
     start, end, is_partial = _parse_range(request.headers.get("range"), total_size)
     audit.detail["partial"] = is_partial
@@ -2235,17 +2191,8 @@ async def _job_audio_response(job: SpeechBatchJob, request: Request, audit: Audi
     if is_partial:
         headers["Content-Range"] = f"bytes {start}-{end}/{total_size}"
 
-    if is_local:
-        # Dev-only backend (see local_storage.py) — buffering the requested
-        # range here is an accepted trade-off since it's never used with
-        # production-sized recordings, unlike the Azure path below.
-        try:
-            content = local_storage.read_range(job.audio_blob_path, start, length)
-        except (FileNotFoundError, ValueError):
-            raise HTTPException(status_code=404, detail="Audio file not found") from None
-        return Response(
-            content=content, media_type=media_type, status_code=status_code, headers=headers
-        )
+    if length == 0:  # storage refuses a range of no bytes: an empty recording has nothing to stream
+        return Response(content=b"", media_type=media_type, status_code=status_code, headers=headers)
 
     # Streamed rather than buffered whole — a multi-hour recording served
     # via download_blob_range()'s readall() would otherwise spike memory
@@ -2337,11 +2284,8 @@ async def _delete_job(session: Session, job: SpeechBatchJob) -> None:
     )
     if job.audio_blob_path and not audio_in_use:
         try:
-            if get_settings().AUDIO_STORAGE_BACKEND == "local":
-                local_storage.delete(job.audio_blob_path)
-            else:
-                async with AsyncAzureBlobManager() as blob_manager:
-                    await blob_manager.delete_blob(job.audio_blob_path)
+            async with AsyncAzureBlobManager() as blob_manager:
+                await blob_manager.delete_blob(job.audio_blob_path)
         except Exception as exc:
             logger.error("Failed to delete audio blob %s: %s", job.audio_blob_path, exc)
             raise HTTPException(
