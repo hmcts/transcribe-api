@@ -126,6 +126,14 @@ Details form; their document is the template with its boxes filled.
   legal frameworks, kept by its Legal Text Manager), filled by BenchNotes (the
   jurisdiction's name, or the year) and dictated text (the judgment: what was dictated,
   then the judge's own text). Exactly one box takes the dictated text.
+- **Signed-in judge's name** (DIAAT-340, DIAAT-438): a type in the field list. It is
+  stored as a text field with `prefill: "judge_name"`, so the judge's form starts with the
+  signed-in judge's name and they can change it. An upload proposes it for a text box
+  tagged for the first judge (`Judge`, `JudgeName`, `Judge1`...; not `Judge2`).
+- **Hiding a title** (DIAAT-438): a question the judge answers can be shown on the
+  Hearing Details form, and on the admin's sample form, without its title (`hide_label`).
+  It is still asked, required or not, and fills its box as before; screen readers still
+  read its title. It is stored only when set.
 - **Saving** is refused (400 `template_not_ready`) until every box has a complete field;
   `problems` names each box or field. Only then can it be enabled for judges.
 - **A required Legal issues question** keeps a template a draft while its jurisdiction

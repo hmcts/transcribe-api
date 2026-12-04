@@ -24,7 +24,11 @@ fields on the Hearing Details form. No code change or release is needed.
   that question as its own box would, as plain text. An empty answer prints nothing, and
   takes a comma next to it, so "{{RepName}}, Counsel" with no name is "Counsel".
 - A text field can start with the signed-in judge's name (DIAAT-340), as the IAC's form
-  does for its first judge; the judge can change it.
+  does for its first judge; the judge can change it. The admin area shows it as a
+  "Signed-in judge's name" type (DIAAT-438), and an upload proposes it for a box tagged
+  for the first judge (Judge, JudgeName, Judge1...; not Judge2).
+- A question the judge answers can be shown without its title (DIAAT-438): it is still
+  asked and filled in as before, and screen readers still read its title.
 - A "Filled by BenchNotes" box can take the legal framework text (DIAAT-415): the text the
   jurisdiction's Legal Text Manager keeps for each legal framework the judge chose in the
   template's Legal issues question, in the Legal Text Manager's order, each once, with its
@@ -337,12 +341,16 @@ class TemplateField(BaseModel):
     prefill: Prefill | None = None
     # A "text depending on an answer" box's rules, in the order printed (DIAAT-411).
     rules: list[AnswerRule] | None = Field(default=None, max_length=50)
+    # The judge's form shows the question without its title (DIAAT-438).
+    hide_label: bool = False
 
     def stored(self) -> dict[str, Any]:
-        """As kept with the template: empty_text, prefill and rules only when set, so pods
-        from before them (extra="forbid") still read every template that does not use
-        them, and its revision (DIAAT-339) stays the same."""
+        """As kept with the template: empty_text, prefill, rules and hide_label only when
+        set, so pods from before them (extra="forbid") still read every template that does
+        not use them, and its revision (DIAAT-339) stays the same."""
         unset = {name for name in ("empty_text", "prefill", "rules") if getattr(self, name) is None}
+        if not self.hide_label:
+            unset.add("hide_label")
         return self.model_dump(exclude=unset)
 
     @field_validator("options")
@@ -372,10 +380,16 @@ def _proposed_type(box: Box) -> tuple[FieldType, BenchNotesSource | None]:
     return "text", None
 
 
+# A box for the first judge's name (DIAAT-438): not "Judge2" (another panel member).
+_FIRST_JUDGE = re.compile(r"(nameof)?judge(s|1|one)?(name)?")
+
+
 def propose_field(box: Box) -> TemplateField:
     """A box's starting field: its title as the label, a type from what Word says it is
-    (or its tag), its options. The admin changes any of it."""
+    (or its tag), its options; a box for the judge's name starts with the signed-in
+    judge's. The admin changes any of it."""
     kind, source = _proposed_type(box)
+    first_judge = kind == "text" and _FIRST_JUDGE.fullmatch(re.sub(r"[^a-z0-9]", "", box.key.lower()))
     return TemplateField(
         tag=box.key,
         label=box.label[:200],
@@ -383,6 +397,7 @@ def propose_field(box: Box) -> TemplateField:
         required=kind not in NOT_ASKED,
         options=box.options if kind in LIST_TYPES else [],
         source=source,
+        prefill="judge_name" if first_judge else None,
     )
 
 
@@ -445,6 +460,7 @@ def normalise_fields(fields: list[TemplateField]) -> list[TemplateField]:
                 "empty_text": ((f.empty_text or "").strip() or None) if _is_legal_framework(f) else None,
                 "prefill": f.prefill if f.type == "text" else None,
                 "rules": f.rules if _is_answer_text(f) else None,
+                "hide_label": f.hide_label and f.type not in NOT_ASKED,
             }
         )
         for f in fields

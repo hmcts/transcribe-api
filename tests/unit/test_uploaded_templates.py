@@ -247,6 +247,33 @@ def test_each_box_gets_a_field_the_admin_can_change():
     assert not (fields["JudgmentText"].required or fields["Year"].required)  # the judge is not asked
 
 
+@pytest.mark.parametrize(
+    ("tag", "judge"),
+    [
+        ("Judge", True),
+        ("JudgeName", True),
+        ("Judge's name", True),
+        ("Name of Judge", True),
+        ("Judge1", True),
+        ("Judge1Name", True),
+        ("Judge2", False),  # another member of the panel, not the signed-in judge
+        ("Judge2Name", False),
+        ("JudgeTitle", False),
+        ("Judgment", False),
+        ("JudgementDate", False),
+    ],
+)
+def test_a_box_for_the_first_judges_name_starts_with_the_signed_in_judges(tag, judge):
+    """DIAAT-438: proposed as "Judge's name"; the admin can change it."""
+    (field,) = map(t.propose_field, t.find_boxes(make_template([[Sdt(tag)]])))
+    assert (field.type, field.prefill) == ("text", "judge_name" if judge else None)
+
+
+def test_a_dropdown_or_date_for_the_judge_is_not_given_their_name():
+    data = make_template([[Sdt("Judge", kind="dropdown", options=["A", "B"])], [Sdt("Judge1", kind="date")]])
+    assert [f.prefill for f in map(t.propose_field, t.find_boxes(data))] == [None, None]
+
+
 # The fields -----------------------------------------------------------------------
 
 
@@ -615,6 +642,19 @@ def test_a_prefill_is_kept_only_for_a_text_field_and_stored_only_when_set():
     assert judge.stored()["prefill"] == "judge_name"
     assert day.prefill is None
     assert "prefill" not in day.stored()
+
+
+def test_a_title_can_be_hidden_only_for_a_question_and_is_stored_only_when_hidden():
+    fields = [
+        t.TemplateField(tag="Party1", label="Party 1", hide_label=True),
+        t.TemplateField(tag="Year", label="Year", type="benchnotes", source="year", hide_label=True),
+        t.TemplateField(tag="Reference", label="Reference"),
+    ]
+    party, year, reference = t.normalise_fields(fields)
+    assert party.stored()["hide_label"] is True
+    assert year.hide_label is False  # BenchNotes fills it: the judge never sees it
+    assert "hide_label" not in year.stored()
+    assert "hide_label" not in reference.stored()
 
 
 # Text depending on an answer (DIAAT-411) --------------------------------------------
