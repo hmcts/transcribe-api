@@ -222,6 +222,9 @@ connecting to Postgres), and each abort leaves a "Python quit unexpectedly" repo
 without mutants, and stops if any fails (on a Mac, Homebrew's ffmpeg has no libvorbis, so the two `.ogg` probe tests
 do). The Azurite tests are left out (`-m "not azurite"` in
 `[tool.mutmut]`): they need Docker, and the in-memory store runs the same storage contract.
+`tests/unit/test_source_has_no_test_only_code.py` is left out too (`--ignore`): its tests read `src/` as text, and
+mutmut's copy holds each function once per mutant, so their line counts cannot match. No mutant changes that text, so
+those tests could not catch one anyway.
 
 A surviving mutant that changes nothing a caller could see is marked on its line, with the reason:
 `# pragma: no mutate, <reason>`.

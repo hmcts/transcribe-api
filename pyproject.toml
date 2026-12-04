@@ -144,7 +144,11 @@ source_paths = ["src/"]
 process_isolation = "forkserver"
 pytest_add_cli_args_test_selection = ["tests/unit/"]
 # Azurite needs Docker; the in-memory store runs the same storage contract.
-pytest_add_cli_args = ["-p", "no:cacheprovider", "--no-cov", "-m", "not azurite"]
+# The source scan reads src/ as text, and mutmut's copy holds each function once per mutant.
+pytest_add_cli_args = [
+    "-p", "no:cacheprovider", "--no-cov", "-m", "not azurite",
+    "--ignore=tests/unit/test_source_has_no_test_only_code.py",
+]
 also_copy = [
     ".github/scripts/",
     "alembic/",
