@@ -215,8 +215,8 @@ conversion), or by the worker for a job that was deferred.
   counted from when the first part started processing, so with 1-hour parts a job is stuck after 90 minutes of running, against
   about 9 minutes measured for an hour of audio; time queued at Azure before any part starts counts against
   `JOB_STUCK_WAITING_SECONDS` (30 minutes) instead.
-- **Mock Speech** (`SPEECH_BACKEND=mock`) gives each part its own transcript ("Part 2 opens with speaker one." ...), so the merge and
-  its offsets can be seen end to end.
+- **The Speech stub** (`charts/transcribe-api/files/speech_stub.py`, in PR previews and locally) gives each part its own transcript
+  ("Part 2 opens with speaker one." ...), so the merge and its offsets can be seen end to end.
 - **Speakers are labelled by part**: diarization is per file, so "Speaker 0" of one part is not known to be "Speaker 0" of another,
   and the service never joins speakers across parts (it also never merges the last section of one part into the first of the
   next). Every speaker of a recording in parts carries its part: `Part 1 · Speaker 0`, `Part 1 · Speaker 1`, `Part 2 · Speaker 0`

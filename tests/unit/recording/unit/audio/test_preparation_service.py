@@ -2,7 +2,7 @@
 (stt/preparation_service.py).
 
 Real ffmpeg on real small files, storage in memory (tests/unit/recording/blob_stores.py), SQLite for the job table
-and the mock Speech backend: the whole of "claim, convert, store, submit, tidy up" runs through the real code.
+and the Speech stub: the whole of "claim, convert, store, submit, tidy up" runs through the real code.
 Only the failures that need a broken storage or a crash are simulated.
 """
 
@@ -22,9 +22,10 @@ from sqlmodel import Session
 
 from tests.unit.recording.blob_stores import install_memory_blob_storage, installed_memory_blob_storage
 from tests.unit.recording.unit.async_upload_helpers import add_job, new_engine, reload_job, tone
+from tests.unit.speech_stubs import install_speech_stub
 from transcribe_api.domain import interface_recording as jobs
 from transcribe_api.domain.models_recording import BatchJobStatus, JobStatus, SpeechBatchJob
-from transcribe_api.runtime import settings_dictation, settings_recording
+from transcribe_api.runtime import settings_dictation
 from transcribe_api.runtime.blob_recording import AsyncAzureBlobManager
 from transcribe_api.runtime.settings_recording import get_settings
 from transcribe_api.runtime.telemetry import configure_telemetry
@@ -37,9 +38,7 @@ from transcribe_api.stt.preparation_service import PreparationService
 @pytest.fixture(autouse=True)
 def environment(monkeypatch):
     storage = install_memory_blob_storage(monkeypatch)
-    monkeypatch.setenv("SPEECH_BACKEND", "mock")
-    settings_recording.get_settings.cache_clear()
-    settings_dictation.get_settings.cache_clear()
+    install_speech_stub(monkeypatch, running_polls=0)
     return storage
 
 

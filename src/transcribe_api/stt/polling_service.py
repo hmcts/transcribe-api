@@ -658,11 +658,7 @@ class _PartPolling:
             if not won:
                 logger.info("Job %s was already assembled or has failed: nothing more to do", job_id)
                 return
-            usage = (
-                {}
-                if self.settings.SPEECH_BACKEND == "mock"
-                else job_telemetry.record_speech_usage(*billed_seconds(results))
-            )
+            usage = job_telemetry.record_speech_usage(*billed_seconds(results))
             job_telemetry.record_transcript_available(
                 merged,
                 max((a for a in (job_telemetry.azure_last_action(s) for s in statuses) if a is not None), default=None),
@@ -985,16 +981,11 @@ class BatchPollingService(_PartPolling):
         # OBS-5: Azure Speech usage, recorded once the transcript is saved: a save that
         # fails raises before this, and the next poll records it. Only for succeeded jobs
         # (whether Azure bills any audio of a failed job is not known, so none is recorded).
-        # A job processed twice (G18) records it twice, like job.finished. Nothing with
-        # the mock Speech backend: no audio went to Azure.
-        usage = (
-            {}
-            if self.settings.SPEECH_BACKEND == "mock"
-            else job_telemetry.record_speech_usage(
-                *job_telemetry.billed_audio_seconds(
-                    getattr(dialogue_entries, "audio_duration_seconds", None),
-                    job.audio_duration_seconds,
-                )
+        # A job processed twice (G18) records it twice, like job.finished.
+        usage = job_telemetry.record_speech_usage(
+            *job_telemetry.billed_audio_seconds(
+                getattr(dialogue_entries, "audio_duration_seconds", None),
+                job.audio_duration_seconds,
             )
         )
         job_telemetry.record_transcript_available(

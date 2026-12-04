@@ -5,7 +5,8 @@ has key auth disabled and no key is mounted, so each request carries an Entra
 bearer token for the Cognitive Services scope. The REST calls must go to the
 account's custom-subdomain endpoint (AZURE_SPEECH_ENDPOINT); the regional
 endpoints do not accept Entra tokens. A subscription key is used instead only
-when AZURE_SPEECH_KEY is set, which is for local development.
+when AZURE_SPEECH_KEY is set: local development and PR previews, against the Speech
+stub (charts/transcribe-api/files/speech_stub.py), or a key-enabled account.
 
 Live dictation mints its browser token the same way (api/routes_dictation.py,
 get_speech_token).

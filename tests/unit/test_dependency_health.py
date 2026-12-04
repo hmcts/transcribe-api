@@ -418,11 +418,10 @@ def test_database_probe_runs_select_1_on_both_pools():
     assert [str(c.execute.call_args.args[0]) for c in connections] == ["SELECT 1", "SELECT 1"]
 
 
-@pytest.mark.parametrize(("name", "value"), [("SPEECH_BACKEND", "mock"), ("AZURE_SPEECH_ENDPOINT", "")])
-def test_the_speech_check_is_skipped_without_a_speech_service(monkeypatch, name, value):
+def test_the_speech_check_is_skipped_without_a_speech_endpoint(monkeypatch):
     from transcribe_api.runtime.settings_recording import get_settings
 
-    monkeypatch.setenv(name, value)
+    monkeypatch.setenv("AZURE_SPEECH_ENDPOINT", "")
     get_settings.cache_clear()
     assert [check.name for check in dependency_health.default_checks()] == ["database", "storage"]
 

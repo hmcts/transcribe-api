@@ -106,7 +106,7 @@ async def test_a_part_the_worker_records_after_the_cleanup_is_released_before_th
         with Session(engine) as session:
             (row,) = jobs.create_job_parts(session, job.id, [_plan(job)])
             azurite_blob_storage.put(row.blob_path, b"part")
-            made.append(f"mock://batch-jobs/{uuid4()}")
+            made.append(f"fake://speech-jobs/{uuid4()}")
             jobs.mark_part_submitted(session, row.id, "azure-1", made[0])
         return clean
 
@@ -146,7 +146,7 @@ async def test_an_azure_job_recorded_while_the_cleanup_deletes_the_blob_survives
     with Session(engine) as session:
         (row,) = jobs.create_job_parts(session, job.id, [_plan(job)])
     azurite_blob_storage.put(row.blob_path, b"part")
-    url = f"mock://batch-jobs/{uuid4()}"
+    url = f"fake://speech-jobs/{uuid4()}"
     from transcribe_api.stt import audio_storage
 
     real_delete = audio_storage.AzureAudioStorage.delete

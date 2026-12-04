@@ -40,7 +40,6 @@ def _no_rate_limit():
 
 @pytest.fixture
 def engine(fresh_postgres, azurite_blob_storage, monkeypatch):
-    monkeypatch.setenv("SPEECH_BACKEND", "mock")
     monkeypatch.setenv("ASYNC_UPLOAD_PREPARATION", "false")  # converted in the request: the job is submitted at once
     settings_recording.get_settings.cache_clear()
     settings_dictation.get_settings.cache_clear()
@@ -77,7 +76,7 @@ def submitted(monkeypatch):
 
     async def submit(audio_sas_url, display_name, locale, enable_diarization):
         calls.append(display_name)
-        return f"mock://batch-jobs/{uuid4()}"
+        return f"fake://speech-jobs/{uuid4()}"
 
     monkeypatch.setattr(submission, "submit_batch_job", submit)
     return calls

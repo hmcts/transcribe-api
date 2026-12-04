@@ -2,7 +2,7 @@
 
 The real routes (``POST /uploads``, ``POST /jobs``, ``DELETE /jobs/{id}``) over Azurite, Microsoft's storage
 emulator (tests/unit/recording/blob_stores.py), the real PreparationService (real ffmpeg: conversion, silence detection, cutting), the real
-BatchPollingService and the mock Speech backend (every part is its own mock job with its own
+BatchPollingService and the Speech stub over HTTP on localhost (every part is its own job with its own
 transcript), and a SQLite file database. Files are real tone-and-silence MP3s (8 kHz mono, 8 kbps: 3.6 MB
 per hour) made by ffmpeg in a temporary directory that is removed afterwards.
 
@@ -148,7 +148,6 @@ class Harness:
         self.scale, self.workdir, self.monkeypatch = scale, workdir, monkeypatch
         self.storage = storage
         self.timings: dict[str, float] = {}
-        monkeypatch.setenv("SPEECH_BACKEND", "mock")
         self.set_flags(True, True)
         settings = get_settings()
         if scale is SMALL:
@@ -258,7 +257,7 @@ class Harness:
 
 
 @pytest.fixture(params=SCALES)
-def h(request, workdir, azurite_blob_storage, monkeypatch, mocker):
+def h(request, workdir, azurite_blob_storage, speech_stub_server, monkeypatch, mocker):
     return Harness(request.param, workdir, azurite_blob_storage, monkeypatch, mocker)
 
 

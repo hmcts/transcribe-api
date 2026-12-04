@@ -19,6 +19,7 @@ from sqlmodel import Session, select
 
 from tests.unit.recording.blob_stores import installed_memory_blob_storage
 from tests.unit.recording.unit.async_upload_helpers import USER_ID, add_job, new_engine, tone
+from tests.unit.speech_stubs import install_speech_stub
 from transcribe_api.api.app import create_app
 from transcribe_api.domain.auth.app_token import Context
 from transcribe_api.domain.auth.auth_models_recording import AuthenticatedUser
@@ -626,10 +627,9 @@ async def test_the_rollback_sequence_an_upload_made_with_the_flag_on_is_prepared
     WAV that does not exist), then the worker, which does not read the flag, prepares and submits it."""
     from transcribe_api.stt import preparation_service as prep
 
-    monkeypatch.setenv("SPEECH_BACKEND", "mock")
-    get_settings.cache_clear()
+    install_speech_stub(monkeypatch, running_polls=0)
     mocker.patch.object(prep, "get_engine", new=lambda: engine)
-    azure = mocker.spy(submission, "submit_batch_job")  # the mock Speech backend answers it
+    azure = mocker.spy(submission, "submit_batch_job")  # the Speech stub answers it
     _flag(monkeypatch, True)
     uploaded = _upload(client, extension_seconds=3.0)
     assert uploaded.status_code == 201

@@ -349,14 +349,3 @@ async def test_an_implausible_estimate_is_not_recorded(tel):
 
     assert _audio(tel) == []
     assert _sources(tel) == {"none": 1}
-
-
-async def test_the_mock_speech_backend_records_no_usage(tel):
-    """No audio went to Azure."""
-    service = _service()
-    service.settings = MagicMock(SPEECH_BACKEND="mock", BATCH_POLL_INTERVAL_SECONDS=30)
-    await _poll(service, _job(estimate=90.0))
-
-    assert _audio(tel) == []
-    (finished,) = tel.events("job.finished")
-    assert "speech.audio_duration_s" not in finished

@@ -45,12 +45,11 @@ TEST_ENV: dict[str, str] = {
     "AZURE_STORAGE_CONTAINER_NAME": "test-container",
     "AZURE_STORAGE_TRANSCRIPTION_CONTAINER": "test-transcription-container",
     "AZURE_STORAGE_CONNECTION_STRING": "",
-    # Pinned so a developer's local .env (AUDIO_STORAGE_BACKEND=local,
-    # SPEECH_BACKEND=mock — see runtime/settings_recording.py) can never
-    # change what these tests actually exercise: real env vars outrank
-    # env_file in pydantic-settings, but only for keys this dict sets.
+    # Pinned so a developer's local .env (AUDIO_STORAGE_BACKEND=local — see
+    # runtime/settings_recording.py) can never change what these tests actually
+    # exercise: real env vars outrank env_file in pydantic-settings, but only for
+    # keys this dict sets.
     "AUDIO_STORAGE_BACKEND": "azure",
-    "SPEECH_BACKEND": "azure",
     "LOCAL_AUDIO_BASE_URL": "",
     "DATABASE_CONNECTION_STRING": "postgresql://test:test@localhost:5432/test_db",
     "GOOGLE_APPLICATION_CREDENTIALS_JSON_OBJECT": "{}",
@@ -341,6 +340,36 @@ def speech_workload_identity(monkeypatch: pytest.MonkeyPatch):
     credential = speech_auth._credential()
     yield credential
     speech_auth._credential.cache_clear()
+
+
+@pytest.fixture
+def speech_stub(monkeypatch: pytest.MonkeyPatch):
+    """Azure Speech as the Speech stub in the test process (tests/unit/speech_stubs.py), for unit and functional
+    tests. Returns the stub's app: its jobs are ``app.state.jobs``."""
+    from tests.unit.speech_stubs import install_speech_stub
+
+    return install_speech_stub(monkeypatch)
+
+
+@pytest.fixture
+def speech_stub_server(monkeypatch: pytest.MonkeyPatch):
+    """Azure Speech as the Speech stub over HTTP on localhost, for integration tests (marked speech_stub). Its jobs
+    finish as soon as they are made.
+
+    The server runs for this test only: its loop calls ``asyncio.sleep``, which other tests replace."""
+    from tests.unit.speech_stubs import SpeechStubServer, point_speech_at
+
+    server = SpeechStubServer(running_polls=0)
+    endpoint = server.start()
+    point_speech_at(monkeypatch, endpoint)
+    yield endpoint
+    server.stop()
+
+
+def pytest_collection_modifyitems(config, items):
+    for item in items:
+        if "speech_stub_server" in getattr(item, "fixturenames", ()):
+            item.add_marker(pytest.mark.speech_stub)
 
 
 def pytest_sessionstart(session):

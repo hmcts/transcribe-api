@@ -484,7 +484,7 @@ flowchart LR
   local["Local<br/>developer machine<br/>Docker Postgres + Azurite"]
 
   subgraph pr["Every pull request"]
-    preview["PR preview<br/>CFT preview cluster<br/>own Postgres, Azurite, mock Speech<br/>sign-in off"]
+    preview["PR preview<br/>CFT preview cluster<br/>own Postgres, Azurite, Speech stub<br/>sign-in off"]
   end
 
   subgraph dev["develop branch"]

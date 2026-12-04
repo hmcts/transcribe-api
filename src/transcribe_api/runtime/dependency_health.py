@@ -13,7 +13,7 @@ Probes, the cheapest read-only call for each:
 * ``speech``: ``GET .../speechtotext/<version>/models/base?top=1`` with the pod's
   workload identity, the credential batch and fast transcription use. A read of the
   service catalogue: no audio, nothing billed. At most once per
-  ``SPEECH_MIN_INTERVAL_S`` (300 s). Not checked with the mock Speech backend.
+  ``SPEECH_MIN_INTERVAL_S`` (300 s). Not checked without an endpoint.
 
 There is no ``llm`` check: minutes use providers through litellm and none has a cheap
 read-only call; LLM failures show in the ``minutes_generation`` stage outcome instead.
@@ -432,9 +432,9 @@ def default_checks() -> list[DependencyCheck]:
         DependencyCheck(STORAGE, StorageProbe()),
     ]
     settings = get_settings()
-    # Not with the mock backend or without an endpoint (local development): there is
-    # no Speech to check, and reporting it down would make the endpoint 503 for ever.
-    if settings.SPEECH_BACKEND != "mock" and settings.AZURE_SPEECH_ENDPOINT:
+    # Not without an endpoint: there is no Speech to check, and reporting it down would make
+    # the endpoint 503 for ever.
+    if settings.AZURE_SPEECH_ENDPOINT:
         checks.append(DependencyCheck(SPEECH, check_speech, min_interval_s=SPEECH_MIN_INTERVAL_S))
     return checks
 

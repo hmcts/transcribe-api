@@ -46,13 +46,6 @@ class Settings(BaseSettings):
     LOCAL_AUDIO_STORAGE_DIR: str = "/tmp/local-audio"  # nosec B108  # NOSONAR
     LOCAL_AUDIO_BASE_URL: str = ""
 
-    # Batch transcription backend (dev only — never set in deployed envs).
-    # "mock" skips every Azure Speech Batch REST call in stt/batch_client.py
-    # and returns a fixed canned transcript instead, so the full upload ->
-    # submit -> poll -> review pipeline can be exercised with no Speech
-    # resource and no network access at all.
-    SPEECH_BACKEND: Literal["azure", "mock"] = "azure"
-
     # DIAAT-408: the longest recording the service can accept, as decoded: 20 hours. What a
     # request is held to is the *effective* limit (stt/recording_limits.py): this value only
     # when both system feature flags `async_upload_preparation` and `long_recordings_enabled`
