@@ -16,8 +16,6 @@ import pytest
 
 from transcribe_api.runtime import blob_recording
 from transcribe_api.runtime.blob_recording import AsyncAzureBlobManager
-from transcribe_api.stt import audio_storage, local_storage
-from transcribe_api.stt.audio_storage import LocalAudioStorage
 from transcribe_api.stt.uninterrupted import run_to_completion
 
 WAIT = 20
@@ -82,51 +80,6 @@ async def test_an_error_of_a_call_that_was_cancelled_does_not_replace_the_cancel
 
     task = asyncio.create_task(run_to_completion(call))
     await held.cancel_twice_and_finish(task)  # CancelledError, not the OSError
-
-
-async def test_a_local_upload_is_not_abandoned_by_a_cancellation(monkeypatch, tmp_path):
-    held = Held()
-
-    def save_file(path, blob_name):
-        try:
-            held.block()
-        finally:
-            held.finished.set()
-
-    monkeypatch.setattr(local_storage, "save_file", save_file)
-    task = asyncio.create_task(LocalAudioStorage().upload(tmp_path / "x", "uploads/u/a.wav"))
-    await held.cancel_twice_and_finish(task)
-
-
-async def test_a_local_download_copy_is_not_abandoned_by_a_cancellation(monkeypatch, tmp_path):
-    held = Held()
-    source = tmp_path / "source.bin"
-    source.write_bytes(b"content")
-    monkeypatch.setattr(local_storage, "path_of", lambda blob_name: source)
-
-    def copyfile(src, dst):
-        try:
-            held.block()
-        finally:
-            held.finished.set()
-
-    monkeypatch.setattr(audio_storage.shutil, "copyfile", copyfile)
-    task = asyncio.create_task(LocalAudioStorage().download("uploads/u/a.wav", tmp_path / "out.bin"))
-    await held.cancel_twice_and_finish(task)
-
-
-async def test_a_local_delete_is_not_abandoned_by_a_cancellation(monkeypatch):
-    held = Held()
-
-    def delete(blob_name):
-        try:
-            held.block()
-        finally:
-            held.finished.set()
-
-    monkeypatch.setattr(local_storage, "delete", delete)
-    task = asyncio.create_task(LocalAudioStorage().delete("uploads/u/a.wav"))
-    await held.cancel_twice_and_finish(task)
 
 
 class _Downloader:

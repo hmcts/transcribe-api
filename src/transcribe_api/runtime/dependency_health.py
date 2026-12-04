@@ -42,7 +42,6 @@ import time
 from collections.abc import Awaitable, Callable, Iterable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from pathlib import Path
 
 import httpx
 from azure.core.exceptions import (
@@ -396,10 +395,6 @@ class StorageProbe:
 
     async def __call__(self) -> None:
         settings = get_settings()
-        if settings.AUDIO_STORAGE_BACKEND == "local":
-            if not Path(settings.LOCAL_AUDIO_STORAGE_DIR).is_dir():
-                raise FileNotFoundError
-            return
         if self._manager is None:
             from transcribe_api.runtime.blob_recording import AsyncAzureBlobManager
 

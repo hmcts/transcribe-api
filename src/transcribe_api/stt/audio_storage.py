@@ -2,9 +2,8 @@
 
 The upload request stores the original (``incoming/{user_id}/{upload_id}{ext}``); the worker
 (stt/preparation_service.py) reads it back, stores the converted WAV at the blob name the upload
-answered with, and deletes the original. Both backends of ``AUDIO_STORAGE_BACKEND`` sit behind one
-small interface so that code is written once: Azure Blob Storage (``AsyncAzureBlobManager``), and
-the dev-only local directory (``local_storage``).
+answered with, and deletes the original. It is Azure Blob Storage (``AsyncAzureBlobManager``; Azurite
+locally and in PR previews), behind one small interface a test can stand in for.
 
 Storage failures are exceptions here (the blob manager's own methods report most of them as
 ``False`` or an empty list, which would read as "no such upload"): a caller that cannot tell
@@ -13,17 +12,12 @@ Storage failures are exceptions here (the blob manager's own methods report most
 
 from __future__ import annotations
 
-import asyncio
 import re
-import shutil
 from pathlib import Path
 from typing import Protocol
 from uuid import UUID
 
 from transcribe_api.runtime.blob_recording import AsyncAzureBlobManager
-from transcribe_api.runtime.settings_recording import get_settings
-from transcribe_api.stt import local_storage
-from transcribe_api.stt.uninterrupted import run_to_completion
 
 # Where an upload's original waits for the worker. Under its own prefix, so a lifecycle rule can
 # discard what no job ever claimed, and apart from ``uploads/{user_id}/``, the prefix the
@@ -79,36 +73,6 @@ class AudioStorage(Protocol):
         """The URL Azure Speech reads the blob from."""
 
 
-class LocalAudioStorage:
-    """The dev-only local directory (``AUDIO_STORAGE_BACKEND=local``)."""
-
-    async def find_source(self, user_id: UUID | str, upload_id: UUID | str) -> str | None:
-        for extension in sorted(AUDIO_EXTENSIONS):
-            name = source_blob_name(user_id, upload_id, extension)
-            try:
-                await asyncio.to_thread(local_storage.size, name)
-            except FileNotFoundError:
-                continue
-            return name
-        return None
-
-    async def upload(self, path: Path, blob_name: str, *, concurrency: int | None = None) -> bool:
-        await run_to_completion(local_storage.save_file, path, blob_name)
-        return True
-
-    async def download(self, blob_name: str, destination: Path) -> None:
-        source = await asyncio.to_thread(local_storage.path_of, blob_name)
-        if not await asyncio.to_thread(source.exists):
-            raise FileNotFoundError(blob_name)
-        await run_to_completion(shutil.copyfile, source, destination)
-
-    async def delete(self, blob_name: str) -> None:
-        await run_to_completion(local_storage.delete, blob_name)
-
-    async def url(self, blob_name: str) -> str:
-        return local_storage.build_url(blob_name)
-
-
 class AzureAudioStorage:
     """Azure Blob Storage."""
 
@@ -138,5 +102,4 @@ class AzureAudioStorage:
 
 
 def get_audio_storage() -> AudioStorage:
-    """The storage the settings select."""
-    return LocalAudioStorage() if get_settings().AUDIO_STORAGE_BACKEND == "local" else AzureAudioStorage()
+    return AzureAudioStorage()

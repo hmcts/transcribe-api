@@ -86,10 +86,16 @@ seed creates them; the token the API returns is what every other route then requ
 `APP_JWT_SIGNING_KEY` in `.env` (`.env.example` says how to generate one); deployed
 environments must set it (the API refuses to start without it). Never deploy with `ENVIRONMENT=local`.
 
+Audio is kept in Azure Blob Storage, which locally is Azurite, through `.env.example`'s
+`AZURE_STORAGE_CONNECTION_STRING`. Nothing but the seed creates Azurite's containers, so run the seed
+before the first upload.
+
 The seed also gives `judge-iac` six demo recording jobs in IAC, one for each state the review pages
-handle. Their audio is kept on local disk, so they are seeded only when `.env` sets
-`AUDIO_STORAGE_BACKEND=local` and `LOCAL_AUDIO_BASE_URL=http://127.0.0.1:8000`; otherwise the seed
-says so and creates the personas alone.
+handle. Their audio goes to Azurite, so they are seeded only when that connection string is set and
+Azurite is running; otherwise the seed says so and creates the personas alone.
+
+Azure Speech reads a recording from its storage URL and cannot reach Azurite on your machine, so
+locally recordings are transcribed by the Speech stub.
 
 Background pollers do not run in the API process. Set `RUN_WORKERS=true`, or
 run `python -m transcribe_api.worker` as a separate workload.

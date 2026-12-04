@@ -43,7 +43,6 @@ from transcribe_api.domain.auth.authorisation import (
     EXEMPT_PUBLIC,
     EXEMPT_SIGN_IN,
     EXEMPT_SIGNED_IN,
-    EXEMPT_SIGNED_URL,
     declared_exemption,
     declared_permissions,
 )
@@ -75,7 +74,6 @@ EXEMPT_ROUTES: dict[tuple[str, str], str] = {
     ("GET", "/api/access-requests/mine"): EXEMPT_SIGNED_IN,
     ("POST", "/api/access-requests/{request_id}/withdraw"): EXEMPT_SIGNED_IN,
     # a signed, expiring URL (Azure Speech fetches it without our token; 404 unless the local backend is on)
-    ("GET", "/api/v1/local-audio/{blob_name}"): EXEMPT_SIGNED_URL,
 }
 # Routes that are not API routes (no dependencies at all): FastAPI's own OpenAPI document.
 PLAIN_ROUTES = {"/api/openapi.json"}

@@ -387,19 +387,6 @@ async def test_storage_probe_reuses_its_blob_manager():
     assert manager.check_container.await_count == 4  # two containers, twice
 
 
-async def test_local_storage_probe_checks_the_directory(monkeypatch, tmp_path):
-    from transcribe_api.runtime.settings_recording import get_settings
-
-    monkeypatch.setenv("AUDIO_STORAGE_BACKEND", "local")
-    monkeypatch.setenv("LOCAL_AUDIO_STORAGE_DIR", str(tmp_path))
-    get_settings.cache_clear()
-    await dependency_health.StorageProbe()()
-    monkeypatch.setenv("LOCAL_AUDIO_STORAGE_DIR", str(tmp_path / "missing"))
-    get_settings.cache_clear()
-    with pytest.raises(FileNotFoundError):
-        await dependency_health.StorageProbe()()
-
-
 def test_database_probe_runs_select_1_on_both_pools():
     connections = []
 

@@ -248,7 +248,6 @@ def azure_audio(monkeypatch, mocker):
     """The streamed (Azure) audio path, with its blob reads faked."""
     from unittest.mock import AsyncMock
 
-    monkeypatch.setenv("AUDIO_STORAGE_BACKEND", "azure")
     get_settings.cache_clear()
     manager = mocker.MagicMock()
     manager.get_blob_size = AsyncMock(return_value=10)
