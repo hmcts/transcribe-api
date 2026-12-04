@@ -85,14 +85,38 @@ async def _authorised_get(url: str) -> httpx.Response:
 
 async def test_a_recording_is_transcribed_and_its_job_deleted(speech):
     job_url = await submit_batch_job(speech.audio_url, f"contract-{uuid4()}")
-    assert "/speechtotext/v3.2/transcriptions/" in job_url
+    try:
+        assert "/speechtotext/v3.2/transcriptions/" in job_url
 
-    assert (await _finished(job_url, speech))["status"] == "Succeeded"
-    entries = await get_batch_results(job_url)
-    assert entries and all(entry.text for entry in entries)
+        assert (await _finished(job_url, speech))["status"] == "Succeeded"
+        entries = await get_batch_results(job_url)
+        assert entries and all(entry.text for entry in entries)
+    finally:
+        await delete_batch_job(job_url)
 
-    await delete_batch_job(job_url)
     assert (await _authorised_get(job_url)).status_code == 404
+
+
+@pytest.mark.speech_stub
+async def test_a_run_that_fails_still_deletes_its_job(request, monkeypatch):
+    speech = _stub(request)
+    submit = submit_batch_job
+    submitted: list[str] = []
+
+    async def submit_and_note(audio_url: str, name: str) -> str:
+        submitted.append(await submit(audio_url, name))
+        return submitted[-1]
+
+    async def unreadable_results(job_url: str) -> list:
+        raise RuntimeError("the results could not be read")
+
+    monkeypatch.setattr(f"{__name__}.submit_batch_job", submit_and_note)
+    monkeypatch.setattr(f"{__name__}.get_batch_results", unreadable_results)
+
+    with pytest.raises(RuntimeError):
+        await test_a_recording_is_transcribed_and_its_job_deleted(speech)
+
+    assert (await _authorised_get(submitted[0])).status_code == 404
 
 
 async def test_an_upload_is_transcribed_at_once(speech, tmp_path):
