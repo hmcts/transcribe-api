@@ -45,10 +45,6 @@ TEST_ENV: dict[str, str] = {
     "AZURE_STORAGE_CONTAINER_NAME": "test-container",
     "AZURE_STORAGE_TRANSCRIPTION_CONTAINER": "test-transcription-container",
     "AZURE_STORAGE_CONNECTION_STRING": "",
-    # Pinned so a developer's local .env (a tunnel's AZURE_STORAGE_PUBLIC_BLOB_ENDPOINT — see
-    # runtime/settings_recording.py) can never change what these tests actually exercise: real env vars outrank
-    # env_file in pydantic-settings, but only for keys this dict sets.
-    "AZURE_STORAGE_PUBLIC_BLOB_ENDPOINT": "",
     "DATABASE_CONNECTION_STRING": "postgresql://test:test@localhost:5432/test_db",
     "GOOGLE_APPLICATION_CREDENTIALS_JSON_OBJECT": "{}",
     "GOV_NOTIFY_API_KEY": "test-notify-key",

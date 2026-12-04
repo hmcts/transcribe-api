@@ -39,9 +39,6 @@ class Settings(BaseSettings):
     # Set in local dev to avoid mounting ~/.azure into Docker.
     # Leave unset in deployed envs — DefaultAzureCredential uses Managed Identity.
     AZURE_STORAGE_CONNECTION_STRING: str | None = None
-    # Local development with real Azure Speech: the public URL of a tunnel to Azurite's blob endpoint (with a
-    # connection string). Audio URLs are then on it, with a read-only SAS. Never set in deployed environments.
-    AZURE_STORAGE_PUBLIC_BLOB_ENDPOINT: str = ""
 
     # DIAAT-408: the longest recording the service can accept, as decoded: 20 hours. What a
     # request is held to is the *effective* limit (stt/recording_limits.py): this value only

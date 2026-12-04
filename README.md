@@ -94,10 +94,8 @@ The seed also gives `judge-iac` six demo recording jobs in IAC, one for each sta
 handle. Their audio goes to Azurite, so they are seeded only when that connection string is set and
 Azurite is running; otherwise the seed says so and creates the personas alone.
 
-Azure Speech cannot reach Azurite on your machine, so the Speech stub is what transcribes locally. To
-use real Azure Speech instead, put a tunnel in front of Azurite's blob port (10000) and set
-`AZURE_STORAGE_PUBLIC_BLOB_ENDPOINT` to its public URL: audio URLs are then on the tunnel, with a
-read-only link that expires after 24 hours.
+Azure Speech reads a recording from its storage URL and cannot reach Azurite on your machine, so
+locally recordings are transcribed by the Speech stub.
 
 Background pollers do not run in the API process. Set `RUN_WORKERS=true`, or
 run `python -m transcribe_api.worker` as a separate workload.
