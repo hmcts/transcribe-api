@@ -19,7 +19,7 @@ not build a model for every section; the functions also accept models.
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from itertools import groupby
 
 from transcribe_api.domain.models_recording import DialogueEntry, new_segment_id
@@ -140,17 +140,30 @@ def _known_phrases(entry) -> list[Phrase] | None:
 
 def heard(entry) -> list[Phrase]:
     """Each time an announcement section's message was heard, for showing it line by line: its
-    phrases, or the whole section as one line where they are not all known wordings."""
-    return _known_phrases(entry) or [
-        Phrase(
-            text=_current_text(entry),
-            start_time=_field(entry, "start_time", 0.0),
-            end_time=_field(entry, "end_time", 0.0),
-            first_word=0,
-            last_word=0,
-            confidence=_field(entry, "confidence"),
-        )
-    ]
+    phrases, or the whole section as one line where they are not all known wordings.
+
+    The first starts where the section starts, and the one that ends last ends where the section
+    ends: a phrase's own times can be wider than its words', and the section's are all that is
+    left of them.
+    """
+    start = _field(entry, "start_time", 0.0)
+    end = _field(entry, "end_time", 0.0)
+    found = _known_phrases(entry)
+    if not found:
+        return [
+            Phrase(
+                text=_current_text(entry),
+                start_time=start,
+                end_time=end,
+                first_word=0,
+                last_word=0,
+                confidence=_field(entry, "confidence"),
+            )
+        ]
+    found[0] = replace(found[0], start_time=min(found[0].start_time, start))
+    last = max(range(len(found)), key=lambda position: found[position].end_time)
+    found[last] = replace(found[last], end_time=max(found[last].end_time, end))
+    return found
 
 
 def _times_heard(entry) -> int:
@@ -185,11 +198,15 @@ def _section(entry: dict, found: list[Phrase], first: int, last: int, kind: str 
     """The phrases ``first`` to ``last`` (inclusive) of ``entry`` as a section of their own, without an id."""
     run = found[first : last + 1]
     offset = run[0].first_word
+    # Phrases can overlap, so a part ends with its latest phrase, which need not be its last; the
+    # part that holds the latest of them all ends where the section does.
+    latest = max(phrase.end_time for phrase in run)
+    ends_the_section = latest == max(phrase.end_time for phrase in found)
     section = {
         **{key: value for key, value in entry.items() if key not in ("id", "kind", "repeat_count")},
         "text": " ".join(phrase.text.strip() for phrase in run),
         "start_time": entry["start_time"] if first == 0 else run[0].start_time,
-        "end_time": max(entry["end_time"], run[-1].end_time) if last == len(found) - 1 else run[-1].end_time,
+        "end_time": max(entry["end_time"], latest) if ends_the_section else latest,
         "confidence": _confidence(run),
         "words": entry["words"][offset : run[-1].last_word + 1],
         "alternatives": [

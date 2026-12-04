@@ -132,6 +132,28 @@ class TestClassify:
         assert [word for part in parts for word in part["words"]] == mixed["words"]
         assert " ".join(part["text"] for part in parts) == mixed["text"]
 
+    def test_a_part_ends_with_its_latest_phrase_when_phrases_overlap(self):
+        """The grouping lets a phrase start before the one it follows has ended."""
+        [interrupted] = stored(
+            azure_phrase("I think we are all here now and ready to begin.", 10.0, CLERK),
+            azure_phrase("Yes.", 11.0, CLERK),
+            announcement(20.0, speaker=CLERK),
+        )
+        [talked_over] = stored(
+            azure_phrase("I think we are all here now and ready to begin.", 10.0, CLERK),
+            announcement(11.0, speaker=CLERK),
+        )
+
+        speech, run = classify([interrupted])
+        outlasting, within = classify([talked_over])
+
+        assert speech["end_time"] == pytest.approx(14.4)
+        assert speech["end_time"] == max(word["end_time"] for word in speech["words"])
+        assert (run["start_time"], run["end_time"]) == (pytest.approx(20.0), interrupted["end_time"])
+        # The section's end is the speech's here, so the announcement inside it keeps its own.
+        assert outlasting["end_time"] == talked_over["end_time"] == pytest.approx(14.4)
+        assert (within["start_time"], within["end_time"]) == (pytest.approx(11.0), pytest.approx(13.8))
+
     def test_an_announcement_joined_to_an_unfinished_sentence_comes_apart(self):
         """The grouping joins a short phrase to one that has not ended its sentence."""
         entries = stored(
@@ -200,6 +222,21 @@ class TestPhrases:
         short = {**section, "alternatives": section["alternatives"][:1]}
 
         assert phrases(short) is None
+
+    def test_heard_starts_and_ends_where_the_section_does_when_a_phrase_is_wider_than_its_words(self):
+        ticks = 10_000_000
+        wide = waiting_room(3, every=15.0, start=5.0)
+        wide[0]["offsetInTicks"] = int(4.5 * ticks)
+        wide[0]["durationInTicks"] = int(3.5 * ticks)
+        wide[2]["durationInTicks"] = int(4.0 * ticks)
+        [section] = classify(stored(*wide))
+
+        lines = heard(section)
+
+        assert (section["start_time"], section["end_time"]) == (pytest.approx(4.5), pytest.approx(39.0))
+        assert [line.start_time for line in lines] == pytest.approx([4.5, 20.0, 35.0])
+        assert [line.end_time for line in lines] == pytest.approx([7.8, 22.8, 39.0])
+        assert [line.start_time for line in phrases(section)] == pytest.approx([5.0, 20.0, 35.0])
 
 
 class TestMarkingByHand:

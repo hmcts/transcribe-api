@@ -1678,6 +1678,9 @@ def _load_entry_for_correction(
     """Load the job and the segment whose id is `segment`.
 
     An announcement section (DIAAT-458) is refused unless the caller is ``marking`` it as speech.
+    Switched off, a section stored with that mark is returned without it: it is shown and changed as
+    an ordinary section, and a caller that saves the entry (a correction, an acceptance, a rollback)
+    saves it unmarked, so that switching back on does not put a person's work out of sight.
     """
     job = get_job_by_id(session, job_id)
     if not job:
@@ -1699,6 +1702,9 @@ def _load_entry_for_correction(
     entry = _to_dialogue_entry(job.dialogue_entries[index])
     if announcements and entry.kind == ANNOUNCEMENT and not marking:
         raise HTTPException(status_code=422, detail=_ANNOUNCEMENT_NOT_EDITABLE)
+    if not announcements and entry.kind == ANNOUNCEMENT:
+        entry.kind = None
+        entry.repeat_count = None
     return job, index, entry
 
 

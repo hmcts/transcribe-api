@@ -232,6 +232,41 @@ class TestEditingAnAnnouncement:
 
         assert response.status_code == 200
         assert [entry["speaker"] for entry in response.json()["dialogue_entries"]] == ["Mr Example"] * 2
+        # A name is not a change to its words: the mark stays for when it is switched on again.
+        assert job.dialogue_entries[0]["kind"] == "announcement"
+
+    @pytest.mark.parametrize(
+        ("method", "path", "body"),
+        [
+            ("patch", "", {"corrected_text": "Something a person corrected."}),
+            ("patch", "/words", {"start_word_index": 0, "end_word_index": 0, "corrected_text": "Awaiting"}),
+            ("post", "/accept", None),
+        ],
+    )
+    def test_switched_off_a_change_to_a_marked_section_takes_its_mark_away(self, client, mocker, method, path, body):
+        [run] = stored(*waiting_room(3))
+        [later] = stored(*waiting_room(2, start=100.0))
+        job = _serve(
+            mocker,
+            _job(
+                [
+                    {**run, "kind": "announcement", "repeat_count": 3},
+                    {**later, "kind": "announcement", "repeat_count": 2},
+                    *stored(azure_phrase("Good morning.", 200.0, JUDGE)),
+                ]
+            ),
+        )
+        client.app.dependency_overrides[_announcements_on] = lambda: False
+        shown_as_speech = _entries(client, job)[0]
+
+        response = getattr(client, method)(f"/api/v1/jobs/{job.id}/segments/{shown_as_speech['id']}{path}", json=body)
+
+        assert response.status_code == 200
+        client.app.dependency_overrides[_announcements_on] = lambda: True
+        changed, untouched, _judge = _entries(client, job)
+        assert (changed["kind"], changed["repeat_count"], changed["repeats"]) == (None, None, None)
+        assert len(changed["words"]) == 21
+        assert (untouched["kind"], untouched["repeat_count"]) == ("announcement", 2)
 
 
 class TestMarkingASection:
