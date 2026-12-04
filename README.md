@@ -1,5 +1,8 @@
 # transcribe-api
 
+[![Unit test coverage](https://raw.githubusercontent.com/hmcts/transcribe-api/badges/unit-coverage.svg)](https://github.com/hmcts/transcribe-api/actions/workflows/postgres-tests.yml?query=branch%3Amaster)
+[![Mutation score](https://raw.githubusercontent.com/hmcts/transcribe-api/badges/mutation-score.svg)](https://github.com/hmcts/transcribe-api/actions/workflows/mutation-tests.yml)
+
 The single HMCTS Transcribe backend — one CNP component (`product: transcribe`,
 `component: api`) merging the two upstream services.
 
@@ -185,6 +188,52 @@ this history yet; moving them over needs a schema comparison and
 ```bash
 .venv/bin/python -m pytest tests -q
 ```
+
+The "Postgres tests" GitHub Actions job runs `tests/unit` with Postgres and Azurite and fails when line coverage of
+`transcribe_api` is below 90% (DIAAT-409). It also measures branch coverage (`--cov-branch`, on that job's command
+only); the gate is on lines. The step that draws the coverage badge is the gate (`--fail-below-target`), so the two
+cannot disagree. Both use the line counts in `coverage-unit.xml`: its `line-rate` is rounded to four figures, and reads
+89.995% as 90%. The job summary shows lines and branches, and `coverage-unit.xml` is kept with the run.
+Jenkins measures the same suite without Postgres or branches, for Sonar.
+
+### Badges
+
+The badges at the top show master's figures: unit line coverage from the "Postgres tests" job on each push to master,
+and the mutation score from the nightly "Mutation tests" run. Each links to its workflow's runs. They are whole
+percentages, rounded down, green at or above the target (90% coverage, 70% mutation score) and amber below.
+`.github/scripts/coverage_badges.py` draws them, and the workflows commit them to the `badges` branch, which holds
+nothing else. GitHub can show a badge up to about five minutes after it changes.
+
+### Mutation testing
+
+mutmut changes `src/` in small ways (mutants) and checks that a test in `tests/unit` fails for each one; the score is
+the share it catches. The "Mutation tests" GitHub Actions workflow runs it on weekday nights, or by hand. A full run
+takes over six hours on four cores, longer than a GitHub job may run, so five jobs share the modules (`api`, `documents`,
+`domain` with the top-level modules, `runtime`, `stt`). A last job adds them up with `.github/scripts/mutation_score.py`
+and fails when the score is below `MUTATION_SCORE_FLOOR` in the workflow, a mutant went unchecked, or a module has no
+job or more than one, which it checks mutant by mutant, by name. The floor is raised as tests are added; DIAAT-409's
+target is 70%. The job summary shows each job's score and names any module at fault, and each job keeps the names of
+the mutants it did not catch.
+
+```bash
+uv sync --group mutation
+uv run mutmut run            # on a Mac, see below
+uv run mutmut results        # the surviving mutants
+uv run mutmut show <name>    # one mutant's change
+```
+
+mutmut forks a process per mutant run. On a Mac, set `OBJC_DISABLE_INITIALIZE_FORK_SAFETY=YES` and
+`PGGSSENCMODE=disable`: macOS aborts a forked process that touches Objective-C or Kerberos (which libpq tries before
+connecting to Postgres), and each abort leaves a "Python quit unexpectedly" report. mutmut first runs the selected tests
+without mutants, and stops if any fails (on a Mac, Homebrew's ffmpeg has no libvorbis, so the two `.ogg` probe tests
+do). The Azurite tests are left out (`-m "not azurite"` in
+`[tool.mutmut]`): they need Docker, and the in-memory store runs the same storage contract.
+`tests/unit/test_source_has_no_test_only_code.py` is left out too (`--ignore`): its tests read `src/` as text, and
+mutmut's copy holds each function once per mutant, so their line counts cannot match. No mutant changes that text, so
+those tests could not catch one anyway.
+
+A surviving mutant that changes nothing a caller could see is marked on its line, with the reason:
+`# pragma: no mutate, <reason>`.
 
 Tests can use the Speech stub as Azure Speech (`tests/unit/speech_stubs.py`): the `speech_stub` fixture runs it
 in the test process, and `speech_stub_server` serves it over HTTP on localhost (those tests are marked

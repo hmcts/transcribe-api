@@ -22,3 +22,7 @@ src/transcribe_api/runtime/BUILD_VERSION
 # Pipeline test output
 test-results/
 coverage.xml
+coverage-*.xml
+.coverage
+.coverage.*
+mutants/
