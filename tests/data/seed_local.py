@@ -16,11 +16,11 @@ from __future__ import annotations
 
 import io
 import os
+import re
 import sys
 import wave
 from contextlib import suppress
 from functools import cache
-from urllib.parse import urlsplit
 from uuid import UUID, uuid4
 
 os.environ.setdefault("ENVIRONMENT", "local")
@@ -53,8 +53,7 @@ DEMO_JOB_OWNER = "judge-iac"
 DEMO_JOB_JURISDICTION = "IAC"
 LOCAL_API_URL = "http://127.0.0.1:8000"
 AZURITE_ACCOUNT = "devstoreaccount1"
-_LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
-_MALFORMED = "AZURE_STORAGE_CONNECTION_STRING is malformed"
+_LOCAL_AZURITE_URL = re.compile(rf"https?://(127\.0\.0\.1|localhost|\[::1\])(:\d+)?/{AZURITE_ACCOUNT}/?")
 
 # The ET has no template, and hearing recordings on, so its judge can try the recording pages.
 _ET_SETTINGS = {"features": {"hearing_recordings": True}}
@@ -113,22 +112,25 @@ def seed_personas(session: Session) -> dict[str, list[str]]:
     return created
 
 
-def demo_audio_unavailable() -> str | None:
-    """Why the demo jobs' audio cannot be stored where the API reads it, or None if it can: only in an Azurite on
-    this machine, whatever a misconfigured .env names."""
+def local_azurite() -> tuple[BlobServiceClient | None, str | None]:
+    """A client for the Azurite on this machine, or why the demo jobs' audio cannot be stored where the API reads
+    it. It judges the client the storage library builds, which is what would be written to: a reading of the
+    connection string that differed from the library's could let a misconfigured .env through."""
     connection_string = get_settings().AZURE_STORAGE_CONNECTION_STRING
     if not connection_string:
-        return "AZURE_STORAGE_CONNECTION_STRING is not set"
-    parts = dict(part.split("=", 1) for part in connection_string.split(";") if "=" in part)
-    if parts.get("AccountName") != AZURITE_ACCOUNT:
-        return "AZURE_STORAGE_CONNECTION_STRING is not Azurite's"
+        return None, "AZURE_STORAGE_CONNECTION_STRING is not set"
     try:
-        host = urlsplit(parts.get("BlobEndpoint", "")).hostname
+        service = BlobServiceClient.from_connection_string(connection_string, retry_total=0, connection_timeout=5)
     except ValueError:
-        return _MALFORMED
-    if host not in _LOCAL_HOSTS:
-        return "AZURE_STORAGE_CONNECTION_STRING is not on this machine"
-    return None
+        return None, "AZURE_STORAGE_CONNECTION_STRING is malformed"
+    if service.account_name != AZURITE_ACCOUNT:
+        unavailable = "AZURE_STORAGE_CONNECTION_STRING is not Azurite's"
+    elif not _LOCAL_AZURITE_URL.fullmatch(service.url):
+        unavailable = "AZURE_STORAGE_CONNECTION_STRING is not on this machine"
+    else:
+        return service, None
+    service.close()
+    return None, unavailable
 
 
 def create_containers(service: BlobServiceClient) -> list[str]:
@@ -149,14 +151,9 @@ def create_containers(service: BlobServiceClient) -> list[str]:
 
 def open_azurite() -> tuple[BlobServiceClient | None, str | None]:
     """Azurite with its containers made, or why the demo jobs' audio has nowhere to go."""
-    unavailable = demo_audio_unavailable()
-    if unavailable:
+    service, unavailable = local_azurite()
+    if service is None:
         return None, unavailable
-    connection_string = get_settings().AZURE_STORAGE_CONNECTION_STRING
-    try:
-        service = BlobServiceClient.from_connection_string(connection_string, retry_total=0, connection_timeout=5)
-    except ValueError:
-        return None, _MALFORMED
     try:
         made = create_containers(service)
     except AzureError as exc:

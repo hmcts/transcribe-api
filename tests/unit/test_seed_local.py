@@ -154,15 +154,33 @@ def test_leaves_an_existing_iac_and_existing_assignments_as_they_are(jurisdictio
             _connection_string(endpoint="http://[::1:10000/devstoreaccount1"),
             "AZURE_STORAGE_CONNECTION_STRING is malformed",
         ),
+        (
+            _connection_string()
+            + "ACCOUNTNAME=sharedaccount;BLOBENDPOINT=https://sharedaccount.blob.core.windows.net;",
+            "AZURE_STORAGE_CONNECTION_STRING is not Azurite's",
+        ),
+        (
+            _connection_string() + "blobendpoint=http://azurite.shared.example.test:10000/devstoreaccount1;",
+            "AZURE_STORAGE_CONNECTION_STRING is not on this machine",
+        ),
+        (
+            _connection_string(endpoint="http://azurite.shared.example.test\\@127.0.0.1:10000/devstoreaccount1"),
+            "AZURE_STORAGE_CONNECTION_STRING is not on this machine",
+        ),
         (_connection_string(), None),
         (_connection_string(endpoint="http://localhost:10000/devstoreaccount1"), None),
+        (_connection_string(endpoint="http://[::1]:10000/devstoreaccount1"), None),
     ],
 )
 def test_demo_jobs_need_an_azurite_on_this_machine(monkeypatch, connection_string, reason):
     monkeypatch.setenv("AZURE_STORAGE_CONNECTION_STRING", connection_string)
     _clear_settings_caches()
 
-    assert seed_local.demo_audio_unavailable() == reason
+    service, unavailable = seed_local.local_azurite()
+    if service:
+        service.close()
+
+    assert (unavailable, service is None) == (reason, reason is not None)
 
 
 def test_an_azurite_that_does_not_answer_leaves_the_demo_jobs_out(monkeypatch, unused_tcp_port):
@@ -190,9 +208,10 @@ def test_creates_the_containers_the_api_expects_once(azurite):
     assert all(azurite.get_container_client(name).exists() for name in names)
 
 
-def test_opening_azurite_makes_its_containers(azurite, monkeypatch, capsys):
+def test_opening_azurite_makes_its_containers(azurite, azurite_connection_string, monkeypatch, capsys):
     # Testcontainers' Azurite is not on localhost on every CI host.
-    monkeypatch.setattr(seed_local, "demo_audio_unavailable", lambda: None)
+    client = BlobServiceClient.from_connection_string(azurite_connection_string)
+    monkeypatch.setattr(seed_local, "local_azurite", lambda: (client, None))
 
     service, unavailable = seed_local.open_azurite()
 
