@@ -150,6 +150,10 @@ def test_leaves_an_existing_iac_and_existing_assignments_as_they_are(jurisdictio
             _connection_string(endpoint="http://azurite.shared.example.test:10000/devstoreaccount1"),
             "AZURE_STORAGE_CONNECTION_STRING is not on this machine",
         ),
+        (
+            _connection_string(endpoint="http://[::1:10000/devstoreaccount1"),
+            "AZURE_STORAGE_CONNECTION_STRING is malformed",
+        ),
         (_connection_string(), None),
         (_connection_string(endpoint="http://localhost:10000/devstoreaccount1"), None),
     ],
@@ -169,6 +173,13 @@ def test_an_azurite_that_does_not_answer_leaves_the_demo_jobs_out(monkeypatch, u
     service, unavailable = seed_local.open_azurite()
 
     assert service is None and unavailable.startswith("Azurite is not answering")
+
+
+def test_a_connection_string_the_storage_client_refuses_leaves_the_demo_jobs_out(monkeypatch):
+    monkeypatch.setenv("AZURE_STORAGE_CONNECTION_STRING", _connection_string() + "stray")
+    _clear_settings_caches()
+
+    assert seed_local.open_azurite() == (None, "AZURE_STORAGE_CONNECTION_STRING is malformed")
 
 
 def test_creates_the_containers_the_api_expects_once(azurite):

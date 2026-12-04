@@ -54,6 +54,7 @@ DEMO_JOB_JURISDICTION = "IAC"
 LOCAL_API_URL = "http://127.0.0.1:8000"
 AZURITE_ACCOUNT = "devstoreaccount1"
 _LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+_MALFORMED = "AZURE_STORAGE_CONNECTION_STRING is malformed"
 
 # The ET has no template, and hearing recordings on, so its judge can try the recording pages.
 _ET_SETTINGS = {"features": {"hearing_recordings": True}}
@@ -121,7 +122,11 @@ def demo_audio_unavailable() -> str | None:
     parts = dict(part.split("=", 1) for part in connection_string.split(";") if "=" in part)
     if parts.get("AccountName") != AZURITE_ACCOUNT:
         return "AZURE_STORAGE_CONNECTION_STRING is not Azurite's"
-    if urlsplit(parts.get("BlobEndpoint", "")).hostname not in _LOCAL_HOSTS:
+    try:
+        host = urlsplit(parts.get("BlobEndpoint", "")).hostname
+    except ValueError:
+        return _MALFORMED
+    if host not in _LOCAL_HOSTS:
         return "AZURE_STORAGE_CONNECTION_STRING is not on this machine"
     return None
 
@@ -147,9 +152,11 @@ def open_azurite() -> tuple[BlobServiceClient | None, str | None]:
     unavailable = demo_audio_unavailable()
     if unavailable:
         return None, unavailable
-    service = BlobServiceClient.from_connection_string(
-        get_settings().AZURE_STORAGE_CONNECTION_STRING, retry_total=0, connection_timeout=5
-    )
+    connection_string = get_settings().AZURE_STORAGE_CONNECTION_STRING
+    try:
+        service = BlobServiceClient.from_connection_string(connection_string, retry_total=0, connection_timeout=5)
+    except ValueError:
+        return None, _MALFORMED
     try:
         made = create_containers(service)
     except AzureError as exc:
