@@ -199,6 +199,12 @@ class DialogueEntry(SQLModel):
     unreviewed_confidence: float | None = None
     # Set by merge_dialogue_entries; None for an entry that is one original segment.
     parts: list[EntryPart] | None = None
+    # DIAAT-458 (stt/announcements.py): "announcement" for an automated announcement, "speech" once a
+    # person has said that a section taken for one is speech. None: not marked, so the rule still
+    # looks at it on every read, and a wording added later applies to transcripts already stored.
+    kind: str | None = None
+    # How many times an announcement section's message was heard.
+    repeat_count: int | None = None
 
     def has_corrections(self) -> bool:
         return self.corrected_text is not None or bool(self.word_corrections)

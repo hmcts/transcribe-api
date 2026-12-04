@@ -25,6 +25,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from transcribe_api.domain.models_recording import DialogueEntry, EntryPart
+from transcribe_api.stt.announcements import ANNOUNCEMENT
 from transcribe_api.stt.wer import aggregate_word_error_rate, baseline_word_error_rate
 
 # Azure's per-word confidence often sits in the high 70s/low 80s for
@@ -94,6 +95,9 @@ def compute_accuracy(
     confidence_threshold: float = DEFAULT_CONFIDENCE_THRESHOLD,
     baseline_transcript: str | None = None,
 ) -> AccuracySummary:
+    # DIAAT-458: an automated announcement is not part of the hearing, and a reference transcript
+    # would not contain it, so it counts towards none of the figures.
+    entries = [e for e in entries if e.kind != ANNOUNCEMENT]
     parts = [p for e in entries for p in _original_parts(e)]
     scored = [p for p in parts if p.confidence is not None]
     total_words = sum(len(e.text.split()) for e in entries)

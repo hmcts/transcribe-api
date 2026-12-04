@@ -177,6 +177,7 @@ the shared routes.)
 | `POST` | `/api/v1/jobs/{job_id}/segments/{segment}/rollback` | `recording.own` | Judge |
 | `POST` | `/api/v1/jobs/{job_id}/segments/{segment}/accept` | `recording.own` | Judge |
 | `PATCH` | `/api/v1/jobs/{job_id}/segments/{segment}/speaker` | `recording.own` | Judge |
+| `PATCH` | `/api/v1/jobs/{job_id}/segments/{segment}/kind` | `recording.own` | Judge |
 | `POST` | `/api/v1/jobs/{job_id}/segments/{segment}/history/{history_index}/rollback` | `recording.own` | Judge |
 | `GET` | `/api/v1/jobs/{job_id}/history` | `recording.audit.read` | Judge (the owner) |
 | `GET` | `/api/v1/jobs/{job_id}/audio` | `recording.own` | Judge |
