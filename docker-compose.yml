@@ -21,10 +21,11 @@ services:
 
   # Azure Blob Storage emulator. The app talks to blob storage for audio upload
   # and staging; azurite lets that work without real Azure credentials.
+  # --location keeps its data in the volume: without it a recreated container starts empty.
   azurite:
     image: mcr.microsoft.com/azure-storage/azurite:latest
     container_name: transcribe-azurite
-    command: azurite --blobHost 0.0.0.0 --loose
+    command: azurite --blobHost 0.0.0.0 --loose --location /data
     ports:
       - "127.0.0.1:10000:10000"
     volumes:
