@@ -290,6 +290,27 @@ class TestMarkingByHand:
             section["end_time"],
         )
 
+    def test_a_section_with_a_word_corrected_reads_as_corrected_when_marked_by_hand(self):
+        [section] = stored(
+            azure_phrase("Waiting for the conference toast to join.", 5.0, VOICE),
+            azure_phrase("Waiting for the conference toast to join.", 20.0, VOICE),
+        )
+        misheard = [position for position, word in enumerate(section["words"]) if word["text"] == "toast"]
+        corrected = {
+            **section,
+            "word_corrections": [
+                {"start_word_index": position, "end_word_index": position, "text": "host"} for position in misheard
+            ],
+        }
+
+        marked = as_announcement(corrected)
+        [line] = heard(marked)
+
+        assert line.text == "waiting for the conference host to join waiting for the conference host to join"
+        assert line.text == DialogueEntry(**corrected).effective_text()
+        assert marked["repeat_count"] == 2
+        assert [as_model.text for as_model in heard(DialogueEntry(**marked))] == [line.text]
+
 
 class TestAccuracy:
     def test_announcements_count_towards_none_of_the_figures(self):

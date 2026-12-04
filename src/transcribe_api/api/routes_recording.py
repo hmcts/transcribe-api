@@ -2068,6 +2068,9 @@ async def rename_speaker(
     label: the label is the only participant identity a transcript holds.
     A speaker name is not a text correction, so it is not recorded in
     correction_history and a segment rollback leaves it alone.
+
+    An announcement section (DIAAT-458) is left out of apply_to_all: nothing
+    changes it until it is marked as speech, and it then has the label it had.
     """
     job, index, entry = _load_entry_for_correction(
         session, job_id, segment, current_user, announcements=announcements
@@ -2078,7 +2081,12 @@ async def rename_speaker(
 
     entries = list(job.dialogue_entries)
     targets = (
-        [i for i, raw in enumerate(entries) if _entry_field(raw, "speaker", "") == entry.speaker]
+        [
+            i
+            for i, raw in enumerate(entries)
+            if _entry_field(raw, "speaker", "") == entry.speaker
+            and not (announcements and _entry_field(raw, "kind") == ANNOUNCEMENT)
+        ]
         if body.apply_to_all
         else [index]
     )

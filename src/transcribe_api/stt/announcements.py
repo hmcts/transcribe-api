@@ -22,7 +22,7 @@ import re
 from dataclasses import dataclass
 from itertools import groupby
 
-from transcribe_api.domain.models_recording import new_segment_id
+from transcribe_api.domain.models_recording import DialogueEntry, new_segment_id
 
 ANNOUNCEMENT = "announcement"
 SPEECH = "speech"
@@ -114,8 +114,18 @@ def _edited(entry) -> bool:
 
 
 def _current_text(entry) -> str:
-    corrected = _field(entry, "corrected_text")
-    return corrected if corrected is not None else _field(entry, "text", "")
+    """What a reader sees today, with a correction of either kind (DialogueEntry.effective_text)."""
+    if isinstance(entry, DialogueEntry):
+        return entry.effective_text()
+    return DialogueEntry(
+        speaker=_field(entry, "speaker", ""),
+        text=_field(entry, "text", ""),
+        start_time=_field(entry, "start_time", 0.0),
+        end_time=_field(entry, "end_time", 0.0),
+        corrected_text=_field(entry, "corrected_text"),
+        word_corrections=_field(entry, "word_corrections"),
+        words=_field(entry, "words"),
+    ).effective_text()
 
 
 def _known_phrases(entry) -> list[Phrase] | None:

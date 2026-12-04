@@ -187,6 +187,52 @@ class TestEditingAnAnnouncement:
         assert response.status_code == 422
         assert "automated announcement" in response.json()["detail"]
 
+    def test_renaming_a_speaker_everywhere_leaves_announcements_as_they_were(self, client, mocker):
+        audited = mocker.patch("transcribe_api.api.routes_recording.audited")
+        mixed = stored(
+            announcement(5.0, speaker=CLERK),
+            azure_phrase("I think we are all here now.", 12.0, CLERK),
+            announcement(20.0, speaker=CLERK),
+            azure_phrase("Good morning.", 60.0, JUDGE),
+            azure_phrase("Thank you.", 65.0, CLERK),
+        )
+        job = _serve(mocker, _job(mixed))
+        first, speech, second, judge, thanks = _entries(client, job)
+        label = speech["speaker"]
+        assert [entry["speaker"] for entry in (first, second, thanks)] == [label] * 3
+        audited.reset_mock()
+
+        response = client.patch(
+            f"/api/v1/jobs/{job.id}/segments/{speech['id']}/speaker",
+            json={"speaker": "Mr Example", "apply_to_all": True},
+        )
+
+        assert response.status_code == 200
+        assert [(entry["kind"], entry["speaker"]) for entry in response.json()["dialogue_entries"]] == [
+            ("announcement", label),
+            (None, "Mr Example"),
+            ("announcement", label),
+            (None, judge["speaker"]),
+            (None, "Mr Example"),
+        ]
+        detail = audited.return_value.__enter__.return_value.detail.update.call_args.args[0]
+        assert detail["segments_changed"] == 2
+
+    def test_switched_off_renaming_a_speaker_everywhere_covers_a_section_once_marked(self, client, mocker, switched_off):
+        [run] = stored(*waiting_room(2))
+        [speech] = stored(azure_phrase("Hello, can anyone hear me?", 40.0, VOICE))
+        job = _serve(mocker, _job([{**run, "kind": "announcement", "repeat_count": 2}, speech]))
+        marked, heard_after = _entries(client, job)
+        assert marked["speaker"] == heard_after["speaker"]
+
+        response = client.patch(
+            f"/api/v1/jobs/{job.id}/segments/{heard_after['id']}/speaker",
+            json={"speaker": "Mr Example", "apply_to_all": True},
+        )
+
+        assert response.status_code == 200
+        assert [entry["speaker"] for entry in response.json()["dialogue_entries"]] == ["Mr Example"] * 2
+
 
 class TestMarkingASection:
     def test_one_time_it_was_heard_becomes_a_speech_section(self, client, mocker):
@@ -252,6 +298,27 @@ class TestMarkingASection:
         assert (marked["kind"], marked["repeat_count"], marked["id"]) == ("announcement", 1, garbled["id"])
         assert [(line["text"], line["known"]) for line in marked["repeats"]] == [
             ("Waiting for the conference toast to join.", False)
+        ]
+
+    def test_a_word_corrected_before_the_section_is_marked_shows_as_corrected(self, client, mocker):
+        entries = stored(
+            azure_phrase("Waiting for the conference toast to join.", 5.0, VOICE),
+            azure_phrase("Good morning, this is the hearing.", 60.0, JUDGE),
+        )
+        job = _serve(mocker, _job(entries))
+        garbled = _entries(client, job)[0]
+        misheard = [word["text"] for word in garbled["words"]].index("toast")
+        corrected = client.patch(
+            f"/api/v1/jobs/{job.id}/segments/{garbled['id']}/words",
+            json={"start_word_index": misheard, "end_word_index": misheard, "corrected_text": "host"},
+        )
+        assert corrected.status_code == 200
+
+        marked = _mark(client, job, garbled["id"], kind="announcement").json()["dialogue_entries"][0]
+
+        assert (marked["kind"], marked["repeat_count"]) == ("announcement", 1)
+        assert [(line["text"], line["known"]) for line in marked["repeats"]] == [
+            ("waiting for the conference host to join", True)
         ]
 
     def test_taking_that_mark_back_leaves_the_section_as_it_was(self, client, mocker):
