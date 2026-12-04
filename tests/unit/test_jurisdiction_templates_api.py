@@ -450,6 +450,32 @@ def test_a_text_field_can_start_with_the_signed_in_judges_name(as_admin, as_et_j
     assert offered["HearingDate"] is None
 
 
+def test_a_question_can_be_shown_without_its_title(as_admin, as_et_judge):
+    """DIAAT-438: the judge still answers it; only its title is hidden on the form, and
+    on the sample form the admin fills before it goes live."""
+    template = upload(as_admin).json()
+    body = complete(template)
+    body["fields"] = [{**f, "hide_label": True} if f["tag"] == "Party1" else f for f in body["fields"]]
+    saved = as_admin.put(f"/api/admin/jurisdictions/ET/templates/{template['id']}", json=body).json()
+
+    stored = {f["tag"]: f for f in saved["fields"]}
+    assert stored["Party1"]["hide_label"] is True
+    assert "hide_label" not in stored["Reference"]  # unchanged for the previous release
+    (available,) = as_et_judge.get("/api/jurisdictions/templates").json()
+    shown = {f["tag"]: f["hide_label"] for f in available["fields"]}
+    assert shown["Party1"] is True
+    assert shown["Reference"] is False
+    sample = as_admin.get(f"/api/admin/jurisdictions/ET/templates/{template['id']}/form").json()
+    assert {f["tag"]: f["hide_label"] for f in sample["fields"]} == shown
+
+    body["fields"] = [{**f, "hide_label": False} for f in body["fields"]]
+    body["version"] = saved["version"]
+    shown_again = as_admin.put(f"/api/admin/jurisdictions/ET/templates/{template['id']}", json=body).json()
+    assert all("hide_label" not in f for f in shown_again["fields"])
+    (available,) = as_et_judge.get("/api/jurisdictions/templates").json()
+    assert not any(f["hide_label"] for f in available["fields"])
+
+
 def test_a_field_starts_only_with_what_benchnotes_knows(as_admin):
     template = upload(as_admin).json()
     body = complete(template)

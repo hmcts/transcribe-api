@@ -98,6 +98,8 @@ class TemplateFormField(BaseModel):
     options: list[TemplateOption]
     # DIAAT-340: "judge_name": the form starts with the signed-in judge's name.
     prefill: str | None = None
+    # DIAAT-438: the question is shown without its title (screen readers still read it).
+    hide_label: bool = False
 
 
 class TemplateSection(BaseModel):
@@ -145,6 +147,7 @@ def template_forms(
                     required=f.required,
                     options=options,
                     prefill=f.prefill,
+                    hide_label=f.hide_label,
                 )
             )
         sections = [
