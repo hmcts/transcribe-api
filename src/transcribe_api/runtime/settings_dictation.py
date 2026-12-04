@@ -52,6 +52,9 @@ class Settings(BaseSettings):
     # DIAAT-428: the default of the flag `multi_day_hearings` (adding a recording day to a hearing,
     # deleting one day of several, changing a day's date). Off until the web app is ready for it.
     MULTI_DAY_HEARINGS: bool = False
+    # DIAAT-458: the default of the flag `transcript_announcements` (automated announcements in a
+    # hearing transcript are recognised when it is read). Off: transcripts are returned as before.
+    TRANSCRIPT_ANNOUNCEMENTS: bool = False
     # DIAAT-373: signs the BenchNotes access token (domain/auth/app_token.py). Required
     # outside local and test (the API refuses to start without it): at least 32 characters.
     # Generate: python -c "import secrets; print(secrets.token_urlsafe(48))"
