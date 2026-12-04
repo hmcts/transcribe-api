@@ -4,6 +4,7 @@ __pycache__/
 .pytest_cache/
 .ruff_cache/
 uv.lock.bak
+# Audio a checkout may still hold from the local storage DIAAT-365 removed.
 local-audio-storage/
 .env
 
