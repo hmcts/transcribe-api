@@ -38,7 +38,7 @@ from tests.unit.jurisdiction_fixtures import (
     client_as,
     jurisdiction_route_app,
 )
-from tests.unit.template_docx import JUDGMENT, Sdt, document_text, make_template
+from tests.unit.template_docx import JUDGMENT, Sdt, content_controls, document_text, make_template
 from transcribe_api.documents.content_loader import save_document_content
 from transcribe_api.domain.assignments import add_assignment
 from transcribe_api.domain.models_dictation import (
@@ -516,6 +516,7 @@ def test_a_judge_gets_a_document_from_the_template_with_no_release(jurisdiction_
         "The claim succeeds.\n\nCosts are reserved.",
         f"© Crown copyright {document_year()}",
     ]
+    assert content_controls(document) == {}  # an ordinary document to edit (DIAAT-437)
     submission = json.loads(stored[response.json()["blob_path"]])
     (offered,) = as_et_judge.get("/api/jurisdictions/templates").json()
     assert submission["form_data"] == {
@@ -713,6 +714,7 @@ def test_a_template_is_previewed_as_a_judge_would_get_it_before_judges_see_it(as
         ),
         f"© Crown copyright {document_year()}",
     ]
+    assert content_controls(response.content) == {}
 
 
 def test_the_sample_details_form_is_the_judges_before_judges_can_choose_it(as_admin, et):

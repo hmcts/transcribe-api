@@ -33,6 +33,8 @@ fields on the Hearing Details form. No code change or release is needed.
   framework text with no framework chosen) is removed with its paragraph when every box in that paragraph is empty, so an unused
   party or panel member leaves no line behind. A legal framework box can have "when left
   empty" text instead.
+- The document has no content controls (DIAAT-437): once the boxes are filled, each is
+  taken out and its text and formatting stay, so the judge edits an ordinary document.
 
 An upload is checked before anything reads it: a size cap, a zip within limits, and no
 macros, ActiveX, embedded objects, imported chunks or external links other than
@@ -870,7 +872,8 @@ def box_paragraphs(blocks: list[ContentBlock]) -> list[BoxParagraph]:
 
 def fill_template(data: bytes, texts: dict[str, BoxContent], output_path: Path) -> Path:
     """Fill the template's boxes and save it. An empty box is removed, and its paragraph
-    too when every box in that paragraph is empty."""
+    too when every box in that paragraph is empty. The saved document has no content
+    controls (DIAAT-437): each box's text stays, as ordinary text the judge can edit."""
     doc = WordDocument(document=Document(io.BytesIO(data)))
     empty: list[Any] = []
     for sdt in _leaf_controls(doc):
@@ -907,6 +910,7 @@ def fill_template(data: bytes, texts: dict[str, BoxContent], output_path: Path) 
                 container.remove(paragraph)
         else:
             _remove(sdt)
+    doc.remove_content_controls()
     output_path.parent.mkdir(parents=True, exist_ok=True)
     doc.save(output_path)
     return output_path

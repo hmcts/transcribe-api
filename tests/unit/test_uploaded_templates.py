@@ -8,8 +8,20 @@ import re
 import zipfile
 
 import pytest
+from docx import Document
+from docx.oxml import parse_xml
 
-from tests.unit.template_docx import JUDGMENT, Sdt, document_text, header_part, make_template, replace_part, with_part
+from tests.unit.template_docx import (
+    JUDGMENT,
+    Sdt,
+    _sdt_xml,
+    content_controls,
+    document_text,
+    header_part,
+    make_template,
+    replace_part,
+    with_part,
+)
 from transcribe_api.documents import uploaded_templates as t
 
 # The file -------------------------------------------------------------------------
@@ -1076,3 +1088,116 @@ def test_the_preview_names_each_sections_box():
     texts = preview_dictated_texts(SECTION_FIELDS)
     assert list(texts) == ["Background", "Findings", "Decision"]
     assert texts["Findings"].startswith("This is where the judge's dictation for “Findings of fact” goes.")
+
+
+# No content controls in the document (DIAAT-437) -----------------------------------
+
+
+def test_the_document_has_no_boxes_left_only_their_text(tmp_path):
+    """Boxes in a line, in the header and in a table cell, one box grouping others and a
+    building block (a page number) all leave their contents and nothing else."""
+    grouped = (
+        "<w:sdt><w:sdtPr><w:alias w:val='Parties'/></w:sdtPr><w:sdtContent>"
+        f"<w:p><w:r><w:t>Between </w:t></w:r>{_sdt_xml(Sdt('Party1'))}</w:p>"
+        "</w:sdtContent></w:sdt>"
+    )
+    row = (
+        "<w:sdt><w:sdtPr><w:tag w:val='Row'/></w:sdtPr><w:sdtContent><w:tr><w:tc>"
+        f"<w:p><w:r><w:t>For: </w:t></w:r>{_sdt_xml(Sdt('Party1Rep'))}</w:p>"
+        "</w:tc></w:tr></w:sdtContent></w:sdt>"
+    )
+    page = (
+        "<w:sdt><w:sdtPr><w:docPartObj><w:docPartGallery w:val='Page Numbers (Bottom of Page)'/>"
+        "</w:docPartObj></w:sdtPr><w:sdtContent><w:p><w:fldSimple w:instr=' PAGE '>"
+        "<w:r><w:t>1</w:t></w:r></w:fldSimple></w:p></w:sdtContent></w:sdt>"
+    )
+    data = _with_body_xml(
+        grouped + _table(row) + page,
+        make_template([[Sdt("JudgmentText")]], header=["Case Number: ", Sdt("Reference")]),
+    )
+    assert content_controls(data)
+    texts = {"JudgmentText": "Granted.", "Party1": "A Smith", "Party1Rep": "Ms Counsel", "Reference": "1/2026"}
+
+    document = t.fill_template(data, texts, tmp_path / "out.docx").read_bytes()
+
+    assert content_controls(document) == {}
+    assert document_text(document) == ["Granted.", "Between A Smith", "For: Ms Counsel", "1"]
+    assert document_text(document, header_part(document)) == ["Case Number: 1/2026"]
+    assert b'w:instr=" PAGE "' in zipfile.ZipFile(io.BytesIO(document)).read("word/document.xml")
+    filled = Document(io.BytesIO(document))  # still a Word document python-docx reads
+    assert filled.tables[0].cell(0, 0).text == "For: Ms Counsel"
+
+
+def test_the_text_keeps_its_formatting_once_its_box_is_gone(tmp_path):
+    data, fields = _framework_template()
+    texts = _filled(
+        fields,
+        {"Issues": ["protection"]},
+        legal_issue_titles=FRAMEWORK_TITLES,
+        legal_framework_texts={"protection": "**Protection claims**\n\nSection 82 of the *2002 Act*."},
+    )
+    document = t.fill_template(data, texts, tmp_path / "out.docx").read_bytes()
+    assert content_controls(document) == {}
+    assert _runs(document, "Protection claims") == [("Protection claims", True, False)]
+    assert _runs(document, "Section 82 of the 2002 Act.") == [
+        ("Section 82 of the ", False, False),
+        ("2002 Act", False, True),
+        (".", False, False),
+    ]
+
+
+def test_the_style_of_a_box_paragraph_stays_with_its_text(tmp_path):
+    document = Document()
+    document.add_paragraph(style="Heading 1")._p.append(parse_xml(_sdt_xml(Sdt("Title"))))
+    document.add_paragraph()._p.append(parse_xml(_sdt_xml(Sdt("JudgmentText"))))
+    out = io.BytesIO()
+    document.save(out)
+
+    output = t.fill_template(out.getvalue(), {"Title": "Judgment", "JudgmentText": "Granted."}, tmp_path / "out.docx")
+
+    filled = Document(str(output))
+    assert [(p.text, p.style.name) for p in filled.paragraphs] == [("Judgment", "Heading 1"), ("Granted.", "Normal")]
+    assert content_controls(output.read_bytes()) == {}
+
+
+def _with_notes(data: bytes) -> bytes:
+    """``data`` with a footnote and an endnote, each holding a box."""
+    w = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+    rels = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+    for kind, note in (("footnotes", "footnote"), ("endnotes", "endnote")):
+        box = _sdt_xml(Sdt(f"{note.title()}Ref", placeholder=f"{note} text"))
+        part = (
+            f'<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:{kind} xmlns:w="{w}">'
+            f'<w:{note} w:id="1"><w:p><w:r><w:t>See </w:t></w:r>{box}</w:p></w:{note}></w:{kind}>'
+        )
+        data = with_part(data, f"word/{kind}.xml", part.encode())
+        data = replace_part(
+            data,
+            "word/_rels/document.xml.rels",
+            lambda xml, kind=kind: xml.replace(
+                b"</Relationships>",
+                f'<Relationship Id="rId{kind}" Type="{rels}/{kind}" Target="{kind}.xml"/></Relationships>'.encode(),
+            ),
+        )
+        data = replace_part(
+            data,
+            "[Content_Types].xml",
+            lambda xml, kind=kind: xml.replace(
+                b"</Types>",
+                f'<Override PartName="/word/{kind}.xml" ContentType="application/vnd.openxmlformats-officedocument'
+                f'.wordprocessingml.{kind}+xml"/></Types>'.encode(),
+            ),
+        )
+    return data
+
+
+def test_boxes_in_footnotes_and_endnotes_are_taken_out_too(tmp_path):
+    data = _with_notes(make_template([[Sdt("JudgmentText")]]))
+    assert set(content_controls(data)) == {"word/document.xml", "word/footnotes.xml", "word/endnotes.xml"}
+
+    document = t.fill_template(data, {"JudgmentText": "Granted."}, tmp_path / "out.docx").read_bytes()
+
+    assert content_controls(document) == {}
+    assert document_text(document, "word/footnotes.xml") == ["See footnote text"]
+    assert document_text(document, "word/endnotes.xml") == ["See endnote text"]
+    Document(io.BytesIO(document))  # still opens
