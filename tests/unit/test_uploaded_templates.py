@@ -1158,3 +1158,46 @@ def test_the_style_of_a_box_paragraph_stays_with_its_text(tmp_path):
     filled = Document(str(output))
     assert [(p.text, p.style.name) for p in filled.paragraphs] == [("Judgment", "Heading 1"), ("Granted.", "Normal")]
     assert content_controls(output.read_bytes()) == {}
+
+
+def _with_notes(data: bytes) -> bytes:
+    """``data`` with a footnote and an endnote, each holding a box."""
+    w = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+    rels = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+    for kind, note in (("footnotes", "footnote"), ("endnotes", "endnote")):
+        box = _sdt_xml(Sdt(f"{note.title()}Ref", placeholder=f"{note} text"))
+        part = (
+            f'<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:{kind} xmlns:w="{w}">'
+            f'<w:{note} w:id="1"><w:p><w:r><w:t>See </w:t></w:r>{box}</w:p></w:{note}></w:{kind}>'
+        )
+        data = with_part(data, f"word/{kind}.xml", part.encode())
+        data = replace_part(
+            data,
+            "word/_rels/document.xml.rels",
+            lambda xml, kind=kind: xml.replace(
+                b"</Relationships>",
+                f'<Relationship Id="rId{kind}" Type="{rels}/{kind}" Target="{kind}.xml"/></Relationships>'.encode(),
+            ),
+        )
+        data = replace_part(
+            data,
+            "[Content_Types].xml",
+            lambda xml, kind=kind: xml.replace(
+                b"</Types>",
+                f'<Override PartName="/word/{kind}.xml" ContentType="application/vnd.openxmlformats-officedocument'
+                f'.wordprocessingml.{kind}+xml"/></Types>'.encode(),
+            ),
+        )
+    return data
+
+
+def test_boxes_in_footnotes_and_endnotes_are_taken_out_too(tmp_path):
+    data = _with_notes(make_template([[Sdt("JudgmentText")]]))
+    assert set(content_controls(data)) == {"word/document.xml", "word/footnotes.xml", "word/endnotes.xml"}
+
+    document = t.fill_template(data, {"JudgmentText": "Granted."}, tmp_path / "out.docx").read_bytes()
+
+    assert content_controls(document) == {}
+    assert document_text(document, "word/footnotes.xml") == ["See footnote text"]
+    assert document_text(document, "word/endnotes.xml") == ["See endnote text"]
+    Document(io.BytesIO(document))  # still opens

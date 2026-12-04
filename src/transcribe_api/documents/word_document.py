@@ -13,9 +13,12 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from docx import Document
-from docx.oxml import OxmlElement
+from docx.opc.constants import RELATIONSHIP_TYPE as RT
+from docx.opc.part import XmlPart
+from docx.oxml import OxmlElement, parse_xml
 from docx.oxml.ns import qn
 from docx.shared import Pt, RGBColor
+from lxml import etree
 
 from transcribe_api.documents.lib.docx_style_profile import STYLE_NORMAL, resolve_style_name
 from transcribe_api.documents.models import ContentControl, ContentControlType, PopulationResult
@@ -23,6 +26,9 @@ from transcribe_api.documents.models import ContentControl, ContentControlType, 
 if TYPE_CHECKING:
     from docx.document import Document as DocxDocument
     from lxml.etree import _Element
+
+# The document's parts with text of their own besides the body, headers and footers.
+_NOTE_PARTS = frozenset({RT.FOOTNOTES, RT.ENDNOTES, RT.COMMENTS})
 
 
 @dataclass(frozen=True)
@@ -180,18 +186,34 @@ class WordDocument:
         return elements
 
     def remove_content_controls(self) -> None:
-        """Take every content control out of the body, headers and footers, leaving what
-        it holds in its place (DIAAT-437): runs in their line, paragraphs and tables in
-        theirs, rows and cells in their table, with their formatting. Inner controls go
-        first, so a control holding others leaves only their contents."""
+        """Take every content control out of the body, headers, footers, footnotes,
+        endnotes and comments, leaving what it holds in its place (DIAAT-437): runs in
+        their line, paragraphs and tables in theirs, rows and cells in their table, with
+        their formatting. Inner controls go first, so a control holding others leaves
+        only their contents."""
         for sdt in reversed(self.iter_content_control_elements()):
-            parent = sdt.getparent()
-            if parent is None:
+            self._unwrap(sdt)
+        for rel in self._document.part.rels.values():
+            if rel.is_external or rel.reltype not in _NOTE_PARTS:
                 continue
-            content = sdt.find(qn("w:sdtContent"))
-            for child in list(content) if content is not None else []:
-                sdt.addprevious(child)
-            parent.remove(sdt)
+            part = rel.target_part
+            # python-docx reads footnotes and endnotes as plain bytes, not XML.
+            root = part.element if isinstance(part, XmlPart) else parse_xml(part.blob)
+            controls = root.xpath(".//*[local-name()='sdt']")
+            for sdt in reversed(controls):
+                self._unwrap(sdt)
+            if controls and not isinstance(part, XmlPart):
+                part._blob = etree.tostring(root, xml_declaration=True, encoding="UTF-8", standalone=True)
+
+    @staticmethod
+    def _unwrap(sdt: _Element) -> None:
+        parent = sdt.getparent()
+        if parent is None:
+            return
+        content = sdt.find(qn("w:sdtContent"))
+        for child in list(content) if content is not None else []:
+            sdt.addprevious(child)
+        parent.remove(sdt)
 
     def set_content_control_text(self, sdt: _Element, value: str) -> None:
         """Fill one content control (``\\n\\n`` separates paragraphs); see _set_control_text."""
