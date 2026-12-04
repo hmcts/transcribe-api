@@ -54,25 +54,11 @@ jobs:
           set -o pipefail
           uv run --no-sync pytest tests/unit -rs --cov-branch --cov-report=xml:coverage-unit.xml | tee pytest.log
 
-      - name: Fail below 90% of lines
+      - name: Draw the coverage badge, and fail below 90% of lines
         if: ${{ !cancelled() }}
-        run: |
-          uv run --no-sync python - <<'EOF'
-          import os
-          import xml.etree.ElementTree as ET
-
-          report = ET.parse("coverage-unit.xml").getroot()
-          lines = 100 * float(report.get("line-rate"))
-          branches = 100 * float(report.get("branch-rate"))
-          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
-              summary.write(f"Unit coverage of transcribe_api: lines {lines:.2f}% (the gate is 90%), branches {branches:.2f}%\n")
-          if lines < 90:
-              raise SystemExit(f"Unit line coverage, {lines:.2f}%, is below 90%")
-          EOF
-
-      - name: Draw the coverage badge
-        if: ${{ !cancelled() }}
-        run: python3 .github/scripts/coverage_badges.py unit-coverage coverage-unit.xml badges/unit-coverage.svg
+        run: >-
+          python3 .github/scripts/coverage_badges.py --fail-below-target
+          unit-coverage coverage-unit.xml badges/unit-coverage.svg
 
       - name: Keep the unit coverage report and the badge
         if: ${{ !cancelled() }}

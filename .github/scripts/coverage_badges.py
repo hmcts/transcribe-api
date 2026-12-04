@@ -3,6 +3,10 @@
 Whole percentages, rounded down, so "90%" always means the target is met: green at
 or above it, amber below. `unit-coverage` reads coverage.py's XML report (lines),
 `mutation-score` the file `mutation_score.py combine --out` writes.
+
+With `--fail-below-target` it also fails when the badge is amber: the Postgres tests
+job's 90% gate, so the gate and the badge cannot disagree. Both use the line counts;
+the report's `line-rate` is rounded to four figures, so it reads 89.995% as 90%.
 """
 
 import argparse
@@ -35,10 +39,22 @@ def mutation_score(report: Path) -> float:
         raise ValueError("The report gives no mutation score") from error
 
 
+def unit_coverage_counts(report: Path) -> str:
+    root = ET.parse(report).getroot()
+    measured = []
+    for measure in ("lines", "branches"):
+        if valid := int(root.get(f"{measure}-valid", "0")):
+            covered = int(root.get(f"{measure}-covered", "0"))
+            hundredths = 10_000 * covered // valid
+            measured.append(f"{measure} {hundredths // 100}.{hundredths % 100:02d}% ({covered:,} of {valid:,})")
+    return ", ".join(measured)
+
+
 BADGES: dict[str, tuple[str, int, Callable[[Path], float]]] = {
     "unit-coverage": ("unit coverage", 90, unit_coverage),
     "mutation-score": ("mutation score", 70, mutation_score),
 }
+SUMMARY_DETAILS: dict[str, Callable[[Path], str]] = {"unit-coverage": unit_coverage_counts}
 
 
 # Verdana's advance widths at 11px. textLength then fits the text to its box in
@@ -89,12 +105,13 @@ def badge(kind: str, report: Path) -> Badge:
     return Badge(label, value, target, GREEN if value >= target else AMBER)
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("kind", choices=BADGES)
     parser.add_argument("report", type=Path)
     parser.add_argument("out", type=Path)
-    args = parser.parse_args()
+    parser.add_argument("--fail-below-target", action="store_true")
+    args = parser.parse_args(argv)
     try:
         drawn = badge(args.kind, args.report)
     except (OSError, ValueError, ET.ParseError) as error:
@@ -103,10 +120,15 @@ def main() -> int:
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(drawn.svg)
     line = f"{drawn.label}: {drawn.value}% (target {drawn.target}%)"
+    if counts := SUMMARY_DETAILS.get(args.kind):
+        line += f": {counts(args.report)}"
     print(line)
     if step_summary := os.environ.get("GITHUB_STEP_SUMMARY"):
         with open(step_summary, "a") as file:
             file.write(line + "\n")
+    if args.fail_below_target and drawn.value < drawn.target:
+        print(f"{drawn.label} is below {drawn.target}%", file=sys.stderr)
+        return 1
     return 0
 
 

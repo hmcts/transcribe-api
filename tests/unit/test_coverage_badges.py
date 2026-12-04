@@ -19,12 +19,25 @@ badges = _load("coverage_badges")
 mutation_score = _load("mutation_score")
 
 
-def _coverage(tmp_path: Path, covered: int, valid: int) -> Path:
+@pytest.fixture(autouse=True)
+def _no_job_summary(monkeypatch):
+    """CI sets GITHUB_STEP_SUMMARY for pytest too: these tests must not write to the job's summary."""
+    monkeypatch.delenv("GITHUB_STEP_SUMMARY", raising=False)
+
+
+def _coverage(tmp_path: Path, covered: int, valid: int, branches: tuple[int, int] = (0, 0)) -> Path:
+    """A report as coverage.py writes it, with the rate rounded to four figures."""
     report = tmp_path / "coverage-unit.xml"
+    rate = f"{covered / valid:.4g}" if valid else "1"
     report.write_text(
-        f'<?xml version="1.0" ?>\n<coverage lines-valid="{valid}" lines-covered="{covered}"></coverage>\n'
+        f'<?xml version="1.0" ?>\n<coverage lines-valid="{valid}" lines-covered="{covered}" line-rate="{rate}"'
+        f' branches-valid="{branches[1]}" branches-covered="{branches[0]}"></coverage>\n'
     )
     return report
+
+
+def _draw(tmp_path: Path, report: Path, *flags: str) -> int:
+    return badges.main([*flags, "unit-coverage", str(report), str(tmp_path / "unit-coverage.svg")])
 
 
 def _score(tmp_path: Path, score: float) -> Path:
@@ -74,6 +87,31 @@ def test_refuses_a_report_without_the_figure(tmp_path):
         badges.badge("mutation-score", empty)
     with pytest.raises(ValueError, match="measured no lines"):
         badges.badge("unit-coverage", _coverage(tmp_path, 0, 0))
+
+
+def test_fails_at_89_995_percent_of_lines_which_the_reports_rounded_line_rate_reads_as_90(tmp_path):
+    assert _draw(tmp_path, _coverage(tmp_path, 14_707, 16_342), "--fail-below-target") == 1
+    assert ">89%</text>" in (tmp_path / "unit-coverage.svg").read_text()
+
+
+def test_passes_at_exactly_90_percent_of_lines(tmp_path):
+    assert _draw(tmp_path, _coverage(tmp_path, 9_000, 10_000), "--fail-below-target") == 0
+    assert ">90%</text>" in (tmp_path / "unit-coverage.svg").read_text()
+
+
+def test_draws_an_amber_badge_without_failing_unless_asked(tmp_path):
+    assert _draw(tmp_path, _coverage(tmp_path, 14_707, 16_342)) == 0
+
+
+def test_writes_lines_and_branches_rounded_down_to_the_job_summary(tmp_path, monkeypatch):
+    summary = tmp_path / "summary.md"
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary))
+
+    _draw(tmp_path, _coverage(tmp_path, 14_707, 16_342, branches=(3_082, 3_696)))
+
+    assert summary.read_text() == (
+        "unit coverage: 89% (target 90%): lines 89.99% (14,707 of 16,342), branches 83.38% (3,082 of 3,696)\n"
+    )
 
 
 API, STT = "transcribe_api.api.x_upload__mutmut_1", "transcribe_api.stt.x_poll__mutmut_1"

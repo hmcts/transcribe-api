@@ -185,7 +185,9 @@ this history yet; moving them over needs a schema comparison and
 
 The "Postgres tests" GitHub Actions job runs `tests/unit` with Postgres and Azurite and fails when line coverage of
 `transcribe_api` is below 90% (DIAAT-409). It also measures branch coverage (`--cov-branch`, on that job's command
-only), and the gate reads the line figure. The job summary shows both, and `coverage-unit.xml` is kept with the run.
+only); the gate is on lines. The step that draws the coverage badge is the gate (`--fail-below-target`), so the two
+cannot disagree. Both use the line counts in `coverage-unit.xml`: its `line-rate` is rounded to four figures, and reads
+89.995% as 90%. The job summary shows lines and branches, and `coverage-unit.xml` is kept with the run.
 Jenkins measures the same suite without Postgres or branches, for Sonar.
 
 ### Badges
