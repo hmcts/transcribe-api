@@ -104,7 +104,7 @@ dev = [
     "testcontainers>=4.15.0",
 ]
 mutation = [
-    "mutmut==3.8.1",
+    "mutmut==3.10.0",
 ]
 
 [tool.hatch.metadata]
