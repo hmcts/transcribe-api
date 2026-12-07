@@ -97,8 +97,21 @@ The seed also gives `judge-iac` six demo recording jobs in IAC, one for each sta
 handle. Their audio goes to Azurite, so they are seeded only when that connection string is set and
 Azurite is running; otherwise the seed says so and creates the personas alone.
 
-Azure Speech reads a recording from its storage URL and cannot reach Azurite on your machine, so
-locally recordings are transcribed by the Speech stub.
+Locally, hearing recordings are transcribed by the Speech stub only. Real Azure Speech cannot transcribe a
+recording from your machine, and that is not supported:
+
+- Speech reads a recording itself, from its storage URL, and cannot reach Azurite on your machine.
+- Our Speech accounts have no keys and no public address, and may read audio only from the product's
+  storage account (HMCTS policy on Azure AI accounts; see `hmcts/transcribe-shared-infrastructure`).
+
+Real Speech transcribes recordings in the deployed environments, so a change that needs it is tried in
+AAT once it is on master, behind a feature flag if it is not ready for users. The calls we make to Speech
+are also checked on real Speech by `tests/unit/test_speech_contract.py`, when it is given an account and
+a recording that the account can read (see [Tests](#tests)).
+
+Dictation uploads are different: their audio goes to Speech inside the request, so they work locally with
+a real, key-enabled Speech account in `.env`. `run-local.sh` warns when `.env` names one while storage is
+Azurite, because recordings then fail.
 
 Background pollers do not run in the API process. Set `RUN_WORKERS=true`, or
 run `python -m transcribe_api.worker` as a separate workload.

@@ -18,13 +18,21 @@ from urllib.parse import urlsplit
 
 from transcribe_api.runtime.settings_recording import get_settings
 
-endpoint = urlsplit(get_settings().AZURE_SPEECH_ENDPOINT or "")
+settings = get_settings()
+endpoint = urlsplit(settings.AZURE_SPEECH_ENDPOINT or "")
 if endpoint.hostname in ("127.0.0.1", "localhost") and endpoint.port:
     with socket.socket() as probe:
         if probe.connect_ex(("127.0.0.1", endpoint.port)) == 0:
             print(f"run-local: port {endpoint.port} already answers, so no Speech stub is started.", file=sys.stderr)
         else:
             print(endpoint.port)
+elif endpoint.hostname not in (None, "127.0.0.1", "localhost", "::1") and settings.AZURE_STORAGE_CONNECTION_STRING:
+    print(
+        "run-local: .env points AZURE_SPEECH_ENDPOINT at an address that is not on this machine, with storage on\n"
+        "  Azurite (AZURE_STORAGE_CONNECTION_STRING). Hearing recordings will not be transcribed: Azure Speech\n"
+        "  fetches the audio itself and cannot reach Azurite. Dictation uploads are not affected (see the README).",
+        file=sys.stderr,
+    )
 ')"
 
 if [ -z "$stub_port" ]; then
