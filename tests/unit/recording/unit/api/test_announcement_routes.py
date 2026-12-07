@@ -8,6 +8,7 @@ from unittest.mock import MagicMock
 import pytest
 from fastapi.testclient import TestClient
 
+from tests.unit.jurisdiction_fixtures import IAC_JURISDICTION_ID
 from tests.unit.recording.unit.audio.announcement_helpers import (
     ANNOUNCEMENT_TEXT,
     CLERK,
@@ -154,6 +155,38 @@ class TestReadingATranscript:
 
         assert (entry["kind"], entry["repeat_count"], entry["repeats"]) == (None, None, None)
         assert len(entry["words"]) == 21
+
+
+class TestASubmissionReplayed:
+    def _replay(self, client, mocker):
+        mixed = stored(
+            announcement(5.0, speaker=CLERK),
+            azure_phrase("I think we are all here now.", 12.0, CLERK),
+        )
+        job = _serve(mocker, _job(mixed))
+        job.jurisdiction_id = IAC_JURISDICTION_ID
+        mocker.patch("transcribe_api.api.routes_recording.get_job_by_idempotency_key_for_user", return_value=job)
+        response = client.post(
+            "/api/v1/jobs",
+            json={
+                "audio_url": "https://storage.example.com/audio.wav?sig=token",
+                "idempotency_key": "made-up-key",
+                "metadata": {"transcription_id": "t-1", "user_id": "u-1"},
+            },
+        )
+        assert response.status_code == 201
+        return job, response.json()["dialogue_entries"]
+
+    def test_the_finished_transcript_comes_back_as_a_read_gives_it(self, client, mocker):
+        job, replayed = self._replay(client, mocker)
+
+        assert [section["kind"] for section in replayed] == ["announcement", None]
+        assert [section["id"] for section in replayed] == [section["id"] for section in _entries(client, job)]
+
+    def test_switched_off_it_comes_back_as_it_always_did(self, client, mocker, switched_off):
+        _, replayed = self._replay(client, mocker)
+
+        assert [section["kind"] for section in replayed] == [None]
 
 
 class TestEditingAnAnnouncement:

@@ -1134,12 +1134,14 @@ async def submit_job(
     session: Session = Depends(get_session),
     current_user: AuthenticatedUser = Depends(require_permission("recording.upload")),
     jurisdiction: ActiveJurisdiction = Depends(_recording_jurisdiction),
+    announcements: bool = Depends(_announcements_on),
 ) -> JobResponse:
     # DIAAT-286: "did X submit Y". An idempotent replay is recorded too (detail.replayed).
     with audited("job.submit", current_user.id) as audit:
         job = await _submit_job(body, session, current_user, jurisdiction, audit)
         audit.object_id = job.id
-    return _to_response(job, announcements=False)
+    # A replay can return a job that has its transcript already.
+    return _to_response(job, announcements=announcements)
 
 
 def _replay(
