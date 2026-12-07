@@ -203,7 +203,6 @@ class DialogueEntry(SQLModel):
     # person has said that a section taken for one is speech. None: not marked, so the rule still
     # looks at it on every read, and a wording added later applies to transcripts already stored.
     kind: str | None = None
-    # How many times an announcement section's message was heard.
     repeat_count: int | None = None
 
     def has_corrections(self) -> bool:

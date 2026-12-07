@@ -25,7 +25,6 @@ class FlagsResponse(BaseModel):
     max_recording_seconds: int
     # DIAAT-428: whether a hearing can have recordings of several days.
     multi_day_hearings: bool
-    # DIAAT-458: whether automated announcements in a transcript are recognised.
     transcript_announcements: bool
 
 

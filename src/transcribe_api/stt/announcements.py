@@ -52,8 +52,6 @@ def repeats(text: str) -> int:
 
 @dataclass(frozen=True)
 class Phrase:
-    """One recognised phrase of a section: its text and where its words are in the section's."""
-
     text: str
     start_time: float
     end_time: float
@@ -114,7 +112,6 @@ def _edited(entry) -> bool:
 
 
 def _current_text(entry) -> str:
-    """What a reader sees today, with a correction of either kind (DialogueEntry.effective_text)."""
     if isinstance(entry, DialogueEntry):
         return entry.effective_text()
     return DialogueEntry(
@@ -258,7 +255,6 @@ def classify(entries: list) -> list:
 
 
 def as_announcement(entry) -> dict:
-    """``entry`` marked as an announcement by a person."""
     stored = _as_dict(entry)
     return {**stored, "kind": ANNOUNCEMENT, "repeat_count": _times_heard(stored)}
 
