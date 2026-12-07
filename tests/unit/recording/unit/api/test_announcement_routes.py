@@ -156,6 +156,26 @@ class TestReadingATranscript:
         assert (entry["kind"], entry["repeat_count"], entry["repeats"]) == (None, None, None)
         assert len(entry["words"]) == 21
 
+    def test_switched_off_after_an_edit_made_while_on_a_divided_section_stays_divided(self, client, mocker):
+        [mixed] = stored(
+            announcement(5.0, speaker=CLERK),
+            azure_phrase("I think we are all here now.", 12.0, CLERK),
+        )
+        job = _serve(mocker, _job([mixed]))
+        run, speech = _entries(client, job)
+        renamed = client.patch(
+            f"/api/v1/jobs/{job.id}/segments/{speech['id']}/speaker",
+            json={"speaker": "Mr Example", "apply_to_all": True},
+        )
+        assert renamed.status_code == 200
+        client.app.dependency_overrides[_announcements_on] = lambda: False
+
+        once_marked, spoken = _entries(client, job)
+
+        assert (once_marked["kind"], once_marked["text"]) == (None, ANNOUNCEMENT_TEXT)
+        assert (once_marked["speaker"], spoken["speaker"]) == (run["speaker"], "Mr Example")
+        assert once_marked["words"] + spoken["words"] == mixed["words"]
+
 
 class TestASubmissionReplayed:
     def _replay(self, client, mocker):
@@ -411,11 +431,16 @@ class TestMarkingASection:
         run = _entries(client, job)[0]
         audited.reset_mock()
 
-        _mark(client, job, run["id"], kind="speech", phrase_index=1)
+        sections = _mark(client, job, run["id"], kind="speech", phrase_index=1).json()["dialogue_entries"][:3]
 
         assert audited.call_args.args[0] == "transcript.edit"
         detail = audited.return_value.__enter__.return_value.detail.update.call_args.args[0]
-        assert detail == {"kind": "mark_speech", "segment": run["id"]}
+        assert detail == {
+            "kind": "mark_speech",
+            "segment": run["id"],
+            "phrase_index": 1,
+            "segments": [section["id"] for section in sections],
+        }
 
     @pytest.mark.parametrize(
         ("target", "body", "reason"),
@@ -435,6 +460,16 @@ class TestMarkingASection:
         assert response.status_code == 422
         assert reason in response.json()["detail"]
 
+    def test_any_other_error_in_dividing_a_section_is_not_passed_on_as_a_refusal(self, client, mocker):
+        job = _serve(mocker, _job(_hearing()))
+        run = _entries(client, job)[0]
+        mocker.patch(
+            "transcribe_api.api.routes_recording.as_speech", side_effect=ValueError(f"invalid: {ANNOUNCEMENT_TEXT}")
+        )
+
+        with pytest.raises(ValueError, match="invalid"):
+            _mark(client, job, run["id"], kind="speech", phrase_index=1)
+
     @pytest.mark.parametrize("body", [{}, {"kind": "noise"}, {"kind": "speech", "phrase_index": -1}])
     def test_a_malformed_request_is_refused(self, client, mocker, body):
         job = _serve(mocker, _job(_hearing()))
@@ -450,9 +485,14 @@ class TestMarkingASection:
 
         assert response.status_code == 403
 
-    def test_another_users_recording_is_not_found(self, client, mocker):
+    @pytest.mark.parametrize("on", [True, False], ids=["switched_on", "switched_off"])
+    def test_another_users_recording_is_not_found_and_the_attempt_is_recorded(self, client, mocker, on):
         job = _job(_hearing())
         run = _entries(client, _serve(mocker, job))[0]
         job.user_id = uuid.uuid4()
+        client.app.dependency_overrides[_announcements_on] = lambda: on
+        write_audit = mocker.patch("transcribe_api.api.routes_recording.write_audit")
 
         assert _mark(client, job, run["id"], kind="speech").status_code == 404
+        [record] = [call.args[0] for call in write_audit.call_args_list]
+        assert (record.outcome, record.object_id, record.detail) == ("denied", job.id, {"reason": "not_owner"})

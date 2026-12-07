@@ -29,7 +29,10 @@ with no row has its default, which comes from configuration. The flags:
     conferencing platform repeats while people wait) are recognised when the transcript is read
     (stt/announcements.py): such a section is marked and left out of the accuracy figures, and
     PATCH /api/v1/jobs/{id}/segments/{segment}/kind marks a section either way. Off, a transcript
-    is returned as it always was, whatever marks it holds. Default: ``TRANSCRIPT_ANNOUNCEMENTS`` (false).
+    is returned as it always was, whatever marks it holds, except where it was edited while the
+    flag was on: a section divided round an announcement stays divided (no words are lost), and
+    an announcement keeps the speaker name it had if that speaker was renamed throughout.
+    Default: ``TRANSCRIPT_ANNOUNCEMENTS`` (false).
 
 A flag is read with a short in-process cache (``CACHE_TTL_SECONDS``, 5 s): the permission check
 reads ``dictation_enabled`` on every dictation request, and that is one database read per five

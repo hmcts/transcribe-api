@@ -158,9 +158,15 @@ def heard(entry) -> list[Phrase]:
             )
         ]
     found[0] = replace(found[0], start_time=min(found[0].start_time, start))
-    last = max(range(len(found)), key=lambda position: found[position].end_time)
+    last = _last_to_end(found)
     found[last] = replace(found[last], end_time=max(found[last].end_time, end))
     return found
+
+
+def _last_to_end(found: list[Phrase]) -> int:
+    """The position of the phrase that ends last; of two that end together, the later, so that the
+    parts of a divided section end in order."""
+    return max(range(len(found)), key=lambda position: (found[position].end_time, position))
 
 
 def _times_heard(entry) -> int:
@@ -191,19 +197,21 @@ def _confidence(run: list[Phrase]) -> float | None:
     return sum(confidence * count for confidence, count in scored) / weight if weight else None
 
 
-def _section(entry: dict, found: list[Phrase], first: int, last: int, kind: str | None) -> dict:
-    """The phrases ``first`` to ``last`` (inclusive) of ``entry`` as a section of their own, without an id."""
+def _section(entry: dict, found: list[Phrase], first: int, last: int, kind: str | None, last_to_end: int) -> dict:
+    """The phrases ``first`` to ``last`` (inclusive) of ``entry`` as a section of their own, without an id.
+
+    ``last_to_end`` is ``_last_to_end(found)``, worked out once for all the parts.
+    """
     run = found[first : last + 1]
     offset = run[0].first_word
     # Phrases can overlap, so a part ends with its latest phrase, which need not be its last; the
-    # part that holds the latest of them all ends where the section does.
+    # part that holds the one that ends last of them all ends where the section does.
     latest = max(phrase.end_time for phrase in run)
-    ends_the_section = latest == max(phrase.end_time for phrase in found)
     section = {
         **{key: value for key, value in entry.items() if key not in ("id", "kind", "repeat_count")},
         "text": " ".join(phrase.text.strip() for phrase in run),
         "start_time": entry["start_time"] if first == 0 else run[0].start_time,
-        "end_time": max(entry["end_time"], latest) if ends_the_section else latest,
+        "end_time": max(entry["end_time"], latest) if first <= last_to_end <= last else latest,
         "confidence": _confidence(run),
         "words": entry["words"][offset : run[-1].last_word + 1],
         "alternatives": [
@@ -235,12 +243,13 @@ def _classified(entry) -> list:
     if all(counts):
         return [{**_as_dict(entry), "kind": ANNOUNCEMENT, "repeat_count": sum(counts)}]
     stored = _as_dict(entry)
+    last_to_end = _last_to_end(found)
     sections = []
     position = 0
     for is_announcement, run in groupby(counts, key=bool):
         length = len(list(run))
         kind = ANNOUNCEMENT if is_announcement else None
-        sections.append(_section(stored, found, position, position + length - 1, kind))
+        sections.append(_section(stored, found, position, position + length - 1, kind, last_to_end))
         position += length
     return sections
 
@@ -259,12 +268,16 @@ def as_announcement(entry) -> dict:
     return {**stored, "kind": ANNOUNCEMENT, "repeat_count": _times_heard(stored)}
 
 
+class NoSuchPhraseError(ValueError):
+    """Raised by ``as_speech`` alone, so that a caller can refuse it without catching every ValueError."""
+
+
 def as_speech(entry, phrase_index: int | None = None) -> list[dict]:
     """An announcement section marked as speech by a person: all of it, or one time it was heard.
 
     ``phrase_index`` is a position in ``heard(entry)``. That phrase becomes a speech section between
     what was heard before it and after it, which stay announcements; the first of them keeps the
-    section's id. Raises ValueError if there is no such phrase.
+    section's id. Raises NoSuchPhraseError if there is no such phrase.
 
     The speech is marked as such only where the rule would otherwise take it for an announcement
     again: a passage a person had marked goes back to being an ordinary section.
@@ -272,16 +285,17 @@ def as_speech(entry, phrase_index: int | None = None) -> list[dict]:
     stored = _as_dict(entry)
     lines = heard(stored)
     if phrase_index is not None and not 0 <= phrase_index < len(lines):
-        raise ValueError("No such phrase in this section")
+        raise NoSuchPhraseError("No such phrase in this section")
     if phrase_index is None or len(lines) == 1:
         kind = SPEECH if _taken_for_an_announcement(stored) else None
         return [{**stored, "kind": kind, "repeat_count": None}]
+    last_to_end = _last_to_end(lines)
     sections = []
     if phrase_index > 0:
-        sections.append(_section(stored, lines, 0, phrase_index - 1, ANNOUNCEMENT))
-    sections.append(_section(stored, lines, phrase_index, phrase_index, SPEECH))
+        sections.append(_section(stored, lines, 0, phrase_index - 1, ANNOUNCEMENT, last_to_end))
+    sections.append(_section(stored, lines, phrase_index, phrase_index, SPEECH, last_to_end))
     if phrase_index < len(lines) - 1:
-        sections.append(_section(stored, lines, phrase_index + 1, len(lines) - 1, ANNOUNCEMENT))
+        sections.append(_section(stored, lines, phrase_index + 1, len(lines) - 1, ANNOUNCEMENT, last_to_end))
     return [
         {**section, "id": stored.get("id") if position == 0 else new_segment_id()}
         for position, section in enumerate(sections)

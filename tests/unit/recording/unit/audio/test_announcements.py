@@ -22,6 +22,7 @@ from transcribe_api.stt.accuracy import compute_accuracy
 from transcribe_api.stt.announcements import (
     ANNOUNCEMENT,
     SPEECH,
+    NoSuchPhraseError,
     as_announcement,
     as_speech,
     classify,
@@ -154,6 +155,16 @@ class TestClassify:
         assert outlasting["end_time"] == talked_over["end_time"] == pytest.approx(14.4)
         assert (within["start_time"], within["end_time"]) == (pytest.approx(11.0), pytest.approx(13.8))
 
+    def test_when_two_parts_end_together_only_the_later_one_ends_where_the_section_does(self):
+        """The announcement's words end with the speech's, and its phrase is wider than its words."""
+        talked_over = {**announcement(11.6, speaker=CLERK), "durationInTicks": 4 * 10_000_000}
+        [section] = stored(azure_phrase("I think we are all here now and ready to begin.", 10.0, CLERK), talked_over)
+
+        speech, run = classify([section])
+
+        assert speech["end_time"] == pytest.approx(14.4)
+        assert run["end_time"] == section["end_time"] == pytest.approx(15.6)
+
     def test_an_announcement_joined_to_an_unfinished_sentence_comes_apart(self):
         """The grouping joins a short phrase to one that has not ended its sentence."""
         entries = stored(
@@ -273,10 +284,21 @@ class TestMarkingByHand:
         assert (speech["kind"], speech["id"], speech["text"]) == (SPEECH, "seg_original", run["text"])
         assert speech["repeat_count"] is None
 
+    def test_of_two_times_heard_that_end_together_the_later_ends_where_the_section_does(self):
+        times = waiting_room(3)
+        times[2] = {**announcement(20.0), "durationInTicks": 4 * 10_000_000}
+        [run] = classify(stored(*times))
+
+        _before, speech, after = as_speech(run, 1)
+
+        assert [line.end_time for line in heard(run)] == pytest.approx([7.8, 22.8, 24.0])
+        assert speech["end_time"] == pytest.approx(22.8)
+        assert after["end_time"] == run["end_time"] == pytest.approx(24.0)
+
     def test_there_is_no_such_phrase(self):
         [run] = classify(stored(*waiting_room(3)))
 
-        with pytest.raises(ValueError):
+        with pytest.raises(NoSuchPhraseError):
             as_speech(run, 3)
 
     def test_a_passage_the_rule_does_not_recognise_is_marked_and_shown_as_a_whole(self):

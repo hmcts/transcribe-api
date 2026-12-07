@@ -118,7 +118,15 @@ from transcribe_api.runtime.telemetry import (
 )
 from transcribe_api.runtime.version import APP_VERSION
 from transcribe_api.stt.accuracy import DEFAULT_CONFIDENCE_THRESHOLD, compute_accuracy
-from transcribe_api.stt.announcements import ANNOUNCEMENT, SPEECH, as_announcement, as_speech, classify, heard
+from transcribe_api.stt.announcements import (
+    ANNOUNCEMENT,
+    SPEECH,
+    NoSuchPhraseError,
+    as_announcement,
+    as_speech,
+    classify,
+    heard,
+)
 from transcribe_api.stt.audio_storage import (
     AUDIO_EXTENSIONS,
     get_audio_storage,
@@ -1653,12 +1661,16 @@ def _load_entry_for_correction(
     An announcement section (DIAAT-458) is refused unless the caller is ``marking`` it as speech.
     Switched off, a section stored with that mark is returned without it: it is shown and changed as
     an ordinary section, and a caller that saves the entry (a correction, an acceptance, a rollback)
-    saves it unmarked, so that switching back on does not put a person's work out of sight.
+    saves it unmarked, so that switching back on does not put a person's work out of sight. Marking
+    is then refused (403), after the access check, so that a mark on someone else's job is still
+    recorded as an ownership violation.
     """
     job = get_job_by_id(session, job_id)
     if not job:
         raise HTTPException(status_code=404, detail="Job not found")
     _check_job_access(job, current_user, "transcript", "write")
+    if marking and not announcements:
+        raise HTTPException(status_code=403, detail="Automated announcements are not switched on")
     if job.status != JobStatus.SUCCEEDED or not job.dialogue_entries:
         raise HTTPException(status_code=422, detail="Job has no transcript to correct")
 
@@ -2103,8 +2115,6 @@ async def set_segment_kind(
     an announcement covers a message the rule missed. Nothing is removed either way, and like a
     speaker name it is not a text correction, so it is not in correction_history.
     """
-    if not announcements:
-        raise HTTPException(status_code=403, detail="Automated announcements are not switched on")
     job, index, entry = _load_entry_for_correction(
         session, job_id, segment, current_user, announcements=announcements, marking=True
     )
@@ -2121,12 +2131,19 @@ async def set_segment_kind(
     else:
         try:
             replacement = as_speech(entries[index], body.phrase_index)
-        except ValueError as exc:
-            raise HTTPException(status_code=422, detail=str(exc)) from None
+        except NoSuchPhraseError:
+            raise HTTPException(status_code=422, detail="No such phrase in this section") from None
     entries[index : index + 1] = replacement
 
     with audited("transcript.edit", current_user.id, job.id) as audit:
-        audit.detail.update({"kind": f"mark_{body.kind}", "segment": segment})
+        audit.detail.update(
+            {
+                "kind": f"mark_{body.kind}",
+                "segment": segment,
+                "phrase_index": body.phrase_index,
+                "segments": [section["id"] for section in replacement],
+            }
+        )
         _save_entries(session, job, entries)
     return _to_response(job, announcements=announcements)
 
