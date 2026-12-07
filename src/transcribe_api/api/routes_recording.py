@@ -10,6 +10,7 @@ import tempfile
 from collections import Counter
 from collections.abc import AsyncGenerator
 from contextlib import aclosing, nullcontext
+from dataclasses import asdict
 from datetime import UTC, date, datetime
 from pathlib import Path, PurePosixPath
 from typing import Annotated, Literal
@@ -57,6 +58,7 @@ from transcribe_api.domain.auth.context import context_of
 from transcribe_api.domain.auth.dependencies_recording import get_active_jurisdiction, require_permission
 from transcribe_api.domain.hearings import (
     HearingRecord,
+    date_named_in,
     day_count,
     day_date,
     days_of,
@@ -66,6 +68,8 @@ from transcribe_api.domain.hearings import (
     hearing_status,
     list_hearings_paginated,
     new_hearing,
+    places_of,
+    recording_name,
     store_unstored_hearing,
     today_in_london,
     touch_hearing,
@@ -477,6 +481,9 @@ class JobSummaryResponse(BaseModel):
     hearing_id: UUID | None = None
     hearing_date: date | None = None
     progress: JobProgressResponse | None = None
+    # DIAAT-459: null unless the file is named as HMCTS's recorders name one; UTC, and the file index from 0.
+    recording_started_at: str | None = None
+    recording_file_index: int | None = None
 
 
 class JobResponse(JobSummaryResponse):
@@ -759,6 +766,14 @@ def _to_response(
     )
 
 
+def _name_fields(job: SpeechBatchJob) -> dict[str, object]:
+    named = recording_name(job)
+    return {
+        "recording_started_at": _iso(named.started_at) if named else None,
+        "recording_file_index": named.file_index if named else None,
+    }
+
+
 def _to_summary(job: SpeechBatchJob, *, parts: dict[UUID, PartCounts] | None = None) -> JobSummaryResponse:
     return JobSummaryResponse(
         job_id=job.id,
@@ -774,6 +789,7 @@ def _to_summary(job: SpeechBatchJob, *, parts: dict[UUID, PartCounts] | None = N
         hearing_id=hearing_of(job),
         hearing_date=day_date(job),
         progress=_progress(job, parts),
+        **_name_fields(job),
     )
 
 
@@ -1252,7 +1268,8 @@ async def _submit_job(
     else:
         touch_hearing(session, hearing_id)
     audit.detail["hearing_id"] = str(hearing_id)
-    day = {"job_id": job_id, "hearing_id": hearing_id, "hearing_date": body.hearing_date or today_in_london()}
+    hearing_date = body.hearing_date or date_named_in(body.metadata) or today_in_london()
+    day = {"job_id": job_id, "hearing_id": hearing_id, "hearing_date": hearing_date}
     added = audited("hearing.add_recording", current_user.id, hearing_id, "hearing") if adding_to else nullcontext(None)
     with added as added_audit:
         job = await _create_job(body, session, current_user, jurisdiction, audit, source_blob, day)
@@ -2510,7 +2527,15 @@ async def _delete_job(session: Session, job: SpeechBatchJob) -> None:
 # ---------------------------------------------------------------------------
 
 
-class HearingDaySummaryResponse(BaseModel):
+class _DayPlaceFields(BaseModel):
+    # DIAAT-459: the number of the day's date among the hearing's dates, and its number among that date's
+    # recordings. day_number stays the day's place among all the hearing's recordings.
+    hearing_day_number: int
+    recording_number: int
+    recordings_on_day: int
+
+
+class HearingDaySummaryResponse(_DayPlaceFields):
     job_id: UUID
     day_number: int
     hearing_date: date
@@ -2524,6 +2549,8 @@ class HearingDaySummaryResponse(BaseModel):
     model_display_name: str | None = None
     error_message: str | None = None
     progress: JobProgressResponse | None = None
+    recording_started_at: str | None = None
+    recording_file_index: int | None = None
 
 
 class _HearingFields(BaseModel):
@@ -2550,7 +2577,7 @@ class ListHearingsResponse(BaseModel):
     offset: int
 
 
-class HearingDayResponse(JobResponse):
+class HearingDayResponse(JobResponse, _DayPlaceFields):
     day_number: int
 
 
@@ -2585,6 +2612,7 @@ def _hearing_fields(hearing: HearingRecord, days: list[SpeechBatchJob]) -> dict[
 def _hearing_summary(
     hearing: HearingRecord, days: list[SpeechBatchJob], parts: dict[UUID, PartCounts]
 ) -> HearingSummaryResponse:
+    days_with_places = zip(days, places_of(days), strict=True)
     return HearingSummaryResponse(
         **_hearing_fields(hearing, days),
         days=[
@@ -2601,8 +2629,10 @@ def _hearing_summary(
                 model_display_name=day.model_display_name,
                 error_message=day.error_message,
                 progress=_progress(day, parts),
+                **_name_fields(day),
+                **asdict(place),
             )
-            for number, day in enumerate(days, start=1)
+            for number, (day, place) in enumerate(days_with_places, start=1)
         ],
     )
 
@@ -2674,8 +2704,9 @@ async def get_hearing(
                     )
                 ),
                 day_number=number,
+                **asdict(place),
             )
-            for number, each in enumerate(days, start=1)
+            for number, (each, place) in enumerate(zip(days, places_of(days), strict=True), start=1)
         ]
         shown = [str(r.job_id) for r in responses if r.dialogue_entries is not None]
         if shown:

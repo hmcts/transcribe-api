@@ -220,3 +220,81 @@ def test_a_job_from_before_hearings_is_stored_as_its_hearing_once_on_postgres(fr
         session.refresh(job)
         assert stored.stored and stored.metadata == {"case_reference": "PA/1"}
         assert (job.hearing_id, job.hearing_date) == (job.id, date(2026, 7, 2))
+
+
+# DIAAT-459: what a recording's file name says. Made-up names only.
+
+
+def _named(started: str, file_index: int = 0) -> dict:
+    return {"audio_file_name": f"ABC1-000-1234567-2024_{started}-UTC_{file_index}.mp4"}
+
+
+def test_the_recordings_of_one_date_are_in_the_order_their_names_say_they_started(engine):
+    hearing_id = _hearing(engine)
+    on = date(2026, 12, 1)
+    afternoon = _day(engine, hearing_id, day=on, created=T0, metadata_=_named("2026-12-01-14.05.30.000"))
+    second_file = _day(
+        engine, hearing_id, day=on, created=T0 + timedelta(hours=1), metadata_=_named("2026-12-01-10.02.11.000", 1)
+    )
+    first_file = _day(
+        engine, hearing_id, day=on, created=T0 + timedelta(hours=2), metadata_=_named("2026-12-01-10.02.11.000", 0)
+    )
+    unnamed = _day(
+        engine,
+        hearing_id,
+        day=on,
+        created=datetime(2026, 12, 1, 12, 0, tzinfo=UTC),
+        metadata_={"audio_file_name": "a.mp3"},
+    )
+    next_day = _day(
+        engine,
+        hearing_id,
+        day=date(2026, 12, 2),
+        created=T0 - timedelta(days=9),
+        metadata_=_named("2026-12-02-09.00.00.000"),
+    )
+
+    with Session(engine) as session:
+        days = hearings.days_of(session, hearing_id)
+
+    assert [d.id for d in days] == [first_file.id, second_file.id, unnamed.id, afternoon.id, next_day.id]
+
+
+def test_the_date_a_day_was_given_comes_before_what_its_name_says(engine):
+    hearing_id = _hearing(engine)
+    given_later = _day(engine, hearing_id, day=date(2026, 12, 2), metadata_=_named("2026-12-01-09.00.00.000"))
+    given_earlier = _day(engine, hearing_id, day=date(2026, 12, 1), metadata_=_named("2026-12-02-09.00.00.000"))
+    with Session(engine) as session:
+        assert [d.id for d in hearings.days_of(session, hearing_id)] == [given_earlier.id, given_later.id]
+
+
+def test_each_day_has_its_dates_place_in_the_hearing_and_its_place_among_that_dates_recordings():
+    def job(on: date, hour: int) -> SpeechBatchJob:
+        return SpeechBatchJob(
+            audio_url="https://x/a.wav", hearing_date=on, created_datetime=datetime(2026, 12, 9, hour, tzinfo=UTC)
+        )
+
+    days = hearings.order_days(
+        [job(date(2026, 12, 4), 11), job(date(2026, 12, 1), 10), job(date(2026, 12, 2), 9), job(date(2026, 12, 1), 9)]
+        + [job(date(2026, 12, 4), 9), job(date(2026, 12, 4), 10)]
+    )
+
+    places = [(p.hearing_day_number, p.recording_number, p.recordings_on_day) for p in hearings.places_of(days)]
+    assert places == [(1, 1, 2), (1, 2, 2), (2, 1, 1), (3, 1, 3), (3, 2, 3), (3, 3, 3)]
+    assert hearings.places_of([]) == []
+
+
+@pytest.mark.parametrize(
+    ("metadata", "expected"),
+    [
+        (_named("2026-12-01-14.05.30.000"), date(2026, 12, 1)),
+        (_named("2026-07-01-23.30.00.000"), date(2026, 7, 2)),  # 00:30 on 2 July in London (BST)
+        ({"audio_file_name": "a.mp3"}, None),
+        ({"audio_file_name": "ABC1_0001-01-01-00.00.00.000-UTC_0.mp4"}, None),
+        ({"audio_file_name": None}, None),
+        ({}, None),
+        (None, None),
+    ],
+)
+def test_a_new_recording_can_be_dated_as_its_name_says_in_london(metadata, expected):
+    assert hearings.date_named_in(metadata) == expected
