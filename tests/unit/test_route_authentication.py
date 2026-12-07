@@ -16,10 +16,8 @@ from tests.unit.test_permission_matrix import Route, routes_of
 from transcribe_api.domain.auth import dependencies_dictation, dependencies_recording
 from transcribe_api.domain.auth.token_auth import get_token_auth_user
 
-# No BenchNotes token: health, version, the sign-in itself (which authenticates by the Entra token
-# or, locally, a persona), and local audio, which Azure Speech fetches without our token (a signed,
-# expiring URL: tests/unit/recording/unit/api/test_routes.py::TestLocalAudio; 404 unless
-# AUDIO_STORAGE_BACKEND=local). The OpenAPI document is not an API route.
+# No BenchNotes token: health, version and the sign-in itself (which authenticates by the Entra token
+# or, locally, a persona). The OpenAPI document is not an API route.
 OPEN = {
     ("GET", "/health"),
     ("GET", "/api/health"),
@@ -28,7 +26,6 @@ OPEN = {
     ("POST", "/api/auth/session"),
     ("GET", "/api/v1/health"),
     ("GET", "/api/v1/version"),
-    ("GET", "/api/v1/local-audio/{blob_name}"),
 }
 # Authenticated with a user's BenchNotes token but needing no context (any signed-in user).
 NO_CONTEXT = {

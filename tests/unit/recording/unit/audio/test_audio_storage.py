@@ -15,10 +15,9 @@ from azure.storage.blob.aio import BlobServiceClient
 
 from transcribe_api.runtime import blob_recording, settings_recording
 from transcribe_api.runtime.blob_recording import AsyncAzureBlobManager
-from transcribe_api.stt import audio_storage, local_storage
+from transcribe_api.stt import audio_storage
 from transcribe_api.stt.audio_storage import (
     AzureAudioStorage,
-    LocalAudioStorage,
     StorageError,
     source_blob_name,
     source_extension,
@@ -275,45 +274,29 @@ def test_the_original_is_named_by_user_upload_and_extension():
     assert source_extension("incoming/u/noextension") == ""
 
 
-@pytest.fixture
-def local(tmp_path, monkeypatch):
-    monkeypatch.setenv("LOCAL_AUDIO_STORAGE_DIR", str(tmp_path / "audio"))
-    monkeypatch.setenv("LOCAL_AUDIO_BASE_URL", "http://api.test")
-    monkeypatch.setenv("AUDIO_STORAGE_BACKEND", "local")
-    settings_recording.get_settings.cache_clear()
-    return LocalAudioStorage()
-
-
 @pytest.mark.parametrize("extension", sorted(audio_storage.AUDIO_EXTENSIONS))
-async def test_the_local_storage_finds_an_original_whatever_its_extension(local, extension):
+async def test_an_original_is_found_whatever_its_extension(memory_blob_storage, extension):
     user, upload = uuid4(), uuid4()
-    assert await local.find_source(user, upload) is None
-    local_storage.save(b"x", source_blob_name(user, upload, extension))
-    assert await local.find_source(user, upload) == source_blob_name(user, upload, extension)
-    assert await local.find_source(uuid4(), upload) is None  # another user's upload id is not found
+    storage = AzureAudioStorage()
+    assert await storage.find_source(user, upload) is None
+    memory_blob_storage.put(source_blob_name(user, upload, extension), b"x")
+    assert await storage.find_source(user, upload) == source_blob_name(user, upload, extension)
+    assert await storage.find_source(uuid4(), upload) is None  # another user's upload id is not found
 
 
-async def test_the_local_storage_round_trips_a_file_and_forgives_a_missing_delete(local, tmp_path):
+async def test_the_storage_round_trips_a_file_and_forgives_a_missing_delete(memory_blob_storage, tmp_path):
+    storage = AzureAudioStorage()
     source = tmp_path / "in.bin"
     source.write_bytes(b"audio")
-    assert await local.upload(source, "uploads/u/x.wav", concurrency=8) is True
+    assert await storage.upload(source, "uploads/u/x.wav", concurrency=8) is True
     target = tmp_path / "out.bin"
-    await local.download("uploads/u/x.wav", target)
+    await storage.download("uploads/u/x.wav", target)
     assert target.read_bytes() == b"audio"
-    await local.delete("uploads/u/x.wav")
-    await local.delete("uploads/u/x.wav")  # already gone: not an error
+    await storage.delete("uploads/u/x.wav")
+    await storage.delete("uploads/u/x.wav")  # already gone: not an error
     with pytest.raises(FileNotFoundError):
-        await local.download("uploads/u/x.wav", target)
-    assert (await local.url("uploads/u/x.wav")).startswith(
-        "http://api.test/api/v1/local-audio/uploads/u/x.wav?expires="
-    )
-
-
-async def test_the_storage_follows_the_setting(local, monkeypatch):
-    assert isinstance(audio_storage.get_audio_storage(), LocalAudioStorage)
-    monkeypatch.setenv("AUDIO_STORAGE_BACKEND", "azure")
-    settings_recording.get_settings.cache_clear()
-    assert isinstance(audio_storage.get_audio_storage(), AzureAudioStorage)
+        await storage.download("uploads/u/x.wav", target)
+    assert await storage.url("uploads/u/x.wav") == AsyncAzureBlobManager().build_blob_url("uploads/u/x.wav")
 
 
 async def test_azure_storage_reports_a_failed_download_as_a_storage_error_and_a_missing_blob_as_not_found(

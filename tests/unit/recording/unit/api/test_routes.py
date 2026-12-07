@@ -2,7 +2,6 @@
 
 import asyncio
 import sys
-import time
 import uuid
 from contextlib import contextmanager
 from unittest.mock import MagicMock
@@ -322,136 +321,6 @@ class TestUploadAudio:
         assert response.status_code in (401, 422)
 
 
-class TestUploadAudioLocalBackend:
-    @pytest.fixture(autouse=True)
-    def local_backend(self, tmp_path, monkeypatch):
-        from transcribe_api.runtime.settings_recording import get_settings
-
-        monkeypatch.setenv("AUDIO_STORAGE_BACKEND", "local")
-        monkeypatch.setenv("LOCAL_AUDIO_STORAGE_DIR", str(tmp_path))
-        monkeypatch.setenv("LOCAL_AUDIO_BASE_URL", "https://abc123.ngrok-free.app")
-        get_settings.cache_clear()
-        yield
-        get_settings.cache_clear()
-
-    def test_stores_locally_and_returns_tunnel_url(self, client, as_current_user, mocker):
-        _patch_normalize(mocker, b"WAVDATA")
-        response = client.post(
-            "/api/v1/uploads",
-            files={"file": ("hearing.mp3", _MP3, "audio/mpeg")},
-        )
-        assert response.status_code == 201
-        body = response.json()
-        assert body["audio_url"].startswith("https://abc123.ngrok-free.app/api/v1/local-audio/")
-
-        # The URL is signed: the tunnel can fetch it with no bearer token.
-        assert "?expires=" in body["audio_url"] and "&sig=" in body["audio_url"]
-        get_response = client.get(body["audio_url"].replace("https://abc123.ngrok-free.app", ""))
-        assert get_response.status_code == 200
-        # The stored/served bytes are the transcoded WAV, not the raw upload.
-        assert get_response.content == b"WAVDATA"
-
-    def test_never_touches_azure_blob_manager(self, client, as_current_user, mocker):
-        blob_manager_cls = mocker.patch("transcribe_api.api.routes_recording.AsyncAzureBlobManager")
-        _patch_normalize(mocker, b"WAVDATA")
-
-        client.post(
-            "/api/v1/uploads",
-            files={"file": ("hearing.mp3", _MP3, "audio/mpeg")},
-        )
-
-        blob_manager_cls.assert_not_called()
-
-
-class TestLocalAudio:
-    """The one route with no bearer token (Azure Speech cannot send ours): its URL is signed and
-    expires (DIAAT-376), and it 404s unless the local backend is on."""
-
-    @pytest.fixture
-    def local_backend(self, tmp_path, monkeypatch):
-        monkeypatch.setenv("AUDIO_STORAGE_BACKEND", "local")
-        monkeypatch.setenv("LOCAL_AUDIO_STORAGE_DIR", str(tmp_path))
-        monkeypatch.setenv("LOCAL_AUDIO_BASE_URL", "https://abc123.ngrok-free.app")
-        get_settings.cache_clear()
-        yield tmp_path
-        get_settings.cache_clear()
-
-    def _signed(self, blob_name):
-        from transcribe_api.stt import local_storage
-
-        local_storage.save(b"WAVDATA", blob_name)
-        return local_storage.build_url(blob_name).replace("https://abc123.ngrok-free.app", "")
-
-    def test_404_when_backend_is_not_local(self, client):
-        response = client.get("/api/v1/local-audio/uploads/x/hearing.wav")
-        assert response.status_code == 404
-
-    def test_404_when_backend_is_not_local_even_with_a_signature(self, client, local_backend, monkeypatch):
-        url = self._signed("uploads/x/hearing.wav")
-        monkeypatch.setenv("AUDIO_STORAGE_BACKEND", "azure")
-        get_settings.cache_clear()
-        assert client.get(url).status_code == 404
-
-    def test_serves_the_file_with_a_valid_signature_and_needs_no_bearer_token(self, client, local_backend):
-        response = client.get(self._signed("uploads/x/hearing.wav"))
-        assert response.status_code == 200
-        assert response.content == b"WAVDATA"
-
-    def test_404_without_a_signature(self, client, local_backend):
-        self._signed("uploads/x/hearing.wav")
-        assert client.get("/api/v1/local-audio/uploads/x/hearing.wav").status_code == 404
-
-    def test_404_for_a_wrong_signature_or_another_files_signature(self, client, local_backend):
-        from transcribe_api.stt import local_storage
-
-        url = self._signed("uploads/x/hearing.wav")
-        path, _, query = url.partition("?")
-        assert client.get(f"{path}?{query[:-4]}0000").status_code == 404
-        local_storage.save(b"OTHER", "uploads/x/other.wav")
-        assert client.get(f"/api/v1/local-audio/uploads/x/other.wav?{query}").status_code == 404
-
-    def test_404_not_500_for_a_signature_with_non_ascii_characters(self, client, local_backend):
-        """Review finding S-low (d): ``hmac.compare_digest`` raises TypeError for a non-ASCII str."""
-        from transcribe_api.stt import local_storage
-
-        url = self._signed("uploads/x/hearing.wav")
-        path, _, query = url.partition("?")
-        expires = query.split("&")[0]
-        assert client.get(f"{path}?{expires}&sig=%C3%A9%E2%82%AC%F0%9F%98%80").status_code == 404
-        assert client.get(f"{path}?{expires}&sig=%ED%B2%80").status_code == 404  # a lone surrogate
-        assert local_storage.signature_is_valid("uploads/x/hearing.wav", int(time.time()) + 60, "é€") is False
-
-    def test_404_when_the_url_has_expired(self, client, local_backend):
-        from transcribe_api.stt import local_storage
-
-        local_storage.save(b"WAVDATA", "uploads/x/hearing.wav")
-        expired = int(time.time()) - 10
-        sig = local_storage.sign("uploads/x/hearing.wav", expired)
-        assert client.get(f"/api/v1/local-audio/uploads/x/hearing.wav?expires={expired}&sig={sig}").status_code == 404
-
-    def test_404_for_path_traversal_even_when_signed(self, client, local_backend):
-        from transcribe_api.stt import local_storage
-
-        expires = int(time.time()) + 60
-        sig = local_storage.sign("../../etc/passwd", expires)
-        response = client.get(f"/api/v1/local-audio/../../etc/passwd?expires={expires}&sig={sig}")
-        assert response.status_code == 404
-
-    def test_404_for_path_traversal(self, local_backend, client):
-        response = client.get("/api/v1/local-audio/../../etc/passwd")
-        assert response.status_code == 404
-
-    def test_the_signature_is_not_the_token_key_and_changes_with_it(self, local_backend, monkeypatch):
-        from transcribe_api.stt import local_storage
-
-        before = local_storage.sign("uploads/x/hearing.wav", 4102444800)
-        monkeypatch.setenv("APP_JWT_SIGNING_KEY", "another-signing-key-0123456789abcdefghij")
-        from transcribe_api.runtime import settings_dictation
-
-        settings_dictation.get_settings.cache_clear()
-        assert local_storage.sign("uploads/x/hearing.wav", 4102444800) != before
-
-
 class TestGetJobAudio:
     def test_returns_404_for_unknown_job(self, client, as_current_user, mocker):
         mocker.patch("transcribe_api.api.routes_recording.get_job_by_id", return_value=None)
@@ -574,11 +443,6 @@ class TestGetJobAudio:
         assert response.status_code == 416
         assert response.headers["content-range"] == "bytes */10"
 
-    @pytest.mark.xfail(
-        strict=True,
-        reason="On Azure the route asks storage for bytes 0 to -1 of an empty blob, which storage refuses (Azurite: "
-        "500): only the dev-only local backend served it. To fix before that backend goes (DIAAT-365).",
-    )
     def test_returns_200_with_empty_body_for_a_zero_byte_file(
         self, client, as_current_user, mocker, memory_blob_storage
     ):
@@ -3144,31 +3008,6 @@ class TestDeleteJob:
 
         assert response.status_code == 404
         mock_session.delete.assert_not_called()
-
-    def test_deletes_local_audio_blob(self, client, as_current_user, mocker, tmp_path, monkeypatch):
-        from transcribe_api.runtime.db_recording import get_session
-
-        monkeypatch.setenv("AUDIO_STORAGE_BACKEND", "local")
-        monkeypatch.setenv("LOCAL_AUDIO_STORAGE_DIR", str(tmp_path))
-        get_settings.cache_clear()
-
-        job = _make_job()
-        job.audio_blob_path = "uploads/caller-1/file.wav"
-        mocker.patch("transcribe_api.api.routes_recording.get_job_by_id", return_value=job)
-        delete_mock = mocker.patch("transcribe_api.api.routes_recording.local_storage.delete")
-
-        mock_session = MagicMock()
-        client.app.dependency_overrides[get_session] = lambda: mock_session
-        try:
-            response = client.delete(f"/api/v1/jobs/{job.id}")
-        finally:
-            client.app.dependency_overrides.pop(get_session, None)
-            get_settings.cache_clear()
-
-        assert response.status_code == 204
-        delete_mock.assert_called_once_with("uploads/caller-1/file.wav")
-        mock_session.delete.assert_called_once_with(job)
-        mock_session.commit.assert_called_once()
 
     def test_deletes_azure_audio_blob(self, client, as_current_user, mocker):
         from transcribe_api.runtime.db_recording import get_session

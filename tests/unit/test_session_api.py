@@ -1295,7 +1295,7 @@ def test_an_environment_that_was_never_set_needs_the_signing_key(monkeypatch):
     )
     monkeypatch.setattr(app_token, "get_settings", lambda: unset)
     with pytest.raises(RuntimeError, match="APP_JWT_SIGNING_KEY is not set"):
-        app_token.derived_key("anything")
+        app_token._signing_key()
 
     monkeypatch.setenv("ENVIRONMENT", "local")
     explicit = LocalSettings(_env_file=None)

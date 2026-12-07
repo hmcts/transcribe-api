@@ -8,8 +8,8 @@ Every route of the API declares exactly one of:
   SystemAdministrator has the system-level permissions only in the SystemAdministrator context. The dependency returns the authenticated
   user, as ``get_current_user`` does, so a route takes ``current_user = Depends(require_
   permission("dictation.use"))`` and needs nothing else;
-* an explicit exemption (``public_endpoint``, ``sign_in_endpoint``, ``signed_in_endpoint``,
-  ``signed_url_endpoint``), for the few routes that need no permission. They are named in
+* an explicit exemption (``public_endpoint``, ``sign_in_endpoint``, ``signed_in_endpoint``), for the
+  few routes that need no permission. They are named in
   tests/unit/test_permission_matrix.py, and a route with neither fails that test.
 
 Refusals (``{"detail": {"code": ..., "message": ...}}``, 403):
@@ -70,7 +70,6 @@ EXEMPT_ATTR = "__authz_exempt__"
 EXEMPT_PUBLIC = "public"  # no authentication at all: health and version
 EXEMPT_SIGN_IN = "sign_in"  # authenticates itself: the Entra token (or a local dev persona)
 EXEMPT_SIGNED_IN = "signed_in"  # any signed-in user, with or without a context (contract s3)
-EXEMPT_SIGNED_URL = "signed_url"  # authenticated by a signed, expiring URL
 
 
 def declared_permissions(call: object) -> frozenset[str] | None:
@@ -100,13 +99,8 @@ async def sign_in_endpoint() -> None:
     persona) itself and returns the BenchNotes token every other route then needs."""
 
 
-async def signed_url_endpoint() -> None:
-    """Dependency of a route whose URL is signed and expires (local audio, for Azure Speech)."""
-
-
 mark_exempt(public_endpoint, EXEMPT_PUBLIC)
 mark_exempt(sign_in_endpoint, EXEMPT_SIGN_IN)
-mark_exempt(signed_url_endpoint, EXEMPT_SIGNED_URL)
 
 
 # ---------------------------------------------------------------------------

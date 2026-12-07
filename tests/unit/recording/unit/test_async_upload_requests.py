@@ -418,7 +418,6 @@ def test_the_size_backstop_and_the_file_type_checks_apply_as_before(client, monk
 
 def test_a_storage_failure_is_a_502_and_an_error(client, monkeypatch, normalize, mocker, tel):
     _flag(monkeypatch, True)
-    monkeypatch.setenv("AUDIO_STORAGE_BACKEND", "azure")
     get_settings.cache_clear()
     manager = mocker.AsyncMock()
     manager.create_blob_from_file = mocker.AsyncMock(return_value=False)
@@ -442,7 +441,6 @@ def test_the_azure_upload_stores_under_incoming_and_answers_with_the_wavs_future
     client, monkeypatch, normalize, mocker
 ):
     _flag(monkeypatch, True)
-    monkeypatch.setenv("AUDIO_STORAGE_BACKEND", "azure")
     get_settings.cache_clear()
     stored: dict[str, bytes] = {}
     manager = mocker.AsyncMock()
@@ -689,7 +687,6 @@ def test_the_azure_original_is_looked_up_by_prefix_with_the_users_and_uploads_id
     client, engine, monkeypatch, no_azure, mocker
 ):
     _flag(monkeypatch, True)
-    monkeypatch.setenv("AUDIO_STORAGE_BACKEND", "azure")
     get_settings.cache_clear()
     upload_id = uuid4()
     manager = mocker.AsyncMock()

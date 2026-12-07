@@ -103,6 +103,9 @@ dev = [
     "ruff==0.17.3",
     "testcontainers>=4.15.0",
 ]
+mutation = [
+    "mutmut==3.8.1",
+]
 
 [tool.hatch.metadata]
 # Required because hmcts-fastapi-azure-auth is resolved from git rather than a
@@ -129,9 +132,37 @@ addopts = "--cov=transcribe_api"
 markers = [
     "real_jurisdictions: use the real jurisdiction lookup, not every user an IAC judge (tests/unit/conftest.py)",
     "real_feature_flags: read the system_feature_flag table, not assume no flag has a row (tests/unit/conftest.py)",
-    "azurite: storage is Azurite (Testcontainers, or TEST_AZURITE_CONNECTION_STRING), skipped without (tests/unit/recording/conftest.py)",
+    "azurite: storage is Azurite (Testcontainers, or TEST_AZURITE_CONNECTION_STRING), skipped without (tests/unit/conftest.py)",
     "speech_stub: integration tests on the Speech stub serving HTTP on localhost (tests/unit/speech_stubs.py)",
     "azure_speech: the Speech contract on real Azure Speech, opt-in (TEST_AZURE_SPEECH_*, tests/unit/test_speech_contract.py)",
+]
+
+[tool.mutmut]
+source_paths = ["src/"]
+# Collecting the stats leaves the suite's state in mutmut's own process, which the
+# default "fork" would hand to every mutant run.
+process_isolation = "forkserver"
+pytest_add_cli_args_test_selection = ["tests/unit/"]
+# Azurite needs Docker; the in-memory store runs the same storage contract.
+# The source scan reads src/ as text, and mutmut's copy holds each function once per mutant.
+pytest_add_cli_args = [
+    "-p", "no:cacheprovider", "--no-cov", "-m", "not azurite",
+    "--ignore=tests/unit/test_source_has_no_test_only_code.py",
+]
+also_copy = [
+    ".github/scripts/",
+    "alembic/",
+    "alembic.ini",
+    "build_utils/",
+    "charts/",
+    "docs/",
+    "infrastructure/",
+    "Dockerfile",
+    "Jenkinsfile_CNP",
+    "README.md",
+    "docker-compose.yml",
+    "scripts-import.sh",
+    "telemetry-contract.json",
 ]
 
 [tool.ruff]

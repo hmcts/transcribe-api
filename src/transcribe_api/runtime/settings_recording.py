@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 from functools import lru_cache
-from typing import Literal
 
 from pydantic import ValidationInfo, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -40,11 +39,6 @@ class Settings(BaseSettings):
     # Set in local dev to avoid mounting ~/.azure into Docker.
     # Leave unset in deployed envs — DefaultAzureCredential uses Managed Identity.
     AZURE_STORAGE_CONNECTION_STRING: str | None = None
-
-    # Local audio storage (dev only — never set in deployed envs)
-    AUDIO_STORAGE_BACKEND: Literal["azure", "local"] = "azure"
-    LOCAL_AUDIO_STORAGE_DIR: str = "/tmp/local-audio"  # nosec B108  # NOSONAR
-    LOCAL_AUDIO_BASE_URL: str = ""
 
     # DIAAT-408: the longest recording the service can accept, as decoded: 20 hours. What a
     # request is held to is the *effective* limit (stt/recording_limits.py): this value only

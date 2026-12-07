@@ -60,7 +60,6 @@ _RECORDING_SERVICE_FILES = {
     "runtime/settings_recording.py",
     "stt/accuracy.py",
     "stt/batch_client.py",
-    "stt/local_storage.py",
     "stt/polling_service.py",
     "stt/preprocessing.py",
     "stt/speakers_recording.py",
