@@ -44,6 +44,9 @@ HISTORY_OBJECT_TYPES = ("job", "upload", "hearing")
 
 ANOTHER_USER = "Another user"
 
+# What a hearing.edit row may say it changed (DIAAT-459); any other detail stays out of the history.
+EDIT_KINDS = ("hearing_date", "case_reference")
+
 
 @dataclass(frozen=True)
 class HistoryItem:
@@ -55,6 +58,7 @@ class HistoryItem:
     outcome: str
     # The recording day the row is about (DIAAT-428): a job's own rows, or the day a hearing row names.
     job_id: UUID | None = None
+    kind: str | None = None
 
 
 def job_history(
@@ -94,6 +98,11 @@ def _day_of(row: AuditLog) -> UUID | None:
         return None
 
 
+def _kind_of(row: AuditLog) -> str | None:
+    kind = (row.detail or {}).get("kind") if row.event_type == "hearing.edit" else None
+    return kind if kind in EDIT_KINDS else None
+
+
 def _history(
     session: Session, about, owner_id: UUID, owner_label: str, *, page: int, page_size: int
 ) -> tuple[list[HistoryItem], int]:
@@ -122,6 +131,7 @@ def _history(
                 actor_role=row.active_role if mine else None,
                 outcome=row.outcome or "success",
                 job_id=_day_of(row),
+                kind=_kind_of(row),
             )
         )
     return items, total

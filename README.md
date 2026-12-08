@@ -169,6 +169,17 @@ dates), `recording_number` and `recordings_on_day` (its place among that date's 
 place among all the hearing's recordings. A recording submitted with no `hearing_date` is dated as its name says, in
 London, else today.
 
+Case references (DIAAT-459): the judge types a hearing's case reference at upload (transcribe-web prefills it from the
+file name, and checks it) and can change it with `PATCH /hearings/{id}/case-reference`, whether `multi_day_hearings` is
+on or off. The PATCH takes one line of 1 to 200 characters once the spaces at its ends are trimmed. `POST /jobs` keeps
+only its 4 KB limit on the metadata, so a transcribe-web from before this change still uploads while the two deploy.
+The change is audited as `hearing.edit` with `kind` `case_reference` (a refusal too), never the reference itself, and
+the hearing's history items carry that `kind` (`hearing_date` or `case_reference`). A reference stored before a judge
+could type one is a recording's file name without its extension, each `_` a `/`. Where a hearing's (or a job's) stored
+reference is exactly that for one of its recordings, and that name is a recorder's, `GET /hearings`,
+`GET /hearings/{id}`, `GET /jobs` and `GET /jobs/{id}` show the case number in the name instead, digits and a year
+(19xx or 20xx) written `1234567/2024`; nothing stored changes.
+
 ## Database migrations
 
 One Alembic history in `alembic/`. Its first revision, `0001_baseline`, replaced

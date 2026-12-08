@@ -30,7 +30,7 @@ from sqlmodel import Session, col, select
 
 from transcribe_api.domain.interface_recording import without_transcripts
 from transcribe_api.domain.models_recording import Hearing, JobStatus, SpeechBatchJob
-from transcribe_api.domain.recording_names import RecordingName, read_recording_name
+from transcribe_api.domain.recording_names import RecordingName, read_recording_name, shown_case_reference
 
 LONDON = ZoneInfo("Europe/London")
 
@@ -75,6 +75,18 @@ def recording_name(job: SpeechBatchJob) -> RecordingName | None:
 def date_named_in(metadata: dict | None) -> date | None:
     named = read_recording_name((metadata or {}).get("audio_file_name"))
     return london_date(named.started_at) if named else None
+
+
+def hearing_case_reference(stored: object, days: list[SpeechBatchJob]) -> object:
+    return shown_case_reference(stored, [(day.metadata_ or {}).get("audio_file_name") for day in days])
+
+
+def job_metadata_shown(metadata: dict | None) -> dict | None:
+    stored = (metadata or {}).get("case_reference")
+    if not isinstance(stored, str):
+        return metadata
+    shown = shown_case_reference(stored, [metadata.get("audio_file_name")])
+    return metadata if shown == stored else {**metadata, "case_reference": shown}
 
 
 def _order_key(job: SpeechBatchJob) -> tuple:
@@ -216,6 +228,27 @@ def store_unstored_hearing(session: Session, record: HearingRecord) -> None:
         .values(hearing_id=record.id, hearing_date=london_date(created))
     )
     session.commit()
+
+
+def name_hearing(session: Session, record: HearingRecord, case_reference: str) -> bool:
+    """Give the hearing the case reference its judge typed (DIAAT-459), and commit. A job from before hearings
+    is stored as a hearing first, as when a day is added to it. False if the hearing is gone. The row's lock
+    leaves its key alone, so it does not wait for a day being added, which holds the key (find_hearing)."""
+    if not record.stored:
+        store_unstored_hearing(session, record)
+    hearing = session.exec(
+        select(Hearing)
+        .where(col(Hearing.id) == record.id)
+        .with_for_update(key_share=True)
+        .execution_options(populate_existing=True)
+    ).first()
+    if hearing is None:
+        return False
+    hearing.metadata_ = {**(hearing.metadata_ or {}), "case_reference": case_reference}
+    hearing.updated_datetime = _now()
+    session.add(hearing)
+    session.commit()
+    return True
 
 
 def _insert_for(session: Session):

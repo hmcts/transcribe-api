@@ -13,6 +13,7 @@ from datetime import UTC, date, datetime, timedelta
 from uuid import UUID, uuid4
 
 import pytest
+from sqlalchemy import text
 from sqlmodel import Session
 
 from tests.unit.recording.unit.async_upload_helpers import USER_ID, add_job, new_engine
@@ -298,3 +299,64 @@ def test_each_day_has_its_dates_place_in_the_hearing_and_its_place_among_that_da
 )
 def test_a_new_recording_can_be_dated_as_its_name_says_in_london(metadata, expected):
     assert hearings.date_named_in(metadata) == expected
+
+
+MADE = "ABC1-000-1234567-2024/2026-12-01-14.05.30.000-UTC/0"
+NAMED = "ABC1-000-1234567-2024_2026-12-01-14.05.30.000-UTC_0.mp4"
+
+
+def test_a_hearing_is_given_its_typed_reference_and_keeps_the_rest_of_its_metadata(engine):
+    hearing_id = _hearing(engine, case_reference=MADE, tribunal="Taylor House")
+    with Session(engine) as session:
+        assert hearings.name_hearing(session, hearings.find_hearing(session, hearing_id), "PA/1/2026")
+        stored = session.get(Hearing, hearing_id)
+        assert stored.metadata_ == {"case_reference": "PA/1/2026", "tribunal": "Taylor House"}
+        assert stored.updated_datetime is not None
+
+
+def test_a_hearing_is_named_while_a_day_is_being_added_to_it_on_postgres(fresh_postgres):
+    hearing_id = _hearing(fresh_postgres, user_id=None, jurisdiction_id=None, case_reference="PA/1/2026")
+    with Session(fresh_postgres) as adding, Session(fresh_postgres) as naming:
+        hearings.find_hearing(adding, hearing_id, lock=True)  # held until the new day is committed
+        naming.execute(text("SET LOCAL lock_timeout = '2s'"))
+        assert hearings.name_hearing(naming, hearings.find_hearing(naming, hearing_id), "PA/2/2026")
+        adding.commit()
+    with Session(fresh_postgres) as session:
+        assert session.get(Hearing, hearing_id).metadata_ == {"case_reference": "PA/2/2026"}
+
+
+def test_a_hearing_is_named_over_what_was_committed_while_it_was_read_on_postgres(fresh_postgres):
+    hearing_id = _hearing(
+        fresh_postgres, user_id=None, jurisdiction_id=None, case_reference="PA/1/2026", tribunal="Taylor House"
+    )
+    with Session(fresh_postgres) as session:
+        held = session.get(Hearing, hearing_id)
+        record = hearings.find_hearing(session, hearing_id)
+        assert held.metadata_["tribunal"] == "Taylor House"
+        with fresh_postgres.begin() as other:
+            other.execute(
+                text("UPDATE hearing SET metadata = jsonb_set(metadata, '{tribunal}', '\"Field House\"') WHERE id = :id"),
+                {"id": hearing_id},
+            )
+        assert hearings.name_hearing(session, record, "PA/2/2026")
+    with Session(fresh_postgres) as session:
+        assert session.get(Hearing, hearing_id).metadata_ == {"case_reference": "PA/2/2026", "tribunal": "Field House"}
+
+
+def test_a_hearing_gone_before_it_is_named_is_not_named(engine):
+    hearing_id = _hearing(engine)
+    with Session(engine) as session:
+        record = hearings.find_hearing(session, hearing_id)
+        session.delete(session.get(Hearing, hearing_id))
+        session.commit()
+        assert hearings.name_hearing(session, record, "PA/1/2026") is False
+
+
+def test_a_job_shows_the_case_number_in_its_name_for_a_reference_made_from_that_name():
+    made = {"case_reference": MADE, "tribunal": "Taylor House", "audio_file_name": NAMED}
+    typed = {"case_reference": "PA/1/2026", "audio_file_name": NAMED}
+    assert hearings.job_metadata_shown(made) == {**made, "case_reference": "1234567/2024"}
+    assert hearings.job_metadata_shown(typed) is typed
+    assert hearings.job_metadata_shown({"case_reference": MADE}) == {"case_reference": MADE}
+    assert hearings.job_metadata_shown({}) == {}
+    assert hearings.job_metadata_shown(None) is None

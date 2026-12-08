@@ -80,16 +80,20 @@ async def ensure_ffmpeg_tools(environment: str) -> None:
 
 
 def _json_safe(obj: Any) -> Any:
-    """Replace non-finite floats with their string form.
+    """Replace non-finite floats with their string form, and each lone surrogate in a string with "?".
 
     Carried over from the recording service: FastAPI echoes offending input in
     422 responses and Starlette serialises with allow_nan=False, so a body
-    carrying NaN/Infinity would make the 422 itself crash with a 500.
+    carrying NaN/Infinity would make the 422 itself crash with a 500. A lone
+    surrogate (``"\\ud800"``, which Python's json accepts) cannot be written as UTF-8,
+    with the same result.
     """
     if isinstance(obj, float) and not math.isfinite(obj):
         return str(obj)
+    if isinstance(obj, str):
+        return obj.encode("utf-8", "replace").decode("utf-8")
     if isinstance(obj, dict):
-        return {k: _json_safe(v) for k, v in obj.items()}
+        return {_json_safe(k): _json_safe(v) for k, v in obj.items()}
     if isinstance(obj, (list, tuple)):
         return [_json_safe(v) for v in obj]
     return obj

@@ -14,7 +14,8 @@ Audited actions (the vocabulary is ``runtime/telemetry_schema.AUDIT_ACTIONS``):
 * ``job.delete``: a job and its audio were deleted;
 * ``job.submit``: a transcription job was submitted (``detail.hearing_id``: the hearing it is a day of);
 * ``hearing.add_recording``, ``hearing.edit`` and ``hearing.delete`` (DIAAT-428): a recording day was added to a
-  hearing (``detail.job_id``), a day's date was changed (``detail.kind`` ``hearing_date``, ``detail.job_id``), a hearing
+  hearing (``detail.job_id``), a day's date was changed (``detail.kind`` ``hearing_date``, ``detail.job_id``) or the
+  hearing's case reference was (``detail.kind`` ``case_reference``, DIAAT-459, also when refused), a hearing
   was deleted with all its days. Their object is the hearing (``object_type`` ``hearing``). ``job.delete`` of a day has
   ``detail.hearing_id``;
 * ``transcript.edit`` (a correction, a merge, a baseline), ``transcript.rename_speaker``, ``transcript.rollback`` and
@@ -149,8 +150,9 @@ def denied(
     object_id: UUID | None,
     reason: DenialReason,
     object_type: AuditObjectType = "job",
+    detail: dict[str, object] | None = None,
 ) -> AuditRecord:
-    return AuditRecord(action, "denied", actor_id, object_id, object_type, {"reason": reason})
+    return AuditRecord(action, "denied", actor_id, object_id, object_type, {**(detail or {}), "reason": reason})
 
 
 def _request_id() -> str | None:

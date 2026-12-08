@@ -185,6 +185,9 @@
   "GET /api/v1/jobs/{job_id}/history": [
     "Judge"
   ],
+  "PATCH /api/v1/hearings/{hearing_id}/case-reference": [
+    "Judge"
+  ],
   "PATCH /api/v1/jobs/{job_id}/hearing-date": [
     "Judge"
   ],

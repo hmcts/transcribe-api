@@ -199,6 +199,9 @@
   "GET /health": [
     "exempt:public"
   ],
+  "PATCH /api/v1/hearings/{hearing_id}/case-reference": [
+    "recording.own"
+  ],
   "PATCH /api/v1/jobs/{job_id}/hearing-date": [
     "recording.own"
   ],
