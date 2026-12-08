@@ -170,8 +170,8 @@ line-length = 120
 target-version = "py313"
 
 [tool.ruff.lint]
-# Ruff 0.17 dropped these from its defaults; keep enforcing what 0.15 enforced.
-extend-select = ["E4", "E7", "E9", "F"]
+# Ruff 0.17's defaults leave out parts of E4, E7, E9 and F; keep them all, as 0.15 did. TID251: the banned APIs below.
+extend-select = ["E4", "E7", "E9", "F", "TID251"]
 # The broad excepts are deliberate fail-soft paths (audit, telemetry, pollers, health checks).
 ignore = ["BLE001"]
 
@@ -188,3 +188,6 @@ extend-immutable-calls = [
     "transcribe_api.domain.auth.dependencies_recording.require_permission",
     "transcribe_api.domain.auth.app_token.Context",
 ]
+
+[tool.ruff.lint.flake8-tidy-imports.banned-api]
+"importlib.reload".msg = "modules imported before the reload keep its old objects, so tests start to depend on their order"

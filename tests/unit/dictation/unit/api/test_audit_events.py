@@ -34,9 +34,6 @@ REQUEST_ID = "0f8e2b7c-3a4d-4e5f-9a8b-7c6d5e4f3a2b"
 
 @pytest.fixture
 def app():
-    # Not api.privileged_routes: importing it before test_live_transcription_submission_logging
-    # reloads utils.dependencies breaks test_privileged_routes' overrides. Its audit
-    # tests are in test_privileged_routes.py.
     import transcribe_api.api.routes_dictation
 
     test_app = FastAPI()
