@@ -806,3 +806,111 @@ def test_one_day_of_a_hearing_reads_only_that_days_transcript_with_its_accuracy(
     assert body["days"][0]["dialogue_entries"] is None
     assert body["days"][1]["dialogue_entries"][0]["text"] == SPOKEN
     assert body["days"][1]["accuracy"]["words_transcribed"] == len(SPOKEN.split())
+
+
+# DIAAT-459: what a recording's file name says, and where each day is in its hearing. Made-up names only.
+
+AFTERNOON = "ABC1-000-1234567-2024_2026-12-01-14.05.30.000-UTC_0.mp4"
+MORNING_FILE_2 = "ABC1-000-1234567-2024_2026-12-01-10.02.11.000-UTC_1.mp4"
+
+
+def test_a_recording_with_no_date_given_is_dated_as_its_name_says_in_london(client, engine):
+    body = _submit(
+        client, metadata={"audio_file_name": "ABC1-000-1234567-2024_2026-07-01-23.30.00.000-UTC_0.mp4"}
+    ).json()
+    assert body["hearing_date"] == "2026-07-02"
+    assert _job(engine, body["job_id"]).hearing_date == date(2026, 7, 2)
+
+
+def test_a_date_given_is_kept_whatever_the_name_says(client, engine):
+    body = _submit(client, hearing_date="2026-12-03", metadata={"audio_file_name": AFTERNOON}).json()
+    assert body["hearing_date"] == "2026-12-03"
+
+
+def test_a_recording_added_to_a_hearing_with_no_date_given_is_dated_as_its_name_says(client, engine, multi_day):
+    hearing_id = _hearing(engine)
+    _day(engine, hearing_id, day=date(2026, 11, 30))
+    body = _submit(client, hearing_id=str(hearing_id), metadata={"audio_file_name": AFTERNOON}).json()
+    assert body["hearing_date"] == "2026-12-01"
+
+
+@pytest.mark.parametrize("route", ["submit", "job", "job list", "accept"])
+def test_every_job_says_what_its_name_says(client, engine, route):
+    if route == "submit":
+        body = _submit(client, metadata={"audio_file_name": AFTERNOON}).json()
+    else:
+        job = _day(engine, _hearing(engine), day=date(2026, 12, 1), metadata_={"audio_file_name": AFTERNOON})
+        if route == "job":
+            body = client.get(f"/api/v1/jobs/{job.id}").json()
+        elif route == "job list":
+            (body,) = client.get("/api/v1/jobs").json()["jobs"]
+        else:
+            body = client.post(f"/api/v1/jobs/{job.id}/segments/seg_1/accept").json()
+    assert (body["recording_started_at"], body["recording_file_index"]) == ("2026-12-01T14:05:30+00:00", 0)
+
+
+def test_a_job_whose_name_says_nothing_says_nothing(client, engine):
+    plain = _day(engine, _hearing(engine), metadata_={"audio_file_name": "a.mp3"})
+    unnamed = _day(engine, _hearing(engine), metadata_={})
+    for job in (plain, unnamed):
+        body = client.get(f"/api/v1/jobs/{job.id}").json()
+        assert (body["recording_started_at"], body["recording_file_index"]) == (None, None)
+
+
+@pytest.mark.parametrize("route", ["list", "hearing", "one day", "no transcripts", "date change"])
+def test_every_day_of_a_hearing_says_where_it_is_and_what_its_name_says(client, engine, request, route):
+    hearing_id = _hearing(engine)
+    on = date(2026, 12, 1)
+    afternoon = _day(engine, hearing_id, day=on, created=T0, metadata_={"audio_file_name": AFTERNOON})
+    morning = _day(
+        engine, hearing_id, day=on, created=T0 + timedelta(hours=1), metadata_={"audio_file_name": MORNING_FILE_2}
+    )
+    unnamed = _day(engine, hearing_id, day=date(2026, 12, 2), created=T0, metadata_={"audio_file_name": "b.mp3"})
+
+    if route == "list":
+        days = client.get("/api/v1/hearings").json()["hearings"][0]["days"]
+    elif route == "hearing":
+        days = client.get(f"/api/v1/hearings/{hearing_id}").json()["days"]
+    elif route == "one day":
+        days = client.get(f"/api/v1/hearings/{hearing_id}", params={"day": str(morning.id)}).json()["days"]
+    elif route == "no transcripts":
+        days = client.get(f"/api/v1/hearings/{hearing_id}", params={"transcripts": "false"}).json()["days"]
+    else:
+        request.getfixturevalue("multi_day")
+        answer = client.patch(f"/api/v1/jobs/{unnamed.id}/hearing-date", json={"hearing_date": "2026-12-02"})
+        days = answer.json()["days"]
+
+    fields = ("day_number", "hearing_day_number", "recording_number", "recordings_on_day")
+    assert [(d["job_id"], *(d[f] for f in fields)) for d in days] == [
+        (str(morning.id), 1, 1, 1, 2),
+        (str(afternoon.id), 2, 1, 2, 2),
+        (str(unnamed.id), 3, 2, 1, 1),
+    ]
+    assert [(d["recording_started_at"], d["recording_file_index"]) for d in days] == [
+        ("2026-12-01T10:02:11+00:00", 1),
+        ("2026-12-01T14:05:30+00:00", 0),
+        (None, None),
+    ]
+
+
+def test_a_day_moved_to_another_date_takes_its_place_among_that_dates_recordings(client, engine, multi_day):
+    hearing_id = _hearing(engine)
+    on = date(2026, 12, 1)
+    afternoon = _day(engine, hearing_id, day=on, created=T0, metadata_={"audio_file_name": AFTERNOON})
+    morning = _day(engine, hearing_id, day=on, created=T0, metadata_={"audio_file_name": MORNING_FILE_2})
+    moved = _day(
+        engine,
+        hearing_id,
+        day=date(2026, 12, 2),
+        created=datetime(2026, 12, 2, 12, 0, tzinfo=UTC),
+        metadata_={"audio_file_name": "b.mp3"},
+    )
+
+    days = client.patch(f"/api/v1/jobs/{moved.id}/hearing-date", json={"hearing_date": "2026-12-01"}).json()["days"]
+
+    places = [(d["job_id"], d["hearing_day_number"], d["recording_number"], d["recordings_on_day"]) for d in days]
+    assert places == [
+        (str(morning.id), 1, 1, 3),
+        (str(afternoon.id), 1, 2, 3),
+        (str(moved.id), 1, 3, 3),
+    ]

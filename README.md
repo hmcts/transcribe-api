@@ -160,6 +160,15 @@ Transcripts (DIAAT-457): a transcript can be megabytes, so only `GET /jobs/{id}`
 every day's transcript, only one day's with `?day=<job_id>`, or none with `?transcripts=false`: the hearing page asks
 for none, then for the transcript of the day it shows with `GET /jobs/{id}`.
 
+Recording names (DIAAT-459): HMCTS's hearing recorders name a file as the Hearing Recording Service reads it, ending
+`_<yyyy-MM-dd-HH.mm.ss.SSS>-UTC_<n>` before the extension (`domain/recording_names.py`). For such a name every job and
+every day of a hearing carries `recording_started_at` (UTC) and `recording_file_index` (`n`, from 0); for any other name,
+both are null. A hearing's days are ordered by `hearing_date`, then by that start time (the upload time when the name
+gives none), then by `recording_file_index`. Each day carries `hearing_day_number` (its date's place among the hearing's
+dates), `recording_number` and `recordings_on_day` (its place among that date's recordings); `day_number` is still its
+place among all the hearing's recordings. A recording submitted with no `hearing_date` is dated as its name says, in
+London, else today.
+
 ## Database migrations
 
 One Alembic history in `alembic/`. Its first revision, `0001_baseline`, replaced

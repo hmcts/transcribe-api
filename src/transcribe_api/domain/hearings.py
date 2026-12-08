@@ -2,8 +2,10 @@
 
 A hearing (the ``hearing`` table) is what a Judge sees as one recording: its days are the jobs
 (``transcription_job``) whose ``hearing_id`` names it, each a recording of its own with its own
-transcript, ordered by ``hearing_date``, then upload time, then id. Every new job is a day of a
-hearing: of a new one whose id is the job's, or of one of its owner's that it is added to.
+transcript, ordered by ``hearing_date``, then by when the recording started (DIAAT-459: as its file name
+says, else when it was uploaded), then by the index of the file within the recording, then upload time, then
+id. Every new job is a day of a hearing: of a new one whose id is the job's, or of one of its owner's that it
+is added to.
 
 Rolling deploys: ``hearing_id`` and ``hearing_date`` are nullable until a later migration makes them
 required, so a job written by the previous release has neither. Such a job is a one-day hearing whose id
@@ -13,6 +15,7 @@ the hearing 0019 would have made of it.
 
 from __future__ import annotations
 
+from collections import Counter
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
 from typing import Literal
@@ -27,6 +30,7 @@ from sqlmodel import Session, col, select
 
 from transcribe_api.domain.interface_recording import without_transcripts
 from transcribe_api.domain.models_recording import Hearing, JobStatus, SpeechBatchJob
+from transcribe_api.domain.recording_names import RecordingName, read_recording_name
 
 LONDON = ZoneInfo("Europe/London")
 
@@ -64,8 +68,45 @@ def _created_utc(job: SpeechBatchJob) -> datetime:
     return created.replace(tzinfo=UTC) if created.tzinfo is None else created
 
 
+def recording_name(job: SpeechBatchJob) -> RecordingName | None:
+    return read_recording_name((job.metadata_ or {}).get("audio_file_name"))
+
+
+def date_named_in(metadata: dict | None) -> date | None:
+    named = read_recording_name((metadata or {}).get("audio_file_name"))
+    return london_date(named.started_at) if named else None
+
+
+def _order_key(job: SpeechBatchJob) -> tuple:
+    named = recording_name(job)
+    started = named.started_at if named else _created_utc(job)
+    return (day_date(job), started, named.file_index if named else 0, _created_utc(job), str(job.id))
+
+
 def order_days(days: list[SpeechBatchJob]) -> list[SpeechBatchJob]:
-    return sorted(days, key=lambda job: (day_date(job), _created_utc(job), str(job.id)))
+    return sorted(days, key=_order_key)
+
+
+@dataclass(frozen=True)
+class DayPlace:
+    hearing_day_number: int
+    recording_number: int
+    recordings_on_day: int
+
+
+def places_of(days: list[SpeechBatchJob]) -> list[DayPlace]:
+    """``days`` must already be in order (``order_days``)."""
+    per_date = Counter(day_date(day) for day in days)
+    places: list[DayPlace] = []
+    date_number = recording_number = 0
+    previous: date | None = None
+    for day in days:
+        on = day_date(day)
+        if on != previous:
+            date_number, recording_number, previous = date_number + 1, 0, on
+        recording_number += 1
+        places.append(DayPlace(date_number, recording_number, per_date[on]))
+    return places
 
 
 def day_state(job: SpeechBatchJob) -> DayState:
