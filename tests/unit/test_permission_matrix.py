@@ -128,7 +128,7 @@ def routes_of(app: FastAPI) -> tuple[list[Route], list[str]]:
 
 def user_dependencies(route: Route) -> list:
     """What resolves the caller for this route: what its permission (or signed-in) dependency depends on.
-    Read off the application, so a test can stand in for it whatever was imported or reloaded when."""
+    Read off the application, so a test can stand in for it whatever was imported when."""
     found: list = []
 
     def walk(dependant) -> None:

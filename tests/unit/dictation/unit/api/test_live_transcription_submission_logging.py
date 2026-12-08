@@ -188,15 +188,11 @@ def test_hmcts_azure_auth_email_filter(caplog):
     propagate from a parent logger to child loggers — hmcts_azure_auth.dependencies was
     the only logger covered, while hmcts_azure_auth.jwt, .roles, .auth etc. were not.
 
-    Test strategy: create the sub-loggers first (so they exist in loggerDict), then
-    reload utils.dependencies to re-run the production module-level registration loop,
-    then emit and assert.  This proves the PRODUCTION code path attaches the filter —
+    The loop runs when the module is first imported, so the test emits through the loggers
+    as that import left them. This proves the PRODUCTION code path attaches the filter —
     not a manual addFilter call in the test — so a regression in the loop would be caught.
     """
-    import importlib
-    import logging as _logging
-
-    from transcribe_api.domain.auth import dependencies_dictation as _deps_module
+    import transcribe_api.domain.auth.dependencies_dictation  # noqa: F401 - importing it runs the loop
 
     # Synthetic addresses — not real people's data.
     # Cover local parts beyond [a-z0-9._%+-]: RFC 5322 permits ! # $ % & ' * + / = ?
@@ -208,58 +204,32 @@ def test_hmcts_azure_auth_email_filter(caplog):
         "a.b#c$d%e&f@example.test",
         "user+tag@example.test",
     ]
-    # The three sub-loggers that emitted PII in the live incident.
-    # Create them BEFORE reloading so the registration loop finds them in loggerDict.
-    logger_names = [
-        "hmcts_azure_auth.dependencies",
-        "hmcts_azure_auth.jwt",
-        "hmcts_azure_auth.roles",
-    ]
-    for name in logger_names:
-        _logging.getLogger(name)
-
-    # Reload the module to re-run the module-level registration loop — this is the
-    # production code under test.  If the loop is broken the filters won't be attached
-    # and the assertions below will fail.
-    importlib.reload(_deps_module)
-
-    import transcribe_api.api.routes_dictation as _routes_module
-
-    # Emit one message per logger, each containing all sentinel addresses so the
-    # filter is exercised against every RFC 5322 local-part variant in a single pass.
+    # One message through each of the three sub-loggers that emitted PII in the live incident,
+    # and one through easy_auth, which only the loop's scan of existing loggers reaches. Each
+    # holds every sentinel address, so every RFC 5322 local-part variant is exercised at once;
+    # comparing the exact text catches an address only partly redacted, such as o'[redacted].
     sentinel_msg = " and ".join(sentinels)
-    try:
-        with caplog.at_level(logging.INFO):
-            _logging.getLogger("hmcts_azure_auth.dependencies").info(
-                "Found existing user: %s", sentinel_msg
-            )
-            _logging.getLogger("hmcts_azure_auth.jwt").info(
-                "JWT verification passed for user: %s", sentinel_msg
-            )
-            _logging.getLogger("hmcts_azure_auth.roles").info(
-                "Role check passed for user %s (roles=['Judge'])", sentinel_msg
-            )
+    redacted = " and ".join("[redacted]" for _ in sentinels)
+    with caplog.at_level(logging.DEBUG):
+        logging.getLogger("hmcts_azure_auth.dependencies").info(
+            "Found existing user: %s", sentinel_msg
+        )
+        logging.getLogger("hmcts_azure_auth.jwt").info(
+            "JWT verification passed for user: %s", sentinel_msg
+        )
+        logging.getLogger("hmcts_azure_auth.roles").info(
+            "Role check passed for user %s (roles=['Judge'])", sentinel_msg
+        )
+        logging.getLogger("hmcts_azure_auth.easy_auth").debug(
+            "Easy Auth identity resolved: user_id=%s email=%s", "oid-1", sentinel_msg
+        )
 
-        auth_records = [
-            r for r in caplog.records if r.name.startswith("hmcts_azure_auth.")
-        ]
-        assert len(auth_records) == 3, f"Expected 3 auth log records, got {len(auth_records)}"
-        for record in auth_records:
-            msg = record.getMessage()
-            for sentinel in sentinels:
-                assert sentinel not in msg, (
-                    f"_RedactEmailFilter must cover {record.name} — "
-                    f"'{sentinel}' must not appear. Got: {msg!r}"
-                )
-            assert "[redacted]" in msg, (
-                f"Expected '[redacted]' in {record.name} record. Got: {msg!r}"
-            )
-    finally:
-        # Reloading utils.dependencies created a new get_current_user object, which
-        # breaks subsequent tests whose app fixture uses api.routes' stale reference.
-        # Run unconditionally so a failing assertion above does not leave later tests
-        # with a stale dependency reference.
-        importlib.reload(_routes_module)
+    assert [(r.name, r.getMessage()) for r in caplog.records if r.name.startswith("hmcts_azure_auth.")] == [
+        ("hmcts_azure_auth.dependencies", f"Found existing user: {redacted}"),
+        ("hmcts_azure_auth.jwt", f"JWT verification passed for user: {redacted}"),
+        ("hmcts_azure_auth.roles", f"Role check passed for user {redacted} (roles=['Judge'])"),
+        ("hmcts_azure_auth.easy_auth", f"Easy Auth identity resolved: user_id=oid-1 email={redacted}"),
+    ]
 
 
 def test_submission_logs_submission_id_and_user_id(client, as_user, mocker, caplog):

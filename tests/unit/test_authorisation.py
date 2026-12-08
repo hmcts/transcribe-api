@@ -25,12 +25,8 @@ from transcribe_api.domain.auth.authorisation import (
     jurisdiction_scope,
     permissions_of,
 )
+from transcribe_api.domain.auth.dependencies_dictation import require_permission
 from transcribe_api.domain.models_dictation import AuditLog, User
-
-
-def require_permission(*permissions):
-    """The dictation area's, looked up now (another test reloads that module)."""
-    return dependencies_dictation.require_permission(*permissions)
 
 
 def _user(role: str | None = "Judge", jurisdiction: str | None = "IAC", *, sysadmin: bool = False) -> AuthenticatedUser:
@@ -196,7 +192,7 @@ def _client(user) -> TestClient:
     app = FastAPI()
 
     @app.get("/gated")
-    async def gated(current_user=Depends(require_permission("dictation.use"))) -> dict:  # noqa: B008
+    async def gated(current_user=Depends(require_permission("dictation.use"))) -> dict:
         return {"user": str(current_user.id)}
 
     @app.get("/open", dependencies=[Depends(authorisation.public_endpoint)])

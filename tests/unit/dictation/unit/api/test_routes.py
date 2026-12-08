@@ -63,26 +63,19 @@ def test_healthcheck_legacy_returns_ok(client):
 
 
 def test_health_returns_app_version_from_env(monkeypatch, client):
-    """APP_VERSION env var flows end-to-end into /api/health and /api/healthcheck.
+    """The version read from the APP_VERSION env var is what /api/health and /api/healthcheck report."""
+    from transcribe_api.api import routes_dictation
+    from transcribe_api.runtime import version
 
-    Reload order matters: APP_VERSION is defined in `utils.version` and re-exported
-    by `api.routes`, so the leaf module must be reloaded first.
-    """
-    import importlib
+    # What the patch below stands in for: version.py reads the version once, at import, and the routes re-export it.
+    assert version.APP_VERSION == version.read_version()
+    assert routes_dictation.APP_VERSION is version.APP_VERSION
 
-    import transcribe_api.api.routes_dictation
-    import transcribe_api.runtime.version
+    monkeypatch.setenv("APP_VERSION", "1.2.3-abc1234")
+    monkeypatch.setattr(routes_dictation, "APP_VERSION", version.read_version())
 
-    try:
-        with monkeypatch.context() as env:
-            env.setenv("APP_VERSION", "1.2.3-abc1234")
-            importlib.reload(transcribe_api.runtime.version)
-            importlib.reload(transcribe_api.api.routes_dictation)
-            assert client.get("/api/health").json() == {"status": "ok", "version": "1.2.3-abc1234"}
-            assert client.get("/api/healthcheck").json() == {"status": "ok", "version": "1.2.3-abc1234"}
-    finally:
-        importlib.reload(transcribe_api.runtime.version)
-        importlib.reload(transcribe_api.api.routes_dictation)
+    assert client.get("/api/health").json() == {"status": "ok", "version": "1.2.3-abc1234"}
+    assert client.get("/api/healthcheck").json() == {"status": "ok", "version": "1.2.3-abc1234"}
 
 
 # ---------------------------------------------------------------------------
