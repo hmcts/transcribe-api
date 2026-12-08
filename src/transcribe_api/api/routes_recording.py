@@ -12,7 +12,7 @@ from collections.abc import AsyncGenerator
 from contextlib import aclosing, nullcontext
 from datetime import UTC, date, datetime
 from pathlib import Path, PurePosixPath
-from typing import Annotated
+from typing import Annotated, Literal
 from urllib.parse import urlparse
 from uuid import UUID, uuid4, uuid5
 
@@ -118,6 +118,15 @@ from transcribe_api.runtime.telemetry import (
 )
 from transcribe_api.runtime.version import APP_VERSION
 from transcribe_api.stt.accuracy import DEFAULT_CONFIDENCE_THRESHOLD, compute_accuracy
+from transcribe_api.stt.announcements import (
+    ANNOUNCEMENT,
+    SPEECH,
+    NoSuchPhraseError,
+    as_announcement,
+    as_speech,
+    classify,
+    heard,
+)
 from transcribe_api.stt.audio_storage import (
     AUDIO_EXTENSIONS,
     get_audio_storage,
@@ -381,6 +390,16 @@ class CorrectionEntryResponse(BaseModel):
     new_phrase: str | None = None
 
 
+class AnnouncementLineResponse(BaseModel):
+    """One time an announcement section's message was heard (DIAAT-458)."""
+
+    text: str
+    start_time: float
+    end_time: float
+    # False for wording the rule does not recognise: it is there because a person marked it.
+    known: bool = True
+
+
 class DialogueEntryResponse(BaseModel):
     id: str
     speaker: str
@@ -394,6 +413,13 @@ class DialogueEntryResponse(BaseModel):
     words: list[WordInfoResponse] | None = None
     alternatives: list[PhraseAlternativesResponse] | None = None
     accepted: bool = False
+    # DIAAT-458: "announcement" for an automated announcement, which comes without words and
+    # alternatives and with each time it was heard instead (repeats, repeat_count); "speech" for a
+    # section a person has said is speech; null otherwise, and always while the flag
+    # transcript_announcements is off.
+    kind: str | None = None
+    repeat_count: int | None = None
+    repeats: list[AnnouncementLineResponse] | None = None
 
 
 class NeedsReviewItemResponse(BaseModel):
@@ -516,6 +542,13 @@ class RollbackHistoryRequest(BaseModel):
     history_index: int = Field(ge=0)
 
 
+class SegmentKindRequest(BaseModel):
+    kind: Literal["announcement", "speech"]
+    # Marking as speech only: which time the announcement was heard (a position in the section's
+    # repeats). Without it, the whole section.
+    phrase_index: int | None = Field(default=None, ge=0)
+
+
 def _entry_field(entry, field: str, default=None):
     return entry.get(field, default) if isinstance(entry, dict) else getattr(entry, field, default)
 
@@ -537,7 +570,15 @@ def _to_dialogue_entry(raw) -> DialogueEntry:
         merged=_entry_field(raw, "merged", False),
         unreviewed_confidence=_entry_field(raw, "unreviewed_confidence"),
         parts=_entry_field(raw, "parts"),
+        kind=_entry_field(raw, "kind"),
+        repeat_count=_entry_field(raw, "repeat_count"),
     )
+
+
+async def _announcements_on() -> bool:
+    """Whether automated announcements are recognised (DIAAT-458, the flag transcript_announcements).
+    The lookup is a database read on a cache miss, so it runs off the event loop."""
+    return await asyncio.to_thread(feature_flags.is_transcript_announcements_enabled)
 
 
 def _content_key(raw) -> tuple:
@@ -546,15 +587,19 @@ def _content_key(raw) -> tuple:
     return tuple(_entry_field(raw, f, "") for f in ("start_time", "end_time", "text"))
 
 
-def _entries_with_ids(job: SpeechBatchJob) -> list:
+def _entries_with_ids(job: SpeechBatchJob, *, announcements: bool) -> list:
     """job.dialogue_entries, giving any entry saved without an id one derived from its content.
 
     The derived id stays the same on every read until the next write saves it with
     the entry, so jobs from before segment ids need no migration.
+
+    With ``announcements`` (DIAAT-458), automated announcements are marked first and a section that
+    mixes them with speech is divided (stt/announcements.py). The parts of a divided section have no
+    id yet, so they get a derived one in the same way, and the next write saves the division.
     """
     entries = []
     seen: Counter[tuple] = Counter()
-    for raw in job.dialogue_entries:
+    for raw in classify(job.dialogue_entries) if announcements else job.dialogue_entries:
         key = _content_key(raw)
         repeat = seen[key]
         seen[key] += 1
@@ -565,10 +610,14 @@ def _entries_with_ids(job: SpeechBatchJob) -> list:
     return entries
 
 
-def _to_dialogue_entries(job: SpeechBatchJob) -> list[DialogueEntry] | None:
+def _to_dialogue_entries(job: SpeechBatchJob, *, announcements: bool) -> list[DialogueEntry] | None:
     if job.status != JobStatus.SUCCEEDED or not job.dialogue_entries:
         return None
-    return [_to_dialogue_entry(e) for e in _entries_with_ids(job)]
+    entries = [_to_dialogue_entry(e) for e in _entries_with_ids(job, announcements=announcements)]
+    if announcements:
+        return entries
+    # Switched off: a mark stored while it was on changes nothing.
+    return [e.model_copy(update={"kind": None, "repeat_count": None}) if e.kind else e for e in entries]
 
 
 def _progress(job: SpeechBatchJob, parts: dict[UUID, PartCounts] | None) -> JobProgressResponse:
@@ -587,9 +636,13 @@ def _progress(job: SpeechBatchJob, parts: dict[UUID, PartCounts] | None) -> JobP
 
 
 def _to_response(
-    job: SpeechBatchJob, *, with_transcript: bool = True, parts: dict[UUID, PartCounts] | None = None
+    job: SpeechBatchJob,
+    *,
+    announcements: bool,
+    with_transcript: bool = True,
+    parts: dict[UUID, PartCounts] | None = None,
 ) -> JobResponse:
-    entries = _to_dialogue_entries(job) if with_transcript else None
+    entries = _to_dialogue_entries(job, announcements=announcements) if with_transcript else None
     accuracy = None
     needs_review = None
     if entries is not None:
@@ -668,7 +721,7 @@ def _to_response(
                     )
                     for w in e.words
                 ]
-                if e.words
+                if e.words and e.kind != ANNOUNCEMENT
                 else None,
                 alternatives=[
                     PhraseAlternativesResponse(
@@ -683,9 +736,19 @@ def _to_response(
                     )
                     for pa in e.alternatives
                 ]
-                if e.alternatives
+                if e.alternatives and e.kind != ANNOUNCEMENT
                 else None,
                 accepted=e.accepted,
+                kind=e.kind,
+                repeat_count=e.repeat_count,
+                repeats=[
+                    AnnouncementLineResponse(
+                        text=line.text, start_time=line.start_time, end_time=line.end_time, known=line.known
+                    )
+                    for line in heard(e)
+                ]
+                if e.kind == ANNOUNCEMENT
+                else None,
             )
             for e in entries
         ]
@@ -1079,12 +1142,14 @@ async def submit_job(
     session: Session = Depends(get_session),
     current_user: AuthenticatedUser = Depends(require_permission("recording.upload")),
     jurisdiction: ActiveJurisdiction = Depends(_recording_jurisdiction),
+    announcements: bool = Depends(_announcements_on),
 ) -> JobResponse:
     # DIAAT-286: "did X submit Y". An idempotent replay is recorded too (detail.replayed).
     with audited("job.submit", current_user.id) as audit:
         job = await _submit_job(body, session, current_user, jurisdiction, audit)
         audit.object_id = job.id
-    return _to_response(job)
+    # A replay can return a job that has its transcript already.
+    return _to_response(job, announcements=announcements)
 
 
 def _replay(
@@ -1394,6 +1459,7 @@ async def get_job(
     job_id: UUID,
     session: Session = Depends(get_session),
     current_user: AuthenticatedUser = Depends(require_permission("recording.own")),
+    announcements: bool = Depends(_announcements_on),
 ) -> JobResponse:
     job = get_job_by_id(session, job_id)
     if not job:
@@ -1402,7 +1468,7 @@ async def get_job(
     _assert_job_owner(job, current_user, "transcript", "read")
     # DIAAT-286: a view only when the transcript is returned (not while processing).
     with audited("transcript.view", current_user.id, job.id) as audit:
-        response = _to_response(job)
+        response = _to_response(job, announcements=announcements)
         if response.dialogue_entries is None:
             audit.skip()
     return response
@@ -1414,6 +1480,7 @@ async def upload_baseline_transcript(
     file: UploadFile = File(...),
     session: Session = Depends(get_session),
     current_user: AuthenticatedUser = Depends(require_permission("recording.own")),
+    announcements: bool = Depends(_announcements_on),
 ) -> JobResponse:
     """Store a clerk-supplied reference transcript to compute a real WER against.
 
@@ -1470,7 +1537,7 @@ async def upload_baseline_transcript(
         session.add(job)
         session.commit()
         session.refresh(job)
-    return _to_response(job)
+    return _to_response(job, announcements=announcements)
 
 
 def _job_journey(job: SpeechBatchJob) -> Journey | None:
@@ -1577,18 +1644,37 @@ def _assert_job_owner(
         raise HTTPException(status_code=404, detail="Job not found")
 
 
+_ANNOUNCEMENT_NOT_EDITABLE = "This is an automated announcement: mark it as speech to change it"
+
+
 def _load_entry_for_correction(
-    session: Session, job_id: UUID, segment: str, current_user: AuthenticatedUser
+    session: Session,
+    job_id: UUID,
+    segment: str,
+    current_user: AuthenticatedUser,
+    *,
+    announcements: bool,
+    marking: bool = False,
 ) -> tuple[SpeechBatchJob, int, DialogueEntry]:
-    """Load the job and the segment whose id is `segment`."""
+    """Load the job and the segment whose id is `segment`.
+
+    An announcement section (DIAAT-458) is refused unless the caller is ``marking`` it as speech.
+    Switched off, a section stored with that mark is returned without it: it is shown and changed as
+    an ordinary section, and a caller that saves the entry (a correction, an acceptance, a rollback)
+    saves it unmarked, so that switching back on does not put a person's work out of sight. Marking
+    is then refused (403), after the access check, so that a mark on someone else's job is still
+    recorded as an ownership violation.
+    """
     job = get_job_by_id(session, job_id)
     if not job:
         raise HTTPException(status_code=404, detail="Job not found")
     _check_job_access(job, current_user, "transcript", "write")
+    if marking and not announcements:
+        raise HTTPException(status_code=403, detail="Automated announcements are not switched on")
     if job.status != JobStatus.SUCCEEDED or not job.dialogue_entries:
         raise HTTPException(status_code=422, detail="Job has no transcript to correct")
 
-    job.dialogue_entries = _entries_with_ids(job)
+    job.dialogue_entries = _entries_with_ids(job, announcements=announcements)
     index = next((i for i, raw in enumerate(job.dialogue_entries) if _entry_field(raw, "id") == segment), -1)
     if index < 0:
         raise HTTPException(
@@ -1598,7 +1684,13 @@ def _load_entry_for_correction(
                 "Reload the transcript and try again."
             ),
         )
-    return job, index, _to_dialogue_entry(job.dialogue_entries[index])
+    entry = _to_dialogue_entry(job.dialogue_entries[index])
+    if announcements and entry.kind == ANNOUNCEMENT and not marking:
+        raise HTTPException(status_code=422, detail=_ANNOUNCEMENT_NOT_EDITABLE)
+    if not announcements and entry.kind == ANNOUNCEMENT:
+        entry.kind = None
+        entry.repeat_count = None
+    return job, index, entry
 
 
 def _save_corrected_entry(
@@ -1633,6 +1725,7 @@ async def correct_segment(
     body: CorrectSegmentRequest,
     session: Session = Depends(get_session),
     current_user: AuthenticatedUser = Depends(require_permission("recording.own")),
+    announcements: bool = Depends(_announcements_on),
 ) -> JobResponse:
     """Record a clerk's whole-segment correction.
 
@@ -1642,7 +1735,9 @@ async def correct_segment(
     whole-segment override takes full precedence over any prior word-range
     corrections, so those are cleared.
     """
-    job, index, entry = _load_entry_for_correction(session, job_id, segment, current_user)
+    job, index, entry = _load_entry_for_correction(
+        session, job_id, segment, current_user, announcements=announcements
+    )
 
     previous_text = entry.effective_text()
     entry.settle_parts()
@@ -1679,7 +1774,7 @@ async def correct_segment(
     with audited("transcript.edit", current_user.id, job.id) as audit:
         audit.detail.update({"kind": "segment", "segment": segment})
         _save_corrected_entry(session, job, index, entry)
-    return _to_response(job)
+    return _to_response(job, announcements=announcements)
 
 
 @router.patch("/jobs/{job_id}/segments/{segment}/words", dependencies=[_job_in_jurisdiction(TRANSCRIPT)], response_model=JobResponse)
@@ -1689,13 +1784,16 @@ async def correct_word_range(
     body: CorrectWordRangeRequest,
     session: Session = Depends(get_session),
     current_user: AuthenticatedUser = Depends(require_permission("recording.own")),
+    announcements: bool = Depends(_announcements_on),
 ) -> JobResponse:
     """Record a clerk's correction for just a run of words within a segment.
 
     Unlike a whole-segment correction, this keeps confidence highlighting
     and playback-sync intact for every word outside the corrected range.
     """
-    job, index, entry = _load_entry_for_correction(session, job_id, segment, current_user)
+    job, index, entry = _load_entry_for_correction(
+        session, job_id, segment, current_user, announcements=announcements
+    )
 
     if not entry.words:
         raise HTTPException(status_code=422, detail="Segment has no word-level data to correct")
@@ -1803,7 +1901,7 @@ async def correct_word_range(
             }
         )
         _save_corrected_entry(session, job, index, entry)
-    return _to_response(job)
+    return _to_response(job, announcements=announcements)
 
 
 @router.post(
@@ -1816,13 +1914,16 @@ async def merge_segment_with_next(
     body: MergeNextRequest | None = None,
     session: Session = Depends(get_session),
     current_user: AuthenticatedUser = Depends(require_permission("recording.own")),
+    announcements: bool = Depends(_announcements_on),
 ) -> JobResponse:
     """Combine a segment with the one after it, e.g. to rejoin a sentence split across two.
 
     Segments after the pair move up one index. See merge_dialogue_entries for how
     corrections, history and per-word data are carried over.
     """
-    job, index, entry = _load_entry_for_correction(session, job_id, segment, current_user)
+    job, index, entry = _load_entry_for_correction(
+        session, job_id, segment, current_user, announcements=announcements
+    )
     if index + 1 >= len(job.dialogue_entries):
         raise HTTPException(status_code=422, detail="Segment has no next segment to combine with")
     next_raw = job.dialogue_entries[index + 1]
@@ -1834,6 +1935,8 @@ async def merge_segment_with_next(
                 "Reload the transcript and try again."
             ),
         )
+    if announcements and _entry_field(next_raw, "kind") == ANNOUNCEMENT:
+        raise HTTPException(status_code=422, detail="A segment cannot be combined with an automated announcement")
 
     merged = merge_dialogue_entries(entry, _to_dialogue_entry(next_raw))
     entries = list(job.dialogue_entries)
@@ -1841,7 +1944,7 @@ async def merge_segment_with_next(
     with audited("transcript.edit", current_user.id, job.id) as audit:
         audit.detail.update({"kind": "merge", "segment": segment})
         _save_entries(session, job, entries)
-    return _to_response(job)
+    return _to_response(job, announcements=announcements)
 
 
 @router.post("/jobs/{job_id}/segments/{segment}/rollback", dependencies=[_job_in_jurisdiction(TRANSCRIPT)], response_model=JobResponse)
@@ -1850,6 +1953,7 @@ async def rollback_segment(
     segment: str,
     session: Session = Depends(get_session),
     current_user: AuthenticatedUser = Depends(require_permission("recording.own")),
+    announcements: bool = Depends(_announcements_on),
 ) -> JobResponse:
     """Revert a segment entirely back to its original Speech Batch output.
 
@@ -1859,7 +1963,9 @@ async def rollback_segment(
     Batch produced it. It's a deliberate "start over" action, not one more
     logged change.
     """
-    job, index, entry = _load_entry_for_correction(session, job_id, segment, current_user)
+    job, index, entry = _load_entry_for_correction(
+        session, job_id, segment, current_user, announcements=announcements
+    )
 
     previous_text = entry.effective_text()
     if previous_text == entry.text and not entry.accepted:
@@ -1881,7 +1987,7 @@ async def rollback_segment(
     with audited("transcript.rollback", current_user.id, job.id) as audit:
         audit.detail.update({"kind": "reset", "segment": segment})
         _save_corrected_entry(session, job, index, entry)
-    return _to_response(job)
+    return _to_response(job, announcements=announcements)
 
 
 @router.post("/jobs/{job_id}/segments/{segment}/accept", dependencies=[_job_in_jurisdiction(TRANSCRIPT)], response_model=JobResponse)
@@ -1890,6 +1996,7 @@ async def accept_segment(
     segment: str,
     session: Session = Depends(get_session),
     current_user: AuthenticatedUser = Depends(require_permission("recording.own")),
+    announcements: bool = Depends(_announcements_on),
 ) -> JobResponse:
     """Mark a segment as reviewed/accepted without editing its text.
 
@@ -1907,7 +2014,9 @@ async def accept_segment(
     compare against — no correction was made). needs_review filtering
     additionally excludes entries with accepted=True (see compute_accuracy).
     """
-    job, index, entry = _load_entry_for_correction(session, job_id, segment, current_user)
+    job, index, entry = _load_entry_for_correction(
+        session, job_id, segment, current_user, announcements=announcements
+    )
 
     if entry.accepted:
         raise HTTPException(status_code=422, detail="Segment has already been accepted")
@@ -1928,7 +2037,7 @@ async def accept_segment(
     with audited("transcript.accept", current_user.id, job.id) as audit:
         audit.detail.update({"segment": segment})
         _save_corrected_entry(session, job, index, entry)
-    return _to_response(job)
+    return _to_response(job, announcements=announcements)
 
 
 @router.patch(
@@ -1942,6 +2051,7 @@ async def rename_speaker(
     body: RenameSpeakerRequest,
     session: Session = Depends(get_session),
     current_user: AuthenticatedUser = Depends(require_permission("recording.own")),
+    announcements: bool = Depends(_announcements_on),
 ) -> JobResponse:
     """Rename the speaker of one segment, or of every segment that shares its speaker.
 
@@ -1949,15 +2059,25 @@ async def rename_speaker(
     label: the label is the only participant identity a transcript holds.
     A speaker name is not a text correction, so it is not recorded in
     correction_history and a segment rollback leaves it alone.
+
+    An announcement section (DIAAT-458) is left out of apply_to_all: nothing
+    changes it until it is marked as speech, and it then has the label it had.
     """
-    job, index, entry = _load_entry_for_correction(session, job_id, segment, current_user)
+    job, index, entry = _load_entry_for_correction(
+        session, job_id, segment, current_user, announcements=announcements
+    )
 
     if body.speaker == entry.speaker:
-        return _to_response(job)
+        return _to_response(job, announcements=announcements)
 
     entries = list(job.dialogue_entries)
     targets = (
-        [i for i, raw in enumerate(entries) if _entry_field(raw, "speaker", "") == entry.speaker]
+        [
+            i
+            for i, raw in enumerate(entries)
+            if _entry_field(raw, "speaker", "") == entry.speaker
+            and not (announcements and _entry_field(raw, "kind") == ANNOUNCEMENT)
+        ]
         if body.apply_to_all
         else [index]
     )
@@ -1970,7 +2090,62 @@ async def rename_speaker(
     with audited("transcript.rename_speaker", current_user.id, job.id) as audit:
         audit.detail.update({"segment": segment, "apply_to_all": body.apply_to_all, "segments_changed": len(targets)})
         _save_entries(session, job, entries)
-    return _to_response(job)
+    return _to_response(job, announcements=announcements)
+
+
+@router.patch(
+    "/jobs/{job_id}/segments/{segment}/kind",
+    dependencies=[_job_in_jurisdiction(TRANSCRIPT)],
+    response_model=JobResponse,
+)
+async def set_segment_kind(
+    job_id: UUID,
+    segment: str,
+    body: SegmentKindRequest,
+    session: Session = Depends(get_session),
+    current_user: AuthenticatedUser = Depends(require_permission("recording.own")),
+    announcements: bool = Depends(_announcements_on),
+) -> JobResponse:
+    """Say that a section is speech, or an automated announcement (DIAAT-458).
+
+    The rule that recognises announcements (stt/announcements.py) can be wrong both ways: this is
+    how a person overrules it, and takes it back. Marking as speech an announcement section, or
+    one time it was heard (``phrase_index``, which divides the section round that phrase), brings
+    the text back as an ordinary section, which the rule then leaves alone. Marking a section as
+    an announcement covers a message the rule missed. Nothing is removed either way, and like a
+    speaker name it is not a text correction, so it is not in correction_history.
+    """
+    job, index, entry = _load_entry_for_correction(
+        session, job_id, segment, current_user, announcements=announcements, marking=True
+    )
+    if body.kind == ANNOUNCEMENT and entry.kind == ANNOUNCEMENT:
+        raise HTTPException(status_code=422, detail="Segment is already marked as an announcement")
+    if body.kind == SPEECH and entry.kind != ANNOUNCEMENT:
+        raise HTTPException(status_code=422, detail="Segment is not an automated announcement")
+    if body.phrase_index is not None and body.kind != SPEECH:
+        raise HTTPException(status_code=422, detail="phrase_index applies only when marking as speech")
+
+    entries = list(job.dialogue_entries)
+    if body.kind == ANNOUNCEMENT:
+        replacement = [as_announcement(entries[index])]
+    else:
+        try:
+            replacement = as_speech(entries[index], body.phrase_index)
+        except NoSuchPhraseError:
+            raise HTTPException(status_code=422, detail="No such phrase in this section") from None
+    entries[index : index + 1] = replacement
+
+    with audited("transcript.edit", current_user.id, job.id) as audit:
+        audit.detail.update(
+            {
+                "kind": f"mark_{body.kind}",
+                "segment": segment,
+                "phrase_index": body.phrase_index,
+                "segments": [section["id"] for section in replacement],
+            }
+        )
+        _save_entries(session, job, entries)
+    return _to_response(job, announcements=announcements)
 
 
 @router.post(
@@ -1983,6 +2158,7 @@ async def rollback_to_history_entry(
     history_index: int,
     session: Session = Depends(get_session),
     current_user: AuthenticatedUser = Depends(require_permission("recording.own")),
+    announcements: bool = Depends(_announcements_on),
 ) -> JobResponse:
     """Revert a segment to how it looked immediately before one specific past edit.
 
@@ -1997,7 +2173,9 @@ async def rollback_to_history_entry(
     since reverting to an arbitrary point in time no longer has a clean
     correspondence to the original word positions in that case.
     """
-    job, index, entry = _load_entry_for_correction(session, job_id, segment, current_user)
+    job, index, entry = _load_entry_for_correction(
+        session, job_id, segment, current_user, announcements=announcements
+    )
 
     history = entry.correction_history or []
     if history_index < 0 or history_index >= len(history):
@@ -2095,7 +2273,7 @@ async def rollback_to_history_entry(
     with audited("transcript.rollback", current_user.id, job.id) as audit:
         audit.detail.update({"kind": "history_entry", "segment": segment, "history_index": history_index})
         _save_corrected_entry(session, job, index, entry)
-    return _to_response(job)
+    return _to_response(job, announcements=announcements)
 
 
 class HistoryItemResponse(BaseModel):
@@ -2471,6 +2649,7 @@ async def get_hearing(
     jurisdiction: ActiveJurisdiction = Depends(_recording_jurisdiction),
     day: UUID | None = Query(default=None, description="Only this day's transcript (a job_id of the hearing)"),
     transcripts: bool = Query(default=True, description="false: no day's transcript, whatever ``day`` says"),
+    announcements: bool = Depends(_announcements_on),
 ) -> HearingResponse:
     """The hearing and every day in order, each with its transcript (with ``day``, only that day's; with
     ``transcripts=false``, none: a page loads each day's on its own, as a multi-day hearing's transcripts
@@ -2486,7 +2665,14 @@ async def get_hearing(
     with audited("transcript.view", current_user.id, hearing_id, "hearing") as audit:
         responses = [
             HearingDayResponse(
-                **dict(_to_response(each, with_transcript=transcripts and day in (None, each.id), parts=parts)),
+                **dict(
+                    _to_response(
+                        each,
+                        announcements=announcements,
+                        with_transcript=transcripts and day in (None, each.id),
+                        parts=parts,
+                    )
+                ),
                 day_number=number,
             )
             for number, each in enumerate(days, start=1)

@@ -205,6 +205,9 @@
   "PATCH /api/v1/jobs/{job_id}/segments/{segment}": [
     "recording.own"
   ],
+  "PATCH /api/v1/jobs/{job_id}/segments/{segment}/kind": [
+    "recording.own"
+  ],
   "PATCH /api/v1/jobs/{job_id}/segments/{segment}/speaker": [
     "recording.own"
   ],

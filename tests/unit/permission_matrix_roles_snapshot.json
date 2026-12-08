@@ -191,6 +191,9 @@
   "PATCH /api/v1/jobs/{job_id}/segments/{segment}": [
     "Judge"
   ],
+  "PATCH /api/v1/jobs/{job_id}/segments/{segment}/kind": [
+    "Judge"
+  ],
   "PATCH /api/v1/jobs/{job_id}/segments/{segment}/speaker": [
     "Judge"
   ],

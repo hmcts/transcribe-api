@@ -24,6 +24,16 @@ with no row has its default, which comes from configuration. The flags:
     DELETE /api/v1/jobs/{id} deletes one day of a hearing that has others, and PATCH
     /api/v1/jobs/{id}/hearing-date changes a day's date. Default: ``MULTI_DAY_HEARINGS`` (false).
 
+``transcript_announcements``
+    DIAAT-458. Whether automated announcements in a hearing recording's transcript (the message a
+    conferencing platform repeats while people wait) are recognised when the transcript is read
+    (stt/announcements.py): such a section is marked and left out of the accuracy figures, and
+    PATCH /api/v1/jobs/{id}/segments/{segment}/kind marks a section either way. Off, a transcript
+    is returned as it always was, whatever marks it holds, except where it was edited while the
+    flag was on: a section divided round an announcement stays divided (no words are lost), and
+    an announcement keeps the speaker name it had if that speaker was renamed throughout.
+    Default: ``TRANSCRIPT_ANNOUNCEMENTS`` (false).
+
 A flag is read with a short in-process cache (``CACHE_TTL_SECONDS``, 5 s): the permission check
 reads ``dictation_enabled`` on every dictation request, and that is one database read per five
 seconds per process instead of one per request. A change made through this process
@@ -60,6 +70,7 @@ DICTATION_ENABLED = "dictation_enabled"
 ASYNC_UPLOAD_PREPARATION = "async_upload_preparation"
 LONG_RECORDINGS_ENABLED = "long_recordings_enabled"
 MULTI_DAY_HEARINGS = "multi_day_hearings"
+TRANSCRIPT_ANNOUNCEMENTS = "transcript_announcements"
 
 # Every flag, with the setting its default comes from.
 FLAG_DEFAULTS: dict[str, str] = {
@@ -67,6 +78,7 @@ FLAG_DEFAULTS: dict[str, str] = {
     ASYNC_UPLOAD_PREPARATION: "ASYNC_UPLOAD_PREPARATION",
     LONG_RECORDINGS_ENABLED: "LONG_RECORDINGS_ENABLED",
     MULTI_DAY_HEARINGS: "MULTI_DAY_HEARINGS",
+    TRANSCRIPT_ANNOUNCEMENTS: "TRANSCRIPT_ANNOUNCEMENTS",
 }
 # What each flag does, for the admin list.
 FLAG_DESCRIPTIONS: dict[str, str] = {
@@ -82,6 +94,10 @@ FLAG_DESCRIPTIONS: dict[str, str] = {
     MULTI_DAY_HEARINGS: (
         "Whether a Judge can add recordings of further days to a hearing, delete one day of a hearing "
         "and change a day's date."
+    ),
+    TRANSCRIPT_ANNOUNCEMENTS: (
+        "Recognise automated announcements in a hearing transcript (the message repeated while people wait "
+        "for the hearing to start), so they can be shown as one line and left out of the accuracy figures."
     ),
 }
 # The flags a flag needs on as well before it does anything (stt/recording_limits.py), so the admin
@@ -180,6 +196,11 @@ def is_long_recordings_enabled() -> bool:
 def is_multi_day_hearings_enabled() -> bool:
     """Whether a hearing can have days added, deleted one at a time and redated (DIAAT-428)."""
     return flag_value(MULTI_DAY_HEARINGS)
+
+
+def is_transcript_announcements_enabled() -> bool:
+    """Whether automated announcements in a transcript are recognised (DIAAT-458)."""
+    return flag_value(TRANSCRIPT_ANNOUNCEMENTS)
 
 
 @dataclass(frozen=True)

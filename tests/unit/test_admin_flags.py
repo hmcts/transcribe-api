@@ -19,8 +19,14 @@ from transcribe_api.runtime import settings_dictation
 
 pytestmark = [pytest.mark.real_jurisdictions, pytest.mark.real_feature_flags]
 
-# DIAAT-408 added the last two: off by default.
-ALL_FLAGS = ["dictation_enabled", "async_upload_preparation", "long_recordings_enabled", "multi_day_hearings"]
+# All but the first are off by default.
+ALL_FLAGS = [
+    "dictation_enabled",
+    "async_upload_preparation",
+    "long_recordings_enabled",
+    "multi_day_hearings",
+    "transcript_announcements",
+]
 
 
 @pytest.fixture

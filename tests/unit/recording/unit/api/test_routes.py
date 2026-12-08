@@ -27,7 +27,7 @@ _M4A = tone(".m4a", 1)
 def _sid(job: SpeechBatchJob, index: int = 0) -> str:
     from transcribe_api.api.routes_recording import _entries_with_ids
 
-    return _entries_with_ids(job)[index]["id"]
+    return _entries_with_ids(job, announcements=False)[index]["id"]
 
 
 def _make_job(
