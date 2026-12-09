@@ -247,7 +247,12 @@ mutmut forks a process per mutant run. On a Mac, set `OBJC_DISABLE_INITIALIZE_FO
 `PGGSSENCMODE=disable`: macOS aborts a forked process that touches Objective-C or Kerberos (which libpq tries before
 connecting to Postgres), and each abort leaves a "Python quit unexpectedly" report. mutmut first runs the selected tests
 without mutants, and stops if any fails (on a Mac, Homebrew's ffmpeg has no libvorbis, so the two `.ogg` probe tests
-do). The Azurite tests are left out (`-m "not azurite"` in
+do). Given a job's patterns, it runs their tests in an order set by Python's hash seed, so a test that depends on
+state another test left behind fails only on some nights. Each job sets `PYTHONHASHSEED` to the run's number, which a
+re-run keeps. To replay a night's order, check out that night's commit and delete `mutants/` (mutmut copies over an
+old one, so deleted tests stay in it). Then run `PYTHONHASHSEED=<run number> uv run mutmut run` with the job's patterns
+from the workflow, each quoted. Without patterns, mutmut runs `tests/unit/` in file order.
+The Azurite tests are left out (`-m "not azurite"` in
 `[tool.mutmut]`): they need Docker, and the in-memory store runs the same storage contract.
 `tests/unit/test_source_has_no_test_only_code.py` is left out too (`--ignore`): its tests read `src/` as text, and
 mutmut's copy holds each function once per mutant, so their line counts cannot match. No mutant changes that text, so

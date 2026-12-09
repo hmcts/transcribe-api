@@ -167,6 +167,15 @@ def every_user_is_an_iac_judge(request: pytest.FixtureRequest, monkeypatch: pyte
 
 
 @pytest.fixture(autouse=True)
+def no_jurisdiction_has_been_warned_about(monkeypatch: pytest.MonkeyPatch):
+    """DIAAT-409: parse_settings warns about a jurisdiction's unknown settings once per process, so a test
+    that expects the warning would pass or fail by the order the tests ran in."""
+    from transcribe_api.domain import jurisdictions
+
+    monkeypatch.setattr(jurisdictions, "_warned_about", set())
+
+
+@pytest.fixture(autouse=True)
 def feature_flags_are_not_stored(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch):
     """DIAAT-388: no test reads the system_feature_flag table (and so connects to a database)
     from every dictation request: no flag has a row, so each has its default (the

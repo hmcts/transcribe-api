@@ -38,6 +38,8 @@ jobs:
             patterns: transcribe_api.stt.*
     env:
       PATTERNS: ${{ matrix.patterns }}
+      # mutmut's test order follows the hash seed: pinned to the run, so a failed night can be replayed
+      PYTHONHASHSEED: ${{ github.run_number }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
