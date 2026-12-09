@@ -28,7 +28,7 @@ from transcribe_api.api.app import create_app
 from transcribe_api.domain.auth.app_token import Context
 from transcribe_api.domain.auth.auth_models_recording import AuthenticatedUser
 from transcribe_api.domain.auth.dependencies_recording import get_current_user
-from transcribe_api.domain.hearings import find_hearing, name_hearing
+from transcribe_api.domain.hearings import find_hearing, name_hearing, store_unstored_hearing
 from transcribe_api.domain.models_recording import Hearing, JobStatus, SpeechBatchJob, TranscriptionJobPart, User
 from transcribe_api.runtime import settings_dictation
 from transcribe_api.runtime.blob_recording import AsyncAzureBlobManager
@@ -1130,6 +1130,64 @@ def test_a_job_from_before_hearings_is_stored_as_its_hearing_when_renamed(client
         [str(legacy.id)],
     )
     assert (_stored_reference(engine, legacy.id), _job(engine, legacy.id).hearing_id) == ("PA/1/2026", legacy.id)
+
+
+@pytest.mark.parametrize("stored_by", ["adding a recording", "renaming"])
+def test_a_job_from_before_hearings_keeps_the_date_it_was_given_once_stored(client, engine, multi_day, stored_by):
+    legacy = _day(engine, None, created=datetime(2026, 7, 1, 23, 30, tzinfo=UTC))
+    moved = client.patch(f"/api/v1/jobs/{legacy.id}/hearing-date", json={"hearing_date": "2026-06-30"})
+    assert moved.status_code == 200
+
+    if stored_by == "adding a recording":
+        assert _submit(client, hearing_id=str(legacy.id)).status_code == 201
+    else:
+        assert _rename(client, legacy.id, "PA/1/2026").status_code == 200
+
+    stored = _job(engine, legacy.id)
+    assert (stored.hearing_id, stored.hearing_date) == (legacy.id, date(2026, 6, 30))
+
+
+def test_a_job_from_before_hearings_deleted_as_it_is_renamed_is_not_found_and_leaves_no_hearing(
+    client, engine, monkeypatch
+):
+    legacy = _day(engine, None)
+
+    def deleted_first(session, record, case_reference):
+        with Session(engine) as other:
+            other.delete(other.get(SpeechBatchJob, legacy.id))
+            other.commit()
+        return name_hearing(session, record, case_reference)
+
+    monkeypatch.setattr("transcribe_api.api.routes_recording.name_hearing", deleted_first)
+
+    assert _rename(client, legacy.id, "PA/1/2026").status_code == 404
+    with Session(engine) as session:
+        assert session.get(Hearing, legacy.id) is None
+
+
+def test_a_job_from_before_hearings_given_a_day_and_deleted_as_it_is_renamed_names_the_hearing_left(
+    client, engine, multi_day, monkeypatch
+):
+    legacy = _day(engine, None)
+    added = []
+
+    def given_a_day_and_deleted_first(session, record, case_reference):
+        with Session(engine) as other:
+            store_unstored_hearing(other, record)
+        added.append(_day(engine, legacy.id, day=date(2026, 12, 2)))
+        with Session(engine) as other:
+            other.delete(other.get(SpeechBatchJob, legacy.id))
+            other.commit()
+        return name_hearing(session, record, case_reference)
+
+    monkeypatch.setattr("transcribe_api.api.routes_recording.name_hearing", given_a_day_and_deleted_first)
+
+    response = _rename(client, legacy.id, "PA/1/2026")
+
+    assert response.status_code == 200
+    assert [day["job_id"] for day in response.json()["days"]] == [str(added[0].id)]
+    with Session(engine) as session:
+        assert session.get(Hearing, legacy.id).metadata_["case_reference"] == "PA/1/2026"
 
 
 @pytest.mark.parametrize(

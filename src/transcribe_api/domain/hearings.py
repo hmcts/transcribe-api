@@ -9,8 +9,8 @@ is added to.
 
 Rolling deploys: ``hearing_id`` and ``hearing_date`` are nullable until a later migration makes them
 required, so a job written by the previous release has neither. Such a job is a one-day hearing whose id
-is the job's, dated the day it was uploaded in London (``hearing_of``, ``day_date``, ``find_hearing``):
-the hearing 0019 would have made of it.
+is the job's, dated the day it was uploaded in London unless its judge has given it a date since
+(``hearing_of``, ``day_date``, ``find_hearing``): the hearing 0019 would have made of it.
 """
 
 from __future__ import annotations
@@ -207,9 +207,9 @@ def new_hearing(session: Session, *, hearing_id: UUID, user_id: UUID, jurisdicti
 
 
 def store_unstored_hearing(session: Session, record: HearingRecord) -> None:
-    """Make the job from before hearings a stored one-day hearing (a day is being added to it), as 0019
-    would have, and commit at once: no lock on the job is held while the new day is prepared. Two requests
-    doing it together store it once."""
+    """Make the job from before hearings a stored one-day hearing (a day is being added to it, or it is being
+    renamed), as 0019 would have but keeping a date its judge has given it since, and commit at once: no lock
+    on the job is held while the new day is prepared. Two requests doing it together store it once."""
     created = record.created_datetime or _now()
     session.execute(
         _insert_for(session)(Hearing.__table__)
@@ -225,17 +225,28 @@ def store_unstored_hearing(session: Session, record: HearingRecord) -> None:
     session.execute(
         sa_update(SpeechBatchJob)
         .where(col(SpeechBatchJob.id) == record.id, col(SpeechBatchJob.hearing_id).is_(None))
-        .values(hearing_id=record.id, hearing_date=london_date(created))
+        .values(
+            hearing_id=record.id,
+            hearing_date=func.coalesce(col(SpeechBatchJob.hearing_date), london_date(created)),
+        )
     )
     session.commit()
 
 
 def name_hearing(session: Session, record: HearingRecord, case_reference: str) -> bool:
     """Give the hearing the case reference its judge typed (DIAAT-459), and commit. A job from before hearings
-    is stored as a hearing first, as when a day is added to it. False if the hearing is gone. The row's lock
-    leaves its key alone, so it does not wait for a day being added, which holds the key (find_hearing)."""
+    is stored as a hearing first, as when a day is added to it, but only while the job is held against
+    deletion: stored after the job was deleted, the hearing would have no day, so no list would show it and
+    nothing would delete it. False if the hearing is gone. The hearing row's lock leaves its key alone, so it
+    does not wait for a day being added, which holds the key (find_hearing)."""
     if not record.stored:
-        store_unstored_hearing(session, record)
+        job_held = session.exec(
+            select(SpeechBatchJob.id)
+            .where(col(SpeechBatchJob.id) == record.id)
+            .with_for_update(read=True, key_share=True)
+        ).first()
+        if job_held is not None:
+            store_unstored_hearing(session, record)
     hearing = session.exec(
         select(Hearing)
         .where(col(Hearing.id) == record.id)

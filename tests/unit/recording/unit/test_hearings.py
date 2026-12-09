@@ -14,6 +14,7 @@ from uuid import UUID, uuid4
 
 import pytest
 from sqlalchemy import text
+from sqlalchemy.exc import OperationalError
 from sqlmodel import Session
 
 from tests.unit.recording.unit.async_upload_helpers import USER_ID, add_job, new_engine
@@ -205,11 +206,15 @@ def test_the_hearing_goes_once_it_has_no_day_left(engine):
         assert session.get(Hearing, hearing_id) is None
 
 
-def test_a_job_from_before_hearings_is_stored_as_its_hearing_once_on_postgres(fresh_postgres):
+@pytest.mark.parametrize(("given", "dated"), [(None, date(2026, 7, 2)), (date(2026, 6, 30), date(2026, 6, 30))])
+def test_a_job_from_before_hearings_is_stored_as_its_hearing_once_on_postgres(fresh_postgres, given, dated):
     created = datetime(2026, 7, 1, 23, 30, tzinfo=UTC)
     with Session(fresh_postgres) as session:
         job = SpeechBatchJob(
-            audio_url="https://x/a.wav", created_datetime=created, metadata_={"case_reference": "PA/1"}
+            audio_url="https://x/a.wav",
+            created_datetime=created,
+            hearing_date=given,
+            metadata_={"case_reference": "PA/1"},
         )
         session.add(job)
         session.commit()
@@ -220,7 +225,7 @@ def test_a_job_from_before_hearings_is_stored_as_its_hearing_once_on_postgres(fr
         stored = hearings.find_hearing(session, job.id, lock=True)
         session.refresh(job)
         assert stored.stored and stored.metadata == {"case_reference": "PA/1"}
-        assert (job.hearing_id, job.hearing_date) == (job.id, date(2026, 7, 2))
+        assert (job.hearing_id, job.hearing_date) == (job.id, dated)
 
 
 # DIAAT-459: what a recording's file name says. Made-up names only.
@@ -350,6 +355,29 @@ def test_a_hearing_gone_before_it_is_named_is_not_named(engine):
         session.delete(session.get(Hearing, hearing_id))
         session.commit()
         assert hearings.name_hearing(session, record, "PA/1/2026") is False
+
+
+def test_a_job_from_before_hearings_is_not_deleted_while_it_is_stored_to_be_named_on_postgres(
+    fresh_postgres, monkeypatch
+):
+    with Session(fresh_postgres) as session:
+        job = SpeechBatchJob(audio_url="https://x/a.wav", created_datetime=T0)
+        session.add(job)
+        session.commit()
+        job_id = job.id
+    storing = hearings.store_unstored_hearing
+
+    def stored_while_a_delete_waits(session, record):
+        with pytest.raises(OperationalError, match="lock timeout"), fresh_postgres.begin() as deleting:
+            deleting.execute(text("SET LOCAL lock_timeout = '100ms'"))
+            deleting.execute(text("DELETE FROM transcription_job WHERE id = :id"), {"id": record.id})
+        storing(session, record)
+
+    monkeypatch.setattr(hearings, "store_unstored_hearing", stored_while_a_delete_waits)
+
+    with Session(fresh_postgres) as session:
+        assert hearings.name_hearing(session, hearings.find_hearing(session, job_id), "PA/1/2026")
+        assert session.get(SpeechBatchJob, job_id).hearing_id == job_id
 
 
 def test_a_job_shows_the_case_number_in_its_name_for_a_reference_made_from_that_name():
