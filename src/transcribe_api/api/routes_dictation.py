@@ -1458,7 +1458,9 @@ async def save_live_transcription_submission(
         _require_decision_template(jurisdiction)
         plan = None
     else:
-        plan = await asyncio.to_thread(_uploaded_template_plan, request, jurisdiction, current_user.id)
+        plan = await asyncio.to_thread(
+            _uploaded_template_plan, request, jurisdiction, current_user.id, current_user.name or ""
+        )
     # DIAAT-276: the submission is a journey; the transcription it creates is related
     # on the transcript.available event.
     submission_id = uuid.uuid4()
@@ -1538,7 +1540,7 @@ def _render_uploaded_template(*, content: bytes, texts: dict[str, BoxContent], o
 
 
 def _uploaded_template_plan(
-    request: LiveTranscriptionSubmissionRequest, jurisdiction: ActiveJurisdiction, user_id: UUID
+    request: LiveTranscriptionSubmissionRequest, jurisdiction: ActiveJurisdiction, user_id: UUID, judge_name: str = ""
 ) -> _DocumentPlan:
     """The judge's chosen template, filled with their values: 404 when they cannot
     choose it (a draft, or in test and they are not in the test group: DIAAT-347),
@@ -1585,7 +1587,9 @@ def _uploaded_template_plan(
             request.values or {},
             jurisdiction_id=jurisdiction.id,
             jurisdiction_name=jurisdiction.current.shown_name,
+            decision_template=jurisdiction.settings.template == TEMPLATE_IAC_DECISION,
             dictated=dictated_texts(fields, sections, transcript, request.notes),
+            judge_name=judge_name,
         )
     except jurisdiction_templates.TemplateValuesError as exc:
         raise HTTPException(

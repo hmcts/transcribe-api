@@ -39,8 +39,10 @@ from sqlalchemy.orm import defer
 from sqlmodel import Session, select
 
 from transcribe_api import setting_history
+from transcribe_api.documents.content_lists import LEGAL_FRAMEWORKS, TITLE, ContentList, by_id, content_lists
 from transcribe_api.documents.content_loader import get_document_content
 from transcribe_api.documents.uploaded_templates import (
+    LIST_TYPES,
     NOT_ASKED,
     Box,
     BoxContent,
@@ -54,12 +56,16 @@ from transcribe_api.documents.uploaded_templates import (
     field_problems,
     fill_template,
     find_boxes,
+    link_lists,
+    list_problems,
     merge_fields,
+    modernise,
     normalise_fields,
     propose_field,
 )
 from transcribe_api.domain.auth.permissions import ROLE_JURISDICTION_ADMIN
 from transcribe_api.domain.jurisdiction_stages import STAGE_DRAFT, STAGE_LIVE, STAGE_TEST, STAGES, sees_template
+from transcribe_api.domain.jurisdictions import TEMPLATE_IAC_DECISION, parse_settings
 from transcribe_api.domain.models_dictation import (
     LIVE_DRAFT_MAX_AGE,
     Jurisdiction,
@@ -104,7 +110,8 @@ def boxes_of(row: JurisdictionTemplate) -> list[Box]:
 
 
 def fields_of(row: JurisdictionTemplate) -> list[TemplateField]:
-    return [TemplateField.model_validate(f) for f in row.fields]
+    """The template's fields, those saved before content lists as their new types."""
+    return modernise([TemplateField.model_validate(f) for f in row.fields])
 
 
 def problems_of(row: JurisdictionTemplate) -> list[str]:
@@ -183,6 +190,7 @@ def add_template(
     jurisdiction = _jurisdiction(session, code)
     boxes = _read_file(data)
     unique = _unique_name(session, jurisdiction.id, _default_name(file_name))
+    lists = lists_of(jurisdiction)
     row = JurisdictionTemplate(
         jurisdiction_id=jurisdiction.id,
         name=unique,
@@ -190,7 +198,7 @@ def add_template(
         content=data,
         sha256=hashlib.sha256(data).hexdigest(),
         boxes=[b.to_record() for b in boxes],
-        fields=[propose_field(b).stored() for b in boxes],
+        fields=[f.stored() for f in link_lists([propose_field(b, lists) for b in boxes])],
         stage=STAGE_DRAFT,
         enabled=False,
     )
@@ -273,12 +281,14 @@ def update_template(
     row = _template(session, code, template_id, lock=True)
     _check_version(row, expected_version)
     setting_history.catch_up(session, row)
-    problems = field_problems(boxes_of(row), fields) + framework_problems(row.jurisdiction_id, fields, stage)
+    fields = normalise_fields(fields)
+    lists = lists_of(_jurisdiction(session, code))
+    problems = field_problems(boxes_of(row), fields) + list_problems(fields, lists, judges_choose=stage != STAGE_DRAFT)
     if problems:
         raise TemplateProblemsError(problems)
     row.name = _name(name)
     row.service = (service or "").strip()[:MAX_NAME_LENGTH] or None
-    row.fields = [f.stored() for f in normalise_fields(fields)]
+    row.fields = [f.stored() for f in fields]
     if stage not in STAGES:
         msg = f"The stage must be one of {', '.join(STAGES)}"
         raise AdminError(msg)
@@ -323,7 +333,9 @@ def restore_template(
     except ValueError as exc:
         msg = f"Version {number} cannot be put back: {exc}"
         raise AdminError(msg) from None
-    problems = field_problems(boxes, fields) + framework_problems(row.jurisdiction_id, fields, row.stage)
+    problems = field_problems(boxes, fields) + list_problems(
+        fields, lists_of(_jurisdiction(session, code)), judges_choose=row.stage != STAGE_DRAFT
+    )
     if problems and row.stage != STAGE_DRAFT:
         raise TemplateProblemsError(problems)
     setting_history.catch_up(session, row)
@@ -393,7 +405,7 @@ def add_from_base(session: Session, code: str, base_id: UUID, *, saved_by: UUID 
         content=base.content,
         sha256=base.sha256,
         boxes=base.boxes,
-        fields=base.fields,
+        fields=[f.stored() for f in _with_own_lists(fields_of(base), lists_of(home), lists_of(jurisdiction))],
         stage=STAGE_DRAFT,
         enabled=False,
         started_from={
@@ -409,6 +421,48 @@ def add_from_base(session: Session, code: str, base_id: UUID, *, saved_by: UUID 
     _commit(session, unique)
     session.refresh(row)
     return row
+
+
+def _with_own_lists(
+    fields: list[TemplateField], theirs: list[ContentList], ours: list[ContentList]
+) -> list[TemplateField]:
+    """A copied template's fields, choosing from the jurisdiction's own lists: nothing is
+    shared, so each list the base chose from is the copy's list of the same name, each
+    part printed its part of the same name, and each item a paragraph depends on its item
+    of the same title. One with no such list keeps the base's, and the admin is asked to
+    choose one of their own before it can be saved (list_problems)."""
+    own_by_name = {lst.name.casefold(): lst for lst in ours}
+    pairs = {lst.id: (lst, own_by_name[lst.name.casefold()]) for lst in theirs if lst.name.casefold() in own_by_name}
+
+    def same_name(found: Any, among: tuple[Any, ...] | list[Any], attribute: str) -> str | None:
+        name = getattr(found, attribute).casefold() if found else None
+        return next((x.id for x in among if getattr(x, attribute).casefold() == name), None)
+
+    def own_part(pair: tuple[ContentList, ContentList], part: str | None) -> str | None:
+        if not part or part == "title":
+            return part
+        return same_name(pair[0].part(part), pair[1].parts, "name") or part
+
+    pair_of = {f.tag: pairs[f.content_list] for f in fields if f.type in LIST_TYPES and f.content_list in pairs}
+    copied = []
+    for f in fields:
+        pair = pair_of.get(f.tag) or (pair_of.get(f.question or "") if f.type == "from_list" else None)
+        update: dict[str, Any] = {}
+        if pair is not None:
+            update = {"part": own_part(pair, f.part), "heading": own_part(pair, f.heading)}
+            if f.content_list:
+                update["content_list"] = pair[1].id
+        if f.rules:
+            rules = []
+            for rule in f.rules:
+                rule_pair = pair_of.get(rule.field)
+                if rule_pair is not None and rule.answer:
+                    answer = same_name(rule_pair[0].item(rule.answer), rule_pair[1].items, "title")
+                    rule = rule.model_copy(update={"answer": answer or rule.answer})
+                rules.append(rule)
+            update["rules"] = rules
+        copied.append(f.model_copy(update=update) if update else f)
+    return copied
 
 
 def delete_template(session: Session, code: str, template_id: UUID) -> str:
@@ -567,7 +621,7 @@ def template_version(
             continue
         # Every match has the same file and fields: one that cannot be used, none can.
         try:
-            fields = [TemplateField.model_validate(f) for f in snapshot["fields"]]
+            fields = modernise([TemplateField.model_validate(f) for f in snapshot["fields"]])
         except ValueError:
             return None
         if field_problems([Box.from_record(b) for b in snapshot["boxes"]], fields):
@@ -590,41 +644,32 @@ def template_version(
 # Filling a template: a judge's submission and the admin's preview (DIAAT-346) -----------
 
 
-def _ordered_frameworks(jurisdiction_id: UUID) -> list[dict[str, Any]]:
-    frameworks = get_document_content(jurisdiction_id).get("legal_frameworks") or []
-    return [f for f in sorted(frameworks, key=lambda f: f.get("rank", 0)) if f.get("id")]
+def uses_decision_template(jurisdiction: Jurisdiction) -> bool:
+    """Whether the jurisdiction uses the IAC's decision template: only then are its
+    hearing types and anonymity text its own (content_lists)."""
+    return parse_settings(jurisdiction.settings, jurisdiction.code).template == TEMPLATE_IAC_DECISION
 
 
-def legal_frameworks(jurisdiction_id: UUID) -> dict[str, str]:
-    """The jurisdiction's legal frameworks, as its Legal Text Manager keeps them: id ->
-    title, in their order. What a legal issues field offers."""
-    return {str(f["id"]): str(f.get("title") or f["id"]) for f in _ordered_frameworks(jurisdiction_id)}
+def jurisdiction_lists(jurisdiction_id: UUID, *, decision_template: bool) -> list[ContentList]:
+    """The jurisdiction's content lists, as its Legal Text Manager keeps them now."""
+    return content_lists(get_document_content(jurisdiction_id), decision_template=decision_template)
 
 
-def _requires_legal_issues(fields: list[TemplateField]) -> list[TemplateField]:
-    return [f for f in fields if f.type == "legal_issues" and f.required]
+def lists_of(jurisdiction: Jurisdiction) -> list[ContentList]:
+    return jurisdiction_lists(jurisdiction.id, decision_template=uses_decision_template(jurisdiction))
 
 
-def framework_problems(jurisdiction_id: UUID, fields: list[TemplateField], stage: str) -> list[str]:
-    """DIAAT-415: a template judges can choose (not a draft) cannot ask a required legal
-    issues question while its jurisdiction has no legal framework to offer: no judge
-    could answer it, so no decision could be submitted."""
-    required = _requires_legal_issues(fields)
-    if stage == STAGE_DRAFT or not required or legal_frameworks(jurisdiction_id):
-        return []
-    return [
-        f"“{f.label}” must be answered, but this jurisdiction has no legal frameworks to choose "
-        "from yet. Ask its Legal Text Manager to add one in Document Content, or make the "
-        "question optional."
-        for f in required
-    ]
+def _requires_from(fields: list[TemplateField], list_id: str) -> list[TemplateField]:
+    """The required questions choosing from the list ``list_id``."""
+    return [f for f in fields if f.type in LIST_TYPES and f.content_list == list_id and f.required]
 
 
 @dataclass(frozen=True)
 class FrameworksNeeded:
-    """What keeps a jurisdiction's last legal framework (DIAAT-415), by template name:
-    templates judges can choose, and templates of unfinished decisions (a draft keeps the
-    version it started with, DIAAT-339), whose required legal issues question asks for one."""
+    """What keeps a list's last item a judge can choose (DIAAT-415: the last legal
+    framework), by template name: templates judges can choose, and templates of unfinished
+    decisions (a draft keeps the version it started with, DIAAT-339), whose required
+    question chooses from it."""
 
     templates: list[str]
     drafts: list[str]
@@ -633,47 +678,61 @@ class FrameworksNeeded:
         return bool(self.templates or self.drafts)
 
 
-def frameworks_needed(session: Session, jurisdiction_id: UUID) -> FrameworksNeeded:
-    rows = session.exec(
-        select(JurisdictionTemplate)
-        .options(defer(JurisdictionTemplate.content))  # type: ignore[arg-type]
-        .where(JurisdictionTemplate.jurisdiction_id == jurisdiction_id)
-        .order_by(JurisdictionTemplate.name)
-    ).all()
-    templates = [row.name for row in rows if row.stage != STAGE_DRAFT and _requires_legal_issues(fields_of(row))]
-    return FrameworksNeeded(templates=templates, drafts=_drafts_needing_frameworks(session, jurisdiction_id, rows))
+def frameworks_needed(session: Session, jurisdiction_id: UUID, list_id: str = LEGAL_FRAMEWORKS) -> FrameworksNeeded:
+    rows = _templates_without_files(session, jurisdiction_id)
+    templates = [row.name for row in rows if row.stage != STAGE_DRAFT and _requires_from(fields_of(row), list_id)]
+    return FrameworksNeeded(templates=templates, drafts=_drafts_needing(session, jurisdiction_id, rows, list_id))
 
 
-def _drafts_needing_frameworks(session: Session, jurisdiction_id: UUID, rows: list[JurisdictionTemplate]) -> list[str]:
-    """The templates whose version an unfinished decision in the jurisdiction started with
-    asks a required legal issues question. A draft without a version follows the template
-    as it is now, which ``frameworks_needed`` checks already."""
-    started: dict[UUID, set[str]] = {}
+def _templates_without_files(session: Session, jurisdiction_id: UUID) -> list[JurisdictionTemplate]:
+    return list(
+        session.exec(
+            select(JurisdictionTemplate)
+            .options(defer(JurisdictionTemplate.content))  # type: ignore[arg-type]
+            .where(JurisdictionTemplate.jurisdiction_id == jurisdiction_id)
+            .order_by(JurisdictionTemplate.name)
+        ).all()
+    )
+
+
+def _live_drafts(session: Session, jurisdiction_id: UUID) -> list[dict[str, Any]]:
+    """The template part (id, revision, values) of each unfinished decision in the
+    jurisdiction made from a template."""
+    started = []
     for draft in session.exec(
         select(LiveTranscriptDraft)
         .options(defer(LiveTranscriptDraft.transcript))  # type: ignore[arg-type]
         .where(LiveTranscriptDraft.jurisdiction_id == jurisdiction_id)
     ):
         template = (draft.form_data or {}).get("template")
-        if _draft_expired(draft) or not isinstance(template, dict) or not isinstance(template.get("revision"), str):
+        if not _draft_expired(draft) and isinstance(template, dict):
+            started.append(template)
+    return started
+
+
+def _draft_versions(
+    session: Session, jurisdiction_id: UUID, rows: list[JurisdictionTemplate]
+) -> list[tuple[str, list[TemplateField]]]:
+    """The template versions the jurisdiction's unfinished decisions started with (each
+    once, by the template's name, also of a deleted template), as template_version()
+    serves them. A draft without a version follows the template as it is now."""
+    started: dict[UUID, set[str]] = {}
+    for template in _live_drafts(session, jurisdiction_id):
+        if not isinstance(template.get("revision"), str):
             continue
         try:
             started.setdefault(UUID(str(template.get("id"))), set()).add(template["revision"])
         except ValueError:
             continue
-    if not started:
-        return []
     current = {row.id: row for row in rows}
-    needing: set[str] = set()
+    versions: list[tuple[str, list[TemplateField]]] = []
     for template_id, revisions in started.items():
         row = current.get(template_id)
         if row is not None and revision_of(row.sha256, row.fields) in revisions:
-            if _requires_legal_issues(fields_of(row)):
-                needing.add(row.name)
+            versions.append((row.name, fields_of(row)))
             revisions = revisions - {revision_of(row.sha256, row.fields)}
         if not revisions:
             continue
-        # Earlier versions, as template_version() serves them (also of a deleted template).
         for saved in session.exec(
             select(SettingVersion).where(
                 SettingVersion.kind == setting_history.KIND_TEMPLATE,
@@ -685,12 +744,21 @@ def _drafts_needing_frameworks(session: Session, jurisdiction_id: UUID, rows: li
             if revision_of(snapshot["sha256"], snapshot["fields"]) not in revisions:
                 continue
             try:
-                fields = [TemplateField.model_validate(f) for f in snapshot["fields"]]
+                fields = modernise([TemplateField.model_validate(f) for f in snapshot["fields"]])
             except ValueError:
                 continue
-            if _requires_legal_issues(fields):
-                needing.add(row.name if row is not None else snapshot["name"])
-    return sorted(needing)
+            versions.append((row.name if row is not None else snapshot["name"], fields))
+    return versions
+
+
+def _drafts_needing(
+    session: Session, jurisdiction_id: UUID, rows: list[JurisdictionTemplate], list_id: str
+) -> list[str]:
+    """The templates whose version an unfinished decision in the jurisdiction started with
+    asks a required question on the list."""
+    return sorted(
+        {name for name, fields in _draft_versions(session, jurisdiction_id, rows) if _requires_from(fields, list_id)}
+    )
 
 
 def _draft_expired(draft: LiveTranscriptDraft) -> bool:
@@ -700,17 +768,52 @@ def _draft_expired(draft: LiveTranscriptDraft) -> bool:
     return datetime.now(UTC) - saved_at > LIVE_DRAFT_MAX_AGE
 
 
-def legal_framework_content(
-    jurisdiction_id: UUID, fields: list[TemplateField]
-) -> tuple[dict[str, str], dict[str, str]]:
-    """Each legal framework's title and its text (Markdown), by id in their order: looked
-    up only when a field asks for legal issues."""
-    if not any(f.type == "legal_issues" for f in fields):
-        return {}, {}
-    frameworks = _ordered_frameworks(jurisdiction_id)
-    titles = {str(f["id"]): str(f.get("title") or f["id"]) for f in frameworks}
-    texts = {str(f["id"]): str(f.get("content") or "") for f in frameworks}
-    return titles, texts
+@dataclass(frozen=True)
+class ListUsage:
+    """Where a jurisdiction's templates use its content lists, by template name: each
+    list chosen from, and each part printed (an item's title is not a part)."""
+
+    lists: dict[str, list[str]]
+    parts: dict[str, dict[str, list[str]]]
+
+
+def list_usage(session: Session, jurisdiction_id: UUID) -> ListUsage:
+    """Which of the jurisdiction's templates (any stage) use each list and part, as they
+    are now and as the versions its unfinished decisions started with (DIAAT-339): what
+    a Legal Text Manager's change would affect."""
+    lists: dict[str, set[str]] = {}
+    parts: dict[str, dict[str, set[str]]] = {}
+    rows = _templates_without_files(session, jurisdiction_id)
+    versions = [(row.name, fields_of(row)) for row in rows] + _draft_versions(session, jurisdiction_id, rows)
+    for name, fields in versions:
+        by_tag = {f.tag: f for f in fields}
+        for f in fields:
+            question = by_tag.get(f.question or "") if f.type == "from_list" else f
+            list_id = question.content_list if question and question.type in LIST_TYPES else None
+            if not list_id:
+                continue
+            lists.setdefault(list_id, set()).add(name)
+            for part in (f.part, f.heading):
+                if part and part != TITLE:
+                    parts.setdefault(list_id, {}).setdefault(part, set()).add(name)
+    return ListUsage(
+        lists={k: sorted(v) for k, v in lists.items()},
+        parts={k: {p: sorted(n) for p, n in v.items()} for k, v in parts.items()},
+    )
+
+
+def items_chosen_in_drafts(session: Session, jurisdiction_id: UUID) -> set[str]:
+    """Every answer of the jurisdiction's unfinished decisions made from a template: an
+    item one of them chose is among them, and must stay for its document to be made."""
+    chosen: set[str] = set()
+    for template in _live_drafts(session, jurisdiction_id):
+        values = template.get("values")
+        for value in values.values() if isinstance(values, dict) else ():
+            if isinstance(value, str):
+                chosen.add(value)
+            elif isinstance(value, list):
+                chosen.update(v for v in value if isinstance(v, str))
+    return chosen
 
 
 def template_texts(
@@ -719,26 +822,37 @@ def template_texts(
     *,
     jurisdiction_id: UUID,
     jurisdiction_name: str,
+    decision_template: bool,
     dictated: dict[str, str],
+    judge_name: str = "",
 ) -> tuple[dict[str, Value], dict[str, BoxContent]]:
     """The values kept, and what goes in each box. TemplateValuesError names each value
     that does not fit its field."""
-    titles, framework_texts = legal_framework_content(jurisdiction_id, fields)
-    kept, problems = check_values(fields, values, list(titles))
+    lists = (
+        by_id(jurisdiction_lists(jurisdiction_id, decision_template=decision_template)) if _uses_lists(fields) else {}
+    )
+    kept, problems = check_values(fields, values, lists)
     if problems:
         raise TemplateValuesError(problems)
+    now = datetime.now(UTC)
     texts = box_text(
         fields,
         kept,
         FillContext(
             jurisdiction_name=jurisdiction_name,
-            year=datetime.now(UTC).year,
+            year=now.year,
             dictated_texts=dictated,
-            legal_issue_titles=titles,
-            legal_framework_texts=framework_texts,
+            lists=lists,
+            judge_name=judge_name,
+            today=now.date(),
         ),
     )
     return kept, texts
+
+
+def _uses_lists(fields: list[TemplateField]) -> bool:
+    """Whether the fields read the jurisdiction's lists: only then are they looked up."""
+    return any(f.content_list for f in modernise(fields))
 
 
 def preview_dictated_texts(fields: list[TemplateField]) -> dict[str, str]:
@@ -772,7 +886,12 @@ def preview_source(
 
 
 def preview_template(
-    row: JurisdictionTemplate, jurisdiction: Jurisdiction, values: dict[str, Value], directory: Path
+    row: JurisdictionTemplate,
+    jurisdiction: Jurisdiction,
+    values: dict[str, Value],
+    directory: Path,
+    *,
+    judge_name: str = "",
 ) -> Path:
     """The template filled with the admin's sample values as a judge's submission fills
     it: the .docx, saved in ``directory`` (the caller's to remove), outside the session
@@ -783,7 +902,9 @@ def preview_template(
         values,
         jurisdiction_id=jurisdiction.id,
         jurisdiction_name=jurisdiction.display_name or jurisdiction.name,
+        decision_template=uses_decision_template(jurisdiction),
         dictated=preview_dictated_texts(fields_of(row)),
+        judge_name=judge_name,
     )
     try:
         return fill_template(row.content, texts, directory / "preview.docx")

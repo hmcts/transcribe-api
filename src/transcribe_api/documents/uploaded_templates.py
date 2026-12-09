@@ -14,29 +14,39 @@ fields on the Hearing Details form. No code change or release is needed.
   dictating, and each box gets only its own section's dictation. The judge's typed
   notes follow the dictation in the last such box (in the admin's field order); with
   one box, or a page that sends no sections, everything goes in the first, as before.
-  "Filled by BenchNotes" boxes take the jurisdiction's name or the year, and the judge
-  is not asked for them.
-- A "Filled by BenchNotes" box can take text depending on an answer (DIAAT-411), as the
-  IAC's decision adds its rule 28 paragraphs: each of its rules prints its text when a
-  question of the template has a given answer, in the admin's order, with its
-  paragraphs, lists and bold kept. With none applying, the box and its line go.
-  A rule's text can hold the judge's answers (DIAAT-412): ``{{Tag}}`` prints the answer to
-  that question as its own box would, as plain text. An empty answer prints nothing, and
-  takes a comma next to it, so "{{RepName}}, Counsel" with no name is "Counsel".
-- A text field can start with the signed-in judge's name (DIAAT-340), as the IAC's form
-  does for its first judge; the judge can change it. The admin area shows it as a
-  "Signed-in judge's name" type (DIAAT-438), and an upload proposes it for a box tagged
-  for the first judge (Judge, JudgeName, Judge1...; not Judge2).
+- Questions the judge answers: Short text, Long text (a paragraph for each line), Date,
+  Number, Yes/No, Choose one and Choose several. A choice's options are typed on the
+  template, or are the items of one of the jurisdiction's content lists
+  (documents/content_lists.py), which its Legal Text Manager keeps with no release.
+  Several choices print in the order of the options or the list, whatever order they
+  were chosen in.
+- From a list: a box the judge is not asked for, printing a part of the items chosen in
+  a question on a content list (the hearing type's wording, the legal frameworks'
+  content...), in the list's order: short text and lines on one line, one per line or
+  as (a), (b), (c); long text with its paragraphs, lists and bold kept, each item's
+  under its heading if set. Text can go before it; with nothing chosen it prints its
+  "when there is nothing to print" text, or the box and its line go.
+- Text written here (DIAAT-411): paragraphs the admin writes, each printed always or
+  only when a question has a given answer, in the admin's order, with its paragraphs,
+  lists and bold kept, as the IAC's decision adds its rule 28 paragraphs. A paragraph
+  can hold the judge's answers (DIAAT-412): ``{{Tag}}`` prints the answer to that
+  question as its own box would, as plain text, and what BenchNotes knows:
+  ``{{Judge}}``, ``{{Jurisdiction}}``, ``{{Year}}`` and ``{{Today}}``. An empty answer
+  prints nothing, and takes a comma next to it, so "{{RepName}}, Counsel" with no name
+  is "Counsel".
+- Fields saved before these types are read as them (modernise): "Existing capability"
+  (Legal issues) is Choose several from the legal frameworks, and "Filled by BenchNotes"
+  is Text written here, or From a list for the legal framework text.
+- A short text can start with the signed-in judge's name (DIAAT-340), as the IAC's form
+  does for its first judge; the judge can change it. An upload proposes it for a box
+  tagged for the first judge (Judge, JudgeName, Judge1...; not Judge2), and proposes a
+  box named for a content list as its question, and one named for a list's part as
+  printing it.
 - A question the judge answers can be shown without its title (DIAAT-438): it is still
   asked and filled in as before, and screen readers still read its title.
-- A "Filled by BenchNotes" box can take the legal framework text (DIAAT-415): the text the
-  jurisdiction's Legal Text Manager keeps for each legal framework the judge chose in the
-  template's Legal issues question, in the Legal Text Manager's order, each once, with its
-  paragraphs, lists and bold kept. Nothing about any one jurisdiction is in the code.
-- A box left empty (an optional field, a section with nothing dictated, or legal
-  framework text with no framework chosen) is removed with its paragraph when every box in that paragraph is empty, so an unused
-  party or panel member leaves no line behind. A legal framework box can have "when left
-  empty" text instead.
+- A box left empty (an optional field, a section with nothing dictated, nothing chosen
+  from a list) is removed with its paragraph when every box in that paragraph is empty,
+  so an unused party or panel member leaves no line behind.
 - The document has no content controls (DIAAT-437): once the boxes are filled, each is
   taken out and its text and formatting stay, so the judge edits an ordinary document.
 
@@ -52,7 +62,7 @@ import re
 import zipfile
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from datetime import date
+from datetime import UTC, date, datetime
 from decimal import Decimal, InvalidOperation
 from html.parser import HTMLParser
 from itertools import groupby
@@ -64,6 +74,14 @@ from docx import Document
 from docx.oxml.ns import qn
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from transcribe_api.documents.content_lists import (
+    LEGAL_FRAMEWORKS,
+    TITLE,
+    ContentList,
+    Part,
+    by_id,
+    tag_key,
+)
 from transcribe_api.documents.lib.markdown_to_blocks import markdown_to_blocks
 from transcribe_api.documents.lib.models import ContentBlock, Heading, Paragraph, TextRun
 from transcribe_api.documents.word_document import BoxParagraph, BoxRun, WordDocument
@@ -287,38 +305,49 @@ def find_boxes(data: bytes) -> list[Box]:
 
 # The fields ------------------------------------------------------------------------
 
-FIELD_TYPES = (
+FieldType = Literal[
     "text",
+    "long_text",
     "date",
+    "number",
+    "yes_no",
     "dropdown",
     "multi_select",
-    "yes_no",
-    "number",
+    "written",
+    "from_list",
+    "dictated",
+    # Before content lists: read, and saved as the types above (modernise).
     "legal_issues",
     "benchnotes",
-    "dictated",
-)
-FieldType = Literal[
-    "text", "date", "dropdown", "multi_select", "yes_no", "number", "legal_issues", "benchnotes", "dictated"
 ]
+FIELD_TYPES: tuple[str, ...] = FieldType.__args__  # type: ignore[attr-defined]
+# Choose one (dropdown) and Choose several (multi_select): options typed on the
+# template, or the items of one of the jurisdiction's content lists.
 LIST_TYPES = ("dropdown", "multi_select")
 # Not asked of the judge: BenchNotes fills them.
-NOT_ASKED = ("benchnotes", "dictated")
+NOT_ASKED = ("written", "from_list", "dictated", "benchnotes")
 BenchNotesSource = Literal["jurisdiction", "year", "legal_framework", "answer_text"]
 # The questions text can depend on (DIAAT-411): those with set answers.
 ANSWER_TYPES = ("dropdown", "multi_select", "yes_no")
 YES_NO_ANSWERS = ("yes", "no")
 # What a text field's answer starts as on the judge's form (DIAAT-340).
 Prefill = Literal["judge_name"]
+# How several things print in one box: on one line, comma-separated; one per line; or
+# as a list, (a), (b), (c).
+PrintAs = Literal["comma", "lines", "letters"]
+# Values BenchNotes knows, for written text: the signed-in judge's name, the
+# jurisdiction's name, and the year and date the document is made (not the hearing's).
+BUILT_IN_VALUES = ("Judge", "Jurisdiction", "Year", "Today")
 
 
 class AnswerRule(BaseModel):
-    """DIAAT-411: print ``text`` (Markdown) when the question ``field`` (a tag of the same
-    template) has the answer ``answer``: one of its options, or "yes" or "no"."""
+    """A paragraph of written text (DIAAT-411): ``text`` (Markdown), printed always, or
+    only when the question ``field`` (a tag of the same template) has the answer
+    ``answer``: one of its options (an item's id for a list), or "yes" or "no"."""
 
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
-    # Empty until the admin chooses them: saving then says what is missing.
+    # Empty: printed always.
     field: str = Field(default="", max_length=200)
     answer: str = Field(default="", max_length=200)
     text: str = Field(default="", max_length=10000)
@@ -335,20 +364,42 @@ class TemplateField(BaseModel):
     required: bool = True
     options: list[str] = Field(default_factory=list, max_length=200)
     source: BenchNotesSource | None = None
-    # Printed when a legal framework box has nothing to print (DIAAT-415).
+    # Printed when a box that prints a list's items has nothing to print (DIAAT-415).
     empty_text: str | None = Field(default=None, max_length=2000)
     # Filled in on the judge's form before they answer: they can change it (DIAAT-340).
     prefill: Prefill | None = None
-    # A "text depending on an answer" box's rules, in the order printed (DIAAT-411).
+    # A written text box's paragraphs, in the order printed (DIAAT-411).
     rules: list[AnswerRule] | None = Field(default=None, max_length=50)
     # The judge's form shows the question without its title (DIAAT-438).
     hide_label: bool = False
+    # Content lists. A Choose one or Choose several question takes its options from the
+    # jurisdiction's list ``content_list``; a From a list box prints the items chosen in the
+    # question ``question``. Either prints ``part`` of them (an item's title, by default),
+    # as ``print_as`` says, with ``heading`` (the title or a short text part) in bold
+    # above each item's long text, and ``text_before`` before all of it.
+    content_list: str | None = Field(default=None, max_length=64)
+    question: str | None = Field(default=None, max_length=200)
+    part: str | None = Field(default=None, max_length=64)
+    print_as: PrintAs | None = None
+    heading: str | None = Field(default=None, max_length=64)
+    text_before: str | None = Field(default=None, max_length=2000)
 
     def stored(self) -> dict[str, Any]:
-        """As kept with the template: empty_text, prefill, rules and hide_label only when
+        """As kept with the template: the settings added since the first release only when
         set, so pods from before them (extra="forbid") still read every template that does
         not use them, and its revision (DIAAT-339) stays the same."""
-        unset = {name for name in ("empty_text", "prefill", "rules") if getattr(self, name) is None}
+        optional = (
+            "empty_text",
+            "prefill",
+            "rules",
+            "content_list",
+            "question",
+            "part",
+            "print_as",
+            "heading",
+            "text_before",
+        )
+        unset = {name for name in optional if getattr(self, name) is None}
         if not self.hide_label:
             unset.add("hide_label")
         return self.model_dump(exclude=unset)
@@ -363,42 +414,138 @@ class TemplateField(BaseModel):
         return cleaned
 
 
-def _proposed_type(box: Box) -> tuple[FieldType, BenchNotesSource | None]:
+def modernise(fields: list[TemplateField]) -> list[TemplateField]:
+    """Fields saved before content lists, as the types that replace theirs, printing the
+    same document: "Existing capability" (legal_issues) is Choose several from the list
+    of legal frameworks; "Filled by BenchNotes" is written text ({{Jurisdiction}},
+    {{Year}}, or its rules), or, for the legal framework text, From a list (their
+    Content) of the template's first legal issues question."""
+    first_issues = next((f.tag for f in fields if f.type == "legal_issues"), None)
+    modern: list[TemplateField] = []
+    for f in fields:
+        if f.type == "legal_issues":
+            f = f.model_copy(update={"type": "multi_select", "content_list": LEGAL_FRAMEWORKS, "options": []})
+        elif f.type == "benchnotes":
+            update: dict[str, Any] = {"source": None, "required": False}
+            if f.source == "legal_framework":
+                update |= {"type": "from_list", "question": first_issues or "", "part": "content"}
+            elif f.source in ("jurisdiction", "year"):
+                value = "Jurisdiction" if f.source == "jurisdiction" else "Year"
+                update |= {"type": "written", "rules": [AnswerRule(text=f"{{{{{value}}}}}")], "empty_text": None}
+            else:
+                update |= {"type": "written", "empty_text": None}
+            f = f.model_copy(update=update)
+        modern.append(f)
+    return modern
+
+
+def _proposed_type(box: Box) -> FieldType:
     key = re.sub(r"[^a-z]", "", box.key.lower())
     if box.kind == "dropdown":
-        return "dropdown", None
+        return "dropdown"
     if box.kind == "date":
-        return "date", None
+        return "date"
     if any(word in key for word in ("judgmenttext", "judgementtext", "transcript", "dictat")):
-        return "dictated", None
-    if key == "jurisdiction":
-        return "benchnotes", "jurisdiction"
-    if key in ("year", "yearofpublication", "publicationyear"):
-        return "benchnotes", "year"
-    if key in ("legalframework", "legalframeworks", "legalframeworkcontent", "legalframeworktext"):
-        return "benchnotes", "legal_framework"
-    return "text", None
+        return "dictated"
+    return "text"
 
 
+# Written text for a box named for what BenchNotes knows.
+_KNOWN_BOXES = {
+    "jurisdiction": "Jurisdiction",
+    "year": "Year",
+    "yearofpublication": "Year",
+    "publicationyear": "Year",
+}
+# A box named for the legal issues chosen asks for them, from the list of legal frameworks.
+_LEGAL_ISSUES_BOXES = ("legalissues", "legalissue")
 # A box for the first judge's name (DIAAT-438): not "Judge2" (another panel member).
 _FIRST_JUDGE = re.compile(r"(nameof)?judge(s|1|one)?(name)?")
 
 
-def propose_field(box: Box) -> TemplateField:
+def propose_field(box: Box, lists: list[ContentList] | None = None) -> TemplateField:
     """A box's starting field: its title as the label, a type from what Word says it is
     (or its tag), its options; a box for the judge's name starts with the signed-in
-    judge's. The admin changes any of it."""
-    kind, source = _proposed_type(box)
+    judge's; one named for a content list asks for its items, and one named for a part
+    of a list prints it (link_lists). The admin changes any of it."""
+    kind = _proposed_type(box)
+    key = tag_key(box.key)
+    base = {"tag": box.key, "label": box.label[:200]}
+    if kind == "text":
+        if key in _KNOWN_BOXES:
+            text = f"{{{{{_KNOWN_BOXES[key]}}}}}"
+            return TemplateField(**base, type="written", required=False, rules=[AnswerRule(text=text)])
+        # A part's tag first: the IAC's LegalFramework box prints the frameworks' content,
+        # though its name is the list's too.
+        printed = _part_tagged(key, lists or [])
+        if printed is not None:
+            lst, part = printed
+            return TemplateField(
+                **base,
+                type="from_list",
+                required=False,
+                question="",
+                part=part.id,
+                print_as="letters" if part.kind == "lines" else None,
+                # The list it prints from, until it is linked to its question (link_lists).
+                content_list=lst.id,
+            )
+        found = _list_named(key, lists or [])
+        if found is not None:
+            several = found.id == LEGAL_FRAMEWORKS
+            return TemplateField(**base, type="multi_select" if several else "dropdown", content_list=found.id)
     first_judge = kind == "text" and _FIRST_JUDGE.fullmatch(re.sub(r"[^a-z0-9]", "", box.key.lower()))
     return TemplateField(
-        tag=box.key,
-        label=box.label[:200],
+        **base,
         type=kind,
         required=kind not in NOT_ASKED,
         options=box.options if kind in LIST_TYPES else [],
-        source=source,
         prefill="judge_name" if first_judge else None,
     )
+
+
+def _list_named(key: str, lists: list[ContentList]) -> ContentList | None:
+    for lst in lists:
+        name = tag_key(lst.name)
+        if key in (name, name.removesuffix("s")) or (lst.id == LEGAL_FRAMEWORKS and key in _LEGAL_ISSUES_BOXES):
+            return lst
+    return None
+
+
+def _part_tagged(key: str, lists: list[ContentList]) -> tuple[ContentList, Part] | None:
+    for lst in lists:
+        for part in lst.parts:
+            if tag_key(part.tag) == key:
+                return lst, part
+    return None
+
+
+def link_lists(fields: list[TemplateField]) -> list[TemplateField]:
+    """An upload's proposed From a list boxes, each linked to the template's question on
+    its list: its only one; else, with none, the first such box becomes the question
+    itself (Choose one, or several for legal frameworks, printing its part), as the IAC's
+    HearingTitle box both asks for the hearing type and prints its title. With several
+    questions on the list, the admin chooses."""
+    linked = list(fields)
+    for list_id in dict.fromkeys(f.content_list for f in fields if f.type == "from_list" and f.content_list):
+        questions = [f.tag for f in linked if f.type in LIST_TYPES and f.content_list == list_id]
+        if not questions:
+            index = next(i for i, f in enumerate(linked) if f.type == "from_list" and f.content_list == list_id)
+            first = linked[index]
+            linked[index] = first.model_copy(
+                update={
+                    "type": "multi_select" if list_id == LEGAL_FRAMEWORKS else "dropdown",
+                    "required": True,
+                    "question": None,
+                }
+            )
+            questions = [first.tag]
+        for i, f in enumerate(linked):
+            if f.type == "from_list" and f.content_list == list_id:
+                linked[i] = f.model_copy(
+                    update={"question": questions[0] if len(questions) == 1 else "", "content_list": None}
+                )
+    return linked
 
 
 def merge_fields(boxes: list[Box], fields: list[TemplateField]) -> list[TemplateField]:
@@ -409,7 +556,9 @@ def merge_fields(boxes: list[Box], fields: list[TemplateField]) -> list[Template
 
 
 def field_problems(boxes: list[Box], fields: list[TemplateField]) -> list[str]:
-    """What stops the fields being saved, in plain words; empty when they can be."""
+    """What stops the fields being saved, in plain words; empty when they can be. Whether
+    their content lists and parts exist is the jurisdiction's (list_problems)."""
+    fields = modernise(fields)
     problems: list[str] = []
     by_tag: dict[str, TemplateField] = {}
     for f in fields:
@@ -423,18 +572,17 @@ def field_problems(boxes: list[Box], fields: list[TemplateField]) -> list[str]:
     for f in fields:
         if f.tag not in keys:
             problems.append(f"“{f.label}” ({f.tag}) is not a box in the template: fields cannot be added.")
-        if f.type in LIST_TYPES and not f.options:
-            problems.append(f"“{f.label}” needs at least one option.")
+        if f.type in LIST_TYPES and not f.content_list and not f.options:
+            problems.append(f"“{f.label}” needs at least one option, or a content list to choose from.")
         if f.type in LIST_TYPES and len(set(f.options)) != len(f.options):
             problems.append(f"“{f.label}” has the same option twice.")
-        if f.type == "benchnotes" and f.source is None:
-            problems.append(f"Choose what BenchNotes fills “{f.label}” with.")
-        if _is_legal_framework(f) and not any(o.type == "legal_issues" for o in fields):
-            problems.append(
-                f"“{f.label}” prints the text of the legal frameworks the judge chooses: link a box"
-                " to a Legal issues question for them to choose from."
-            )
-        if _is_answer_text(f):
+        if f.type == "from_list":
+            question = by_tag.get(f.question or "")
+            if question is None or question.type not in LIST_TYPES or not question.content_list:
+                problems.append(f"Choose the question whose answers “{f.label}” prints: one that chooses from a list.")
+            if not f.part:
+                problems.append(f"Choose what “{f.label}” prints of the items chosen.")
+        if f.type == "written":
             problems.extend(_rule_problems(f, fields))
     dictated = [f.label for f in fields if f.type == "dictated"]
     if not dictated:
@@ -449,54 +597,105 @@ def field_problems(boxes: list[Box], fields: list[TemplateField]) -> list[str]:
     return problems
 
 
+def list_problems(fields: list[TemplateField], lists: list[ContentList], *, judges_choose: bool) -> list[str]:
+    """What stops the fields being saved in their jurisdiction: each content list chosen
+    from, and each part printed, must be one of its own; and a template judges can choose
+    (not a draft) cannot ask a required question whose list has nothing to offer
+    (DIAAT-415): no judge could answer it, so no document could be made."""
+    fields = modernise(fields)
+    known = by_id(lists)
+    by_tag = {f.tag: f for f in fields}
+    problems: list[str] = []
+    for f in fields:
+        lst = known.get(f.content_list or "") if f.type in LIST_TYPES else None
+        if f.type in LIST_TYPES and f.content_list:
+            if lst is None:
+                problems.append(
+                    f"“{f.label}” chooses from a list this jurisdiction does not have: choose one of its lists."
+                )
+                continue
+            if judges_choose and f.required and not lst.offered:
+                problems.append(
+                    f"“{f.label}” must be answered, but the list “{lst.name}” has nothing to choose from yet."
+                    " Ask the Legal Text Manager to add to it in Document Content, or make the question optional."
+                )
+        if f.type == "from_list":
+            question = by_tag.get(f.question or "")
+            lst = known.get(question.content_list or "") if question else None
+        if lst is not None:
+            for what, part in (("prints", f.part), ("heads each item with", f.heading)):
+                if part and part != TITLE and lst.part(part) is None:
+                    problems.append(f"“{f.label}” {what} a part the list “{lst.name}” no longer has: choose another.")
+            if f.heading and lst.kind_of(f.heading) not in (None, "short_text"):
+                problems.append(
+                    f"“{f.label}” heads each item with a part that is not short text: choose its title or a short text."
+                )
+    for f in fields:
+        for number, rule in enumerate(f.rules or [], start=1):
+            question = by_tag.get(rule.field)
+            lst = known.get(question.content_list or "") if question and question.type in LIST_TYPES else None
+            if lst is not None and rule.answer and lst.item(rule.answer) is None:
+                problems.append(
+                    f"Paragraph {number} of “{f.label}” depends on an item the list “{lst.name}” no longer has:"
+                    " choose another."
+                )
+    return problems
+
+
 def normalise_fields(fields: list[TemplateField]) -> list[TemplateField]:
     """Drop settings that do not apply to a field's type (options of a text field...)."""
-    return [
-        f.model_copy(
-            update={
-                "options": f.options if f.type in LIST_TYPES else [],
-                "source": f.source if f.type == "benchnotes" else None,
-                "required": f.required if f.type not in NOT_ASKED else False,
-                "empty_text": ((f.empty_text or "").strip() or None) if _is_legal_framework(f) else None,
-                "prefill": f.prefill if f.type == "text" else None,
-                "rules": f.rules if _is_answer_text(f) else None,
-                "hide_label": f.hide_label and f.type not in NOT_ASKED,
-            }
+    normalised = []
+    for f in modernise(fields):
+        choice = f.type in LIST_TYPES
+        printing = f.type == "from_list" or (choice and bool(f.content_list))
+        normalised.append(
+            f.model_copy(
+                update={
+                    "options": f.options if choice and not f.content_list else [],
+                    "source": None,
+                    "required": f.required if f.type not in NOT_ASKED else False,
+                    "empty_text": ((f.empty_text or "").strip() or None) if printing or choice else None,
+                    "prefill": f.prefill if f.type == "text" else None,
+                    "rules": f.rules if f.type == "written" else None,
+                    "hide_label": f.hide_label and f.type not in NOT_ASKED,
+                    "content_list": f.content_list if choice else None,
+                    "question": f.question if f.type == "from_list" else None,
+                    "part": f.part if printing and f.part != TITLE else None,
+                    "print_as": f.print_as if choice or f.type == "from_list" else None,
+                    "heading": f.heading if printing else None,
+                    "text_before": ((f.text_before or "").strip() or None) if choice or printing else None,
+                }
+            )
         )
-        for f in fields
-    ]
-
-
-def _is_legal_framework(f: TemplateField) -> bool:
-    return f.type == "benchnotes" and f.source == "legal_framework"
-
-
-def _is_answer_text(f: TemplateField) -> bool:
-    return f.type == "benchnotes" and f.source == "answer_text"
+    return normalised
 
 
 def _rule_problems(f: TemplateField, fields: list[TemplateField]) -> list[str]:
-    """What stops a "text depending on an answer" box's rules being saved."""
+    """What stops a written text box's paragraphs being saved."""
     if not f.rules:
-        return [f"Add a rule for when BenchNotes fills “{f.label}”."]
+        return [f"Write the text BenchNotes prints in “{f.label}”."]
     by_tag = {o.tag: o for o in fields}
     asked = {o.tag for o in fields if o.type not in NOT_ASKED}
     problems: list[str] = []
     for number, rule in enumerate(f.rules, start=1):
-        which = f"rule {number} of “{f.label}”"
-        rule_name = f"Rule {number} of “{f.label}”"
+        which = f"paragraph {number} of “{f.label}”"
+        rule_name = f"Paragraph {number} of “{f.label}”"
         question = by_tag.get(rule.field)
         if not rule.field:
-            problems.append(f"Choose the question {which} depends on.")
+            pass  # printed always
         elif question is None or question.type not in ANSWER_TYPES:
-            problems.append(f"{rule_name} depends on a question that is not a dropdown, list or yes/no question.")
+            problems.append(f"{rule_name} depends on a question that is not a choose or yes/no question.")
         elif not rule.answer:
             problems.append(f"Choose the answer of “{question.label}” {which} depends on.")
-        elif rule.answer not in (YES_NO_ANSWERS if question.type == "yes_no" else question.options):
+        elif not question.content_list and rule.answer not in (
+            YES_NO_ANSWERS if question.type == "yes_no" else question.options
+        ):
             problems.append(f"{rule_name} depends on an answer “{question.label}” no longer has: choose another.")
         if not rule.text:
             problems.append(f"{rule_name} has no text to print.")
-        for unknown in dict.fromkeys(n for n in PLACEHOLDER.findall(rule.text) if n not in asked):
+        for unknown in dict.fromkeys(
+            n for n in PLACEHOLDER.findall(rule.text) if n not in asked and n not in BUILT_IN_VALUES
+        ):
             problems.append(f"{rule_name} prints the answer to “{unknown}”, which is not a question the judge answers.")
     return problems
 
@@ -512,6 +711,7 @@ def _has_answer(question: TemplateField, value: Value, answer: str) -> bool:
 # The judge's values ----------------------------------------------------------------
 
 MAX_TEXT_LENGTH = 5000
+MAX_LONG_TEXT_LENGTH = 50_000
 Value = str | bool | list[str] | None
 
 
@@ -520,10 +720,11 @@ def _empty(value: Value) -> bool:
 
 
 def check_values(
-    fields: list[TemplateField], values: dict[str, Value], legal_issue_ids: list[str]
+    fields: list[TemplateField], values: dict[str, Value], lists: dict[str, ContentList]
 ) -> tuple[dict[str, Value], list[str]]:
     """The judge's values, checked against the fields: (the values kept, problems).
-    Only fields the judge is asked for; ``legal_issue_ids`` are the jurisdiction's."""
+    Only fields the judge is asked for; ``lists`` are the jurisdiction's, by id."""
+    fields = modernise(fields)
     asked = {f.tag: f for f in fields if f.type not in NOT_ASKED}
     problems = [f"“{tag}” is not a field of this template." for tag in values if tag not in asked]
     kept: dict[str, Value] = {}
@@ -533,7 +734,7 @@ def check_values(
             if f.required:
                 problems.append(f"“{f.label}” is required.")
             continue
-        problem = _value_problem(f, value, legal_issue_ids)
+        problem = _value_problem(f, value, lists)
         if problem:
             problems.append(problem)
         else:
@@ -541,10 +742,19 @@ def check_values(
     return kept, problems
 
 
-def _value_problem(f: TemplateField, value: Value, legal_issue_ids: list[str]) -> str | None:
+def _choices(f: TemplateField, lists: dict[str, ContentList]) -> list[str]:
+    """What the judge may answer: the options typed, or the ids of the list's items
+    (those retired too: a draft may have chosen one before)."""
+    if not f.content_list:
+        return f.options
+    lst = lists.get(f.content_list)
+    return [i.id for i in lst.items] if lst else []
+
+
+def _value_problem(f: TemplateField, value: Value, lists: dict[str, ContentList]) -> str | None:
     label = f"“{f.label}”"
-    if f.type in ("multi_select", "legal_issues"):
-        allowed = f.options if f.type == "multi_select" else legal_issue_ids
+    if f.type == "multi_select":
+        allowed = _choices(f, lists)
         if not isinstance(value, list) or any(not isinstance(v, str) or v not in allowed for v in value):
             return f"{label} has a choice that is not one of its options."
         return None
@@ -554,7 +764,7 @@ def _value_problem(f: TemplateField, value: Value, legal_issue_ids: list[str]) -
         return f"{label} must be text."
     text = value.strip()
     if f.type == "dropdown":
-        return None if text in f.options else f"{label} has a choice that is not one of its options."
+        return None if text in _choices(f, lists) else f"{label} has a choice that is not one of its options."
     if f.type == "date":
         try:
             date.fromisoformat(text)
@@ -563,11 +773,12 @@ def _value_problem(f: TemplateField, value: Value, legal_issue_ids: list[str]) -
         return None
     if f.type == "number":
         try:
-            Decimal(text)
+            number = Decimal(text)
         except InvalidOperation:
             return f"{label} must be a number."
-        return None
-    return f"{label} is too long." if len(text) > MAX_TEXT_LENGTH else None
+        return None if number.is_finite() else f"{label} must be a number."
+    limit = MAX_LONG_TEXT_LENGTH if f.type == "long_text" else MAX_TEXT_LENGTH
+    return f"{label} is too long." if len(text) > limit else None
 
 
 @dataclass
@@ -578,10 +789,11 @@ class FillContext:
     year: int
     # Dictated box tag -> its text (DIAAT-416: each section's own).
     dictated_texts: dict[str, str]
-    # Legal framework id -> title, in the jurisdiction's order.
-    legal_issue_titles: dict[str, str] = field(default_factory=dict)
-    # Legal framework id -> its text (Markdown), in the jurisdiction's order.
-    legal_framework_texts: dict[str, str] = field(default_factory=dict)
+    # The jurisdiction's content lists, by id.
+    lists: dict[str, ContentList] = field(default_factory=dict)
+    # The signed-in judge's name, and the day the document is made: for written text.
+    judge_name: str = ""
+    today: date | None = None
 
 
 # What goes in a box: plain text, or formatted paragraphs.
@@ -590,48 +802,141 @@ BoxContent = str | list[BoxParagraph]
 
 def box_text(fields: list[TemplateField], values: dict[str, Value], context: FillContext) -> dict[str, BoxContent]:
     """What goes in each box; a box with nothing (an optional field left empty, or no
-    legal framework chosen and no "when left empty" text) is absent."""
+    item chosen and no "when there is nothing to print" text) is absent."""
+    fields = modernise(fields)
+    by_tag = {f.tag: f for f in fields}
     texts: dict[str, BoxContent] = {}
     for f in fields:
-        value = values.get(f.tag)
-        text: str | None = None
-        if _is_answer_text(f):
-            paragraphs = _answer_text_paragraphs(f, fields, values, context)
-            if paragraphs:
-                texts[f.tag] = paragraphs
-            continue
-        if _is_legal_framework(f):
-            paragraphs = _legal_framework_paragraphs(fields, values, context)
-            if paragraphs:
-                texts[f.tag] = paragraphs
-                continue
-            text = f.empty_text
+        content: BoxContent | None
+        if f.type == "written":
+            content = _plain_if_one_line(_written_paragraphs(f, fields, values, context))
         elif f.type == "dictated":
-            text = context.dictated_texts.get(f.tag)
-        elif f.type == "benchnotes":
-            text = context.jurisdiction_name if f.source == "jurisdiction" else str(context.year)
+            content = context.dictated_texts.get(f.tag)
+        elif f.type == "from_list":
+            question = by_tag.get(f.question or "")
+            content = _list_print(f, question, values.get(question.tag) if question else None, context)
+        elif f.type in LIST_TYPES:
+            content = _list_print(f, f, values.get(f.tag), context)
+        elif f.type == "long_text":
+            content = _long_text_paragraphs(values.get(f.tag))
         else:
-            text = _printed_answer(f, value, context)
-        if text and text.strip():
-            texts[f.tag] = text
+            content = _printed_answer(f, values.get(f.tag), context)
+        if content and (not isinstance(content, str) or content.strip()):
+            texts[f.tag] = content
     return texts
 
 
 def _printed_answer(f: TemplateField, value: Value, context: FillContext) -> str | None:
-    """A question's answer as the document prints it; None when it was not answered."""
+    """A question's answer as plain text, as its box prints it (a list question: as one
+    line); None when it was not answered."""
     if _empty(value):
         return None
     if f.type == "date":
-        day = date.fromisoformat(str(value))
-        return f"{day.day} {day:%B %Y}"
+        return _long_date(date.fromisoformat(str(value)))
     if f.type == "yes_no":
         return "Yes" if value else "No"
-    if f.type == "multi_select":
-        return ", ".join(value)  # type: ignore[arg-type]
-    if f.type == "legal_issues":
-        chosen = set(value)  # type: ignore[arg-type]
-        return ", ".join(t for i, t in context.legal_issue_titles.items() if i in chosen)
+    if f.type in LIST_TYPES:
+        printed = _list_print(f, f, value, context)
+        if isinstance(printed, list):
+            return ", ".join(p.shown_text for p in printed)
+        return printed
+    if f.type == "long_text":
+        return " ".join(str(value).split())
     return str(value)
+
+
+def _long_date(day: date) -> str:
+    return f"{day.day} {day:%B %Y}"
+
+
+def _long_text_paragraphs(value: Value) -> list[BoxParagraph] | None:
+    """A long text answer as the judge typed it: a paragraph for each line."""
+    if not isinstance(value, str):
+        return None
+    return [BoxParagraph(text=line.strip()) for line in value.splitlines() if line.strip()] or None
+
+
+def _chosen(question: TemplateField, value: Value) -> list[str]:
+    if isinstance(value, list):
+        return [str(v) for v in value]
+    return [value] if isinstance(value, str) and value.strip() else []
+
+
+def _list_print(
+    box: TemplateField, question: TemplateField | None, value: Value, context: FillContext
+) -> BoxContent | None:
+    """What a box prints of the items (or typed options) chosen in ``question``, in the
+    list's order whatever order they were chosen in: ``box``'s part of them, as its
+    print settings say. Nothing to print: its "when there is nothing to print" text,
+    else None (the box and its line go)."""
+    printed = _list_content(box, question, value, context) if question is not None else None
+    if not printed:
+        return box.empty_text or None
+    before = box.text_before
+    if not before:
+        return printed
+    if isinstance(printed, str):
+        return f"{before} {printed}"
+    return [BoxParagraph(text=before), *printed]
+
+
+def _list_content(box: TemplateField, question: TemplateField, value: Value, context: FillContext) -> BoxContent | None:
+    chosen = set(_chosen(question, value))
+    if not chosen:
+        return None
+    lst = context.lists.get(question.content_list) if question.content_list else None
+    if question.content_list and lst is None:
+        return None
+    if lst is None:
+        # Typed options: in the admin's order.
+        return _strings_print([o for o in question.options if o in chosen], box.print_as)
+    items = [i for i in lst.items if i.id in chosen]
+    part = box.part or TITLE
+    kind = lst.kind_of(part)
+    if kind == "long_text":
+        paragraphs: list[BoxParagraph] = []
+        for item in items:
+            text = item.value(part)
+            if not isinstance(text, str) or not text.strip():
+                continue
+            heading = item.value(box.heading) if box.heading and lst.kind_of(box.heading) == "short_text" else ""
+            if isinstance(heading, str) and heading.strip():
+                paragraphs.append(BoxParagraph(text=heading.strip(), bold=True))
+            paragraphs.extend(box_paragraphs(markdown_to_blocks(text)))
+        return paragraphs or None
+    if kind == "lines":
+        strings = [line for item in items for line in item.value(part) if isinstance(line, str) and line.strip()]
+    elif kind == "short_text":
+        strings = [v.strip() for item in items if isinstance(v := item.value(part), str) and v.strip()]
+    else:
+        return None
+    return _strings_print(strings, box.print_as)
+
+
+def _strings_print(strings: list[str], print_as: PrintAs | None) -> BoxContent | None:
+    if not strings:
+        return None
+    if print_as == "lines":
+        return [BoxParagraph(text=s) for s in strings]
+    if print_as == "letters":
+        return [
+            BoxParagraph(text=s, label=_list_label(1, number), left_indent_pt=_LIST_INDENT_PT)
+            for number, s in enumerate(strings, start=1)
+        ]
+    return ", ".join(strings)
+
+
+def _plain_if_one_line(paragraphs: list[BoxParagraph]) -> BoxContent | None:
+    """One paragraph of plain text prints as the box's own text, as a "Filled by
+    BenchNotes" box printed the jurisdiction's name or the year before written text."""
+    if not paragraphs:
+        return None
+    if len(paragraphs) == 1:
+        (only,) = paragraphs
+        plain = not (only.label or only.bold or only.italic or only.underline or only.left_indent_pt)
+        if plain and all(not (r.bold or r.italic) for r in only.runs):
+            return only.text
+    return paragraphs
 
 
 # DIAAT-412: an answer in a rule's text, by its question's tag. Double braces, which
@@ -767,41 +1072,47 @@ def answer_paragraphs(text: str, answers: dict[str, str]) -> list[BoxParagraph]:
     return box_paragraphs(blocks)
 
 
-def _answer_text_paragraphs(
+def _written_paragraphs(
     f: TemplateField, fields: list[TemplateField], values: dict[str, Value], context: FillContext
 ) -> list[BoxParagraph]:
-    """The text of each of the box's rules whose answer the judge gave, in its order, with
-    the answers it prints filled in."""
+    """A written text box's paragraphs that print (those always printed, and those whose
+    answer the judge gave), in its order, with the answers and values they print filled in."""
     by_tag = {o.tag: o for o in fields}
     paragraphs: list[BoxParagraph] = []
     for rule in f.rules or []:
-        question = by_tag.get(rule.field)
-        if question is None or not _has_answer(question, values.get(rule.field), rule.answer) or not rule.text.strip():
+        if not rule.text.strip():
             continue
-        answers = {
-            tag: _printed_answer(by_tag[tag], values.get(tag), context) or ""
-            for tag in PLACEHOLDER.findall(rule.text)
-            if tag in by_tag and by_tag[tag].type not in NOT_ASKED
-        }
-        paragraphs.extend(answer_paragraphs(rule.text, answers))
+        if rule.field:
+            question = by_tag.get(rule.field)
+            if question is None or not _has_answer(question, values.get(rule.field), rule.answer):
+                continue
+        paragraphs.extend(answer_paragraphs(rule.text, _answers_in(rule.text, by_tag, values, context)))
     return paragraphs
 
 
-def _legal_framework_paragraphs(
-    fields: list[TemplateField], values: dict[str, Value], context: FillContext
-) -> list[BoxParagraph]:
-    """The text of every legal framework chosen in the template's Legal issues questions,
-    in the jurisdiction's order and each once, however the judge chose them."""
-    chosen: set[str] = set()
-    for f in fields:
-        value = values.get(f.tag)
-        if f.type == "legal_issues" and isinstance(value, list):
-            chosen.update(str(v) for v in value)
-    paragraphs: list[BoxParagraph] = []
-    for framework_id, text in context.legal_framework_texts.items():
-        if framework_id in chosen and text.strip():
-            paragraphs.extend(box_paragraphs(markdown_to_blocks(text)))
-    return paragraphs
+def _answers_in(
+    text: str, by_tag: dict[str, TemplateField], values: dict[str, Value], context: FillContext
+) -> dict[str, str]:
+    """What each ``{{Name}}`` in ``text`` prints: a question's answer (a question named
+    as a built-in value is the question), else the built-in value."""
+    answers: dict[str, str] = {}
+    for name in PLACEHOLDER.findall(text):
+        question = by_tag.get(name)
+        if question is not None and question.type not in NOT_ASKED:
+            answers[name] = _printed_answer(question, values.get(name), context) or ""
+        elif name in BUILT_IN_VALUES:
+            answers[name] = _built_in_value(name, context)
+    return answers
+
+
+def _built_in_value(name: str, context: FillContext) -> str:
+    if name == "Judge":
+        return context.judge_name
+    if name == "Jurisdiction":
+        return context.jurisdiction_name
+    if name == "Year":
+        return str(context.year)
+    return _long_date(context.today or datetime.now(UTC).date())
 
 
 _ROMAN = (

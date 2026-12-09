@@ -22,6 +22,7 @@ from tests.unit.template_docx import (
     replace_part,
     with_part,
 )
+from transcribe_api.documents import content_lists as cl
 from transcribe_api.documents import uploaded_templates as t
 
 # The file -------------------------------------------------------------------------
@@ -242,8 +243,9 @@ def test_each_box_gets_a_field_the_admin_can_change():
     assert (fields["Party1Title"].type, fields["Party1Title"].options) == ("dropdown", ["Claimant", "Respondent"])
     assert fields["HearingDate"].type == "date"
     assert fields["JudgmentText"].type == "dictated"
-    assert (fields["Jurisdiction"].type, fields["Jurisdiction"].source) == ("benchnotes", "jurisdiction")
-    assert (fields["Year"].type, fields["Year"].source) == ("benchnotes", "year")
+    # Written text of what BenchNotes knows, which the admin can add to.
+    assert (fields["Jurisdiction"].type, fields["Jurisdiction"].rules[0].text) == ("written", "{{Jurisdiction}}")
+    assert (fields["Year"].type, fields["Year"].rules[0].text) == ("written", "{{Year}}")
     assert not (fields["JudgmentText"].required or fields["Year"].required)  # the judge is not asked
 
 
@@ -305,7 +307,7 @@ def test_incomplete_fields_say_what_is_missing():
     changed = [
         f.model_copy(update={"type": "dropdown", "options": []})
         if f.tag == "Reference"
-        else f.model_copy(update={"source": None})
+        else f.model_copy(update={"rules": []})
         if f.tag == "Year"
         else f.model_copy(update={"type": "text"})
         if f.tag == "JudgmentText"
@@ -313,8 +315,8 @@ def test_incomplete_fields_say_what_is_missing():
         for f in fields
     ]
     assert t.field_problems(boxes, changed) == [
-        "“Reference” needs at least one option.",
-        "Choose what BenchNotes fills “Year” with.",
+        "“Reference” needs at least one option, or a content list to choose from.",
+        "Write the text BenchNotes prints in “Year”.",
         "Link at least one box to the dictated text.",
     ]
     # DIAAT-416: several boxes can take dictation, each a section named by its label...
@@ -351,7 +353,7 @@ def test_the_judges_values_are_checked_against_the_fields():
     kept, problems = t.check_values(
         fields,
         {"Reference": " 1234/2026 ", "HearingDate": "2026-02-31", "Party1": "", "Party1Title": "Judge", "Extra": "x"},
-        [],
+        {},
     )
     assert problems == [
         "“Extra” is not a field of this template.",
@@ -362,8 +364,18 @@ def test_the_judges_values_are_checked_against_the_fields():
     assert kept == {"Reference": "1234/2026"}
 
 
-def _filled(fields, values, **context):
-    kept, problems = t.check_values(fields, values, list(context.get("legal_issue_titles", {})))
+def _frameworks(titles: dict[str, str], texts: dict[str, str] | None = None) -> dict[str, cl.ContentList]:
+    """The jurisdiction's lists, with these legal frameworks in this order."""
+    rows = [
+        {"id": i, "title": title, "content": (texts or {}).get(i, ""), "rank": rank}
+        for rank, (i, title) in enumerate(titles.items())
+    ]
+    return cl.by_id(cl.content_lists({"legal_frameworks": rows}, decision_template=False))
+
+
+def _filled(fields, values, lists=None, **context):
+    lists = lists or {}
+    kept, problems = t.check_values(fields, values, lists)
     assert problems == []
     texts = t.box_text(
         fields,
@@ -374,6 +386,7 @@ def _filled(fields, values, **context):
             dictated_texts=t.dictated_texts(
                 fields, None, ["The claim succeeds."], "<p>Costs are <strong>reserved</strong>.</p>"
             ),
+            lists=lists,
             **context,
         ),
     )
@@ -422,30 +435,30 @@ def test_every_field_type_is_written_as_text(tmp_path):
         t.TemplateField(tag="Count", label="Count", type="number"),
         t.TemplateField(tag="Agreed", label="Agreed", type="yes_no"),
         t.TemplateField(tag="Reliefs", label="Reliefs", type="multi_select", options=["Costs", "Damages", "Interest"]),
-        t.TemplateField(tag="Issues", label="Issues", type="legal_issues"),
+        t.TemplateField(tag="Issues", label="Issues", type="multi_select", content_list=cl.LEGAL_FRAMEWORKS),
         t.TemplateField(tag="JudgmentText", label="Judgment", type="dictated"),
     ]
     assert t.field_problems(boxes, fields) == []
     values = {"Count": "3", "Agreed": False, "Reliefs": ["Interest", "Costs"], "Issues": ["unfair", "wages"]}
     titles = {"wages": "Unlawful deductions", "unfair": "Unfair dismissal", "other": "Other"}
-    output = t.fill_template(data, _filled(fields, values, legal_issue_titles=titles), tmp_path / "out.docx")
+    output = t.fill_template(data, _filled(fields, values, _frameworks(titles)), tmp_path / "out.docx")
     assert document_text(output.read_bytes())[:4] == [
         "3",
         "No",
-        "Interest, Costs",
-        "Unlawful deductions, Unfair dismissal",  # in the jurisdiction's order
+        "Costs, Interest",  # in the options' order, whatever order they were chosen in
+        "Unlawful deductions, Unfair dismissal",  # in the list's order
     ]
 
 
 def test_choices_must_be_the_fields_options():
     fields = [
         t.TemplateField(tag="Reliefs", label="Reliefs", type="multi_select", options=["Costs"]),
-        t.TemplateField(tag="Issues", label="Issues", type="legal_issues"),
+        t.TemplateField(tag="Issues", label="Issues", type="multi_select", content_list=cl.LEGAL_FRAMEWORKS),
         t.TemplateField(tag="Agreed", label="Agreed", type="yes_no"),
         t.TemplateField(tag="Count", label="Count", type="number"),
     ]
     _, problems = t.check_values(
-        fields, {"Reliefs": ["Fees"], "Issues": ["x"], "Agreed": "yes", "Count": "three"}, ["y"]
+        fields, {"Reliefs": ["Fees"], "Issues": ["x"], "Agreed": "yes", "Count": "three"}, _frameworks({"y": "Y"})
     )
     assert problems == [
         "“Reliefs” has a choice that is not one of its options.",
@@ -533,7 +546,7 @@ def _framework_template(**framework):
 
 
 def _framework_filled(tmp_path, fields, values, data):
-    texts = _filled(fields, values, legal_issue_titles=FRAMEWORK_TITLES, legal_framework_texts=FRAMEWORK_TEXTS)
+    texts = _filled(fields, values, _frameworks(FRAMEWORK_TITLES, FRAMEWORK_TEXTS))
     return t.fill_template(data, texts, tmp_path / "out.docx").read_bytes()
 
 
@@ -551,22 +564,54 @@ def _paragraphs(document: bytes) -> list[tuple[str, bool]]:
     return found
 
 
-def test_a_box_named_for_the_legal_framework_is_proposed_as_its_text():
-    boxes = t.find_boxes(make_template([[Sdt("LegalFramework")], [Sdt("Legal_Framework_Text")]]))
-    proposed = [t.propose_field(b) for b in boxes]
-    assert [(f.type, f.source, f.required) for f in proposed] == [("benchnotes", "legal_framework", False)] * 2
+def test_boxes_named_for_a_list_and_its_part_ask_for_its_items_and_print_the_part():
+    boxes = t.find_boxes(make_template([[Sdt("LegalIssues")], [Sdt("LegalFramework")]]))
+    lists = list(_frameworks(FRAMEWORK_TITLES).values())
+    issues, framework = t.link_lists([t.propose_field(b, lists) for b in boxes])
+    assert (issues.type, issues.content_list, issues.required) == ("multi_select", cl.LEGAL_FRAMEWORKS, True)
+    assert (framework.type, framework.question, framework.part, framework.required) == (
+        "from_list",
+        "LegalIssues",
+        "content",
+        False,
+    )
+    # Without lists to match, a box is asked for as text.
+    assert [t.propose_field(b).type for b in boxes] == ["text", "text"]
 
 
-def test_the_legal_framework_text_needs_a_legal_issues_question_to_follow():
+def test_a_box_named_only_for_a_part_asks_for_the_items_itself():
+    """As the IAC's HearingTitle box asks for the hearing type and prints its title."""
+    (box,) = t.find_boxes(make_template([[Sdt("LegalFramework")]]))
+    (field,) = t.link_lists([t.propose_field(box, list(_frameworks(FRAMEWORK_TITLES).values()))])
+    assert (field.type, field.content_list, field.part, field.question) == (
+        "multi_select",
+        cl.LEGAL_FRAMEWORKS,
+        "content",
+        None,
+    )
+
+
+def test_fields_saved_before_content_lists_read_as_the_types_that_replace_them():
+    _, fields = _framework_template()
+    fields = [*fields, t.TemplateField(tag="Year", label="Year", type="benchnotes", source="year")]
+    issues, framework, _, year = t.modernise(fields)
+    assert (issues.type, issues.content_list) == ("multi_select", cl.LEGAL_FRAMEWORKS)
+    assert (framework.type, framework.question, framework.part, framework.source) == (
+        "from_list",
+        "Issues",
+        "content",
+        None,
+    )
+    assert (year.type, [r.text for r in year.rules]) == ("written", ["{{Year}}"])
+
+
+def test_the_legal_framework_text_needs_a_question_to_print_the_answers_of():
     data, fields = _framework_template()
     boxes = t.find_boxes(data)
     assert t.field_problems(boxes, fields) == []
     without = [f.model_copy(update={"type": "text"}) if f.tag == "Issues" else f for f in fields]
     assert t.field_problems(boxes, without) == [
-        (
-            "“Legal framework” prints the text of the legal frameworks the judge chooses: link a box"
-            " to a Legal issues question for them to choose from."
-        )
+        "Choose the question whose answers “Legal framework” prints: one that chooses from a list."
     ]
 
 
@@ -728,24 +773,23 @@ def test_a_rule_can_depend_on_one_choice_of_a_list(tmp_path):
 def test_rules_that_cannot_work_are_named():
     _, fields = _answer_template()
     assert t.field_problems(t.find_boxes(_answer_template()[0]), fields)[-1:] == [
-        "Add a rule for when BenchNotes fills “Rule 28”."
+        "Write the text BenchNotes prints in “Rule 28”."
     ]
     _, fields = _answer_template(
         {"field": "Reference", "answer": "1", "text": "Text."},
         {"field": "Attendance", "answer": "Absent", "text": "Text."},
         {"field": "Represented", "answer": "maybe", "text": "Text."},
         {"field": "Represented", "answer": "yes", "text": "  "},
-        {"field": "", "answer": "", "text": "Text."},
+        {"field": "", "answer": "", "text": "Text."},  # printed always
         {"field": "Attendance", "answer": "", "text": "Text."},
     )
     problems = t.field_problems([], fields)
     assert [p for p in problems if "of “Rule 28”" in p] == [
-        "Rule 1 of “Rule 28” depends on a question that is not a dropdown, list or yes/no question.",
-        "Rule 2 of “Rule 28” depends on an answer “Appellant” no longer has: choose another.",
-        "Rule 3 of “Rule 28” depends on an answer “Respondent represented” no longer has: choose another.",
-        "Rule 4 of “Rule 28” has no text to print.",
-        "Choose the question rule 5 of “Rule 28” depends on.",
-        "Choose the answer of “Appellant” rule 6 of “Rule 28” depends on.",
+        "Paragraph 1 of “Rule 28” depends on a question that is not a choose or yes/no question.",
+        "Paragraph 2 of “Rule 28” depends on an answer “Appellant” no longer has: choose another.",
+        "Paragraph 3 of “Rule 28” depends on an answer “Respondent represented” no longer has: choose another.",
+        "Paragraph 4 of “Rule 28” has no text to print.",
+        "Choose the answer of “Appellant” paragraph 6 of “Rule 28” depends on.",
     ]
 
 
@@ -864,7 +908,7 @@ def test_a_rule_printing_an_answer_that_is_not_a_question_is_named():
         {"field": "Represented", "answer": "no", "text": "{{Rule28}} {{JudgmentText}} {{Nobody}} {{Nobody}} {{Reference}} {sic}"},
     )
     assert [p for p in t.field_problems([], fields) if "prints the answer" in p] == [
-        f"Rule 1 of “Rule 28” prints the answer to “{tag}”, which is not a question the judge answers."
+        f"Paragraph 1 of “Rule 28” prints the answer to “{tag}”, which is not a question the judge answers."
         for tag in ("Rule28", "JudgmentText", "Nobody")
     ]
 
@@ -893,10 +937,10 @@ def test_bold_and_italic_within_a_line_stay_on_their_words(tmp_path):
     texts = _filled(
         fields,
         {"Issues": ["protection"]},
-        legal_issue_titles=FRAMEWORK_TITLES,
-        legal_framework_texts={
-            "protection": "Section 82 of the **2002 Act**, as in *Smith v Jones*.\n\n1. a **real** risk"
-        },
+        _frameworks(
+            FRAMEWORK_TITLES,
+            {"protection": "Section 82 of the **2002 Act**, as in *Smith v Jones*.\n\n1. a **real** risk"},
+        ),
     )
     document = t.fill_template(data, texts, tmp_path / "out.docx").read_bytes()
     assert _runs(document, "Section 82 of the 2002 Act, as in Smith v Jones.") == [
@@ -1173,8 +1217,7 @@ def test_the_text_keeps_its_formatting_once_its_box_is_gone(tmp_path):
     texts = _filled(
         fields,
         {"Issues": ["protection"]},
-        legal_issue_titles=FRAMEWORK_TITLES,
-        legal_framework_texts={"protection": "**Protection claims**\n\nSection 82 of the *2002 Act*."},
+        _frameworks(FRAMEWORK_TITLES, {"protection": "**Protection claims**\n\nSection 82 of the *2002 Act*."}),
     )
     document = t.fill_template(data, texts, tmp_path / "out.docx").read_bytes()
     assert content_controls(document) == {}
@@ -1241,3 +1284,214 @@ def test_boxes_in_footnotes_and_endnotes_are_taken_out_too(tmp_path):
     assert document_text(document, "word/footnotes.xml") == ["See footnote text"]
     assert document_text(document, "word/endnotes.xml") == ["See endnote text"]
     Document(io.BytesIO(document))  # still opens
+
+
+# Content lists --------------------------------------------------------------------------
+
+
+def _documents_list() -> dict[str, cl.ContentList]:
+    """A jurisdiction's own list, its items in the Legal Text Manager's order."""
+    content: dict = {}
+    lst = cl.add_list(
+        content,
+        cl.ListWrite(
+            name="Documents",
+            parts=[
+                cl.PartWrite(name="Heading", kind="short_text"),
+                cl.PartWrite(name="Text", kind="long_text"),
+                cl.PartWrite(name="Pages", kind="lines"),
+            ],
+        ),
+    )
+    heading, text, pages = (p["id"] for p in lst["parts"])
+    for title, values in (
+        ("Bundle", {heading: "The bundle", text: "I read the **bundle**.", pages: ["1-20", "21-40"]}),
+        ("Skeleton", {heading: "", text: "And the skeleton.", pages: ["41"]}),
+        ("Old", {text: "Retired text."}),
+    ):
+        cl.add_item(content, lst["id"], cl.ItemWrite(title=title, values=values))
+    old = content["lists"][0]["items"][2]
+    cl.update_item(content, lst["id"], old["id"], cl.ItemWrite(title="Old", values=old["values"], retired=True))
+    return cl.by_id(cl.content_lists(content, decision_template=False))
+
+
+DOCUMENTS = _documents_list()
+
+
+def own_part(name: str) -> str:
+    own = next(lst for lst in DOCUMENTS.values() if not lst.built_in)
+    return next(p.id for p in own.parts if p.name == name)
+
+
+def _documents_fields(**box):
+    lists = DOCUMENTS
+    own = next(lst for lst in lists.values() if not lst.built_in)
+    question = t.TemplateField(tag="Docs", label="Documents", type="multi_select", content_list=own.id, required=False)
+    printed = t.TemplateField(tag="DocsText", label="Documents text", type="from_list", question="Docs").model_copy(
+        update=box
+    )
+    return lists, own, [question, printed, t.TemplateField(tag="JudgmentText", label="Judgment", type="dictated")]
+
+
+def _chosen_ids(own: cl.ContentList, *titles: str) -> list[str]:
+    return [next(i.id for i in own.items if i.title == title) for title in titles]
+
+
+def test_a_question_on_a_list_prints_the_titles_chosen_in_the_lists_order():
+    lists, own, fields = _documents_fields()
+    texts = _filled(fields, {"Docs": _chosen_ids(own, "Skeleton", "Bundle")}, lists)
+    assert texts["Docs"] == "Bundle, Skeleton"
+    assert texts["DocsText"] == "Bundle, Skeleton"  # a From a list box prints the titles unless set otherwise
+
+
+@pytest.mark.parametrize(
+    ("print_as", "printed"),
+    [
+        (None, "1-20, 21-40, 41"),
+        ("lines", ["1-20", "21-40", "41"]),
+        ("letters", ["(a) 1-20", "(b) 21-40", "(c) 41"]),
+    ],
+)
+def test_a_box_prints_the_lines_of_the_items_chosen_as_it_says(print_as, printed):
+    lists, own, fields = _documents_fields(part=own_part("Pages"), print_as=print_as)
+    texts = _filled(fields, {"Docs": _chosen_ids(own, "Skeleton", "Bundle")}, lists)
+    content = texts["DocsText"]
+    assert (content if isinstance(content, str) else [p.shown_text for p in content]) == printed
+
+
+def test_long_text_is_printed_with_its_formatting_under_a_bold_heading_with_text_before_it():
+    lists, own, fields = _documents_fields(
+        part=own_part("Text"), heading=own_part("Heading"), text_before="I considered:"
+    )
+    texts = _filled(fields, {"Docs": _chosen_ids(own, "Bundle", "Skeleton")}, lists)
+    assert [(p.shown_text, p.bold) for p in texts["DocsText"]] == [
+        ("I considered:", False),
+        ("The bundle", True),
+        ("I read the bundle.", False),
+        ("And the skeleton.", False),  # no heading of its own: none printed
+    ]
+
+
+def test_a_retired_item_a_draft_chose_is_still_printed_but_not_offered():
+    lists, own, fields = _documents_fields(part=own_part("Text"))
+    texts = _filled(fields, {"Docs": _chosen_ids(own, "Old")}, lists)
+    assert [p.shown_text for p in texts["DocsText"]] == ["Retired text."]
+
+
+def test_with_nothing_chosen_a_box_prints_its_text_for_nothing_or_goes():
+    lists, _, fields = _documents_fields(part=own_part("Text"), empty_text="No documents.")
+    assert _filled(fields, {}, lists)["DocsText"] == "No documents."
+    lists, _, fields = _documents_fields(part=own_part("Text"))
+    assert "DocsText" not in _filled(fields, {}, lists)
+
+
+def test_an_item_that_is_not_the_lists_cannot_be_chosen():
+    lists, _, fields = _documents_fields()
+    _, problems = t.check_values(fields, {"Docs": ["made-up"]}, lists)
+    assert problems == ["“Documents” has a choice that is not one of its options."]
+
+
+def test_a_list_or_part_the_jurisdiction_does_not_have_is_named():
+    lists, _, fields = _documents_fields(part="gone", heading="gone too")
+    assert t.list_problems(fields, list(lists.values()), judges_choose=False) == [
+        "“Documents text” prints a part the list “Documents” no longer has: choose another.",
+        "“Documents text” heads each item with a part the list “Documents” no longer has: choose another.",
+    ]
+    # A heading is the title or a short text: long text or lines cannot head an item.
+    _, _, headed = _documents_fields(part=own_part("Text"), heading=own_part("Pages"))
+    assert t.list_problems(headed, list(lists.values()), judges_choose=False) == [
+        "“Documents text” heads each item with a part that is not short text: choose its title or a short text."
+    ]
+    elsewhere = [f.model_copy(update={"content_list": "other"}) if f.tag == "Docs" else f for f in fields]
+    assert t.list_problems(elsewhere, list(lists.values()), judges_choose=False)[0] == (
+        "“Documents” chooses from a list this jurisdiction does not have: choose one of its lists."
+    )
+
+
+def test_a_template_judges_choose_cannot_require_an_answer_from_an_empty_list():
+    fields = [t.TemplateField(tag="Issues", label="Issues", type="multi_select", content_list=cl.LEGAL_FRAMEWORKS)]
+    empty = list(_frameworks({}).values())
+    assert t.list_problems(fields, empty, judges_choose=False) == []
+    (problem,) = t.list_problems(fields, empty, judges_choose=True)
+    assert problem.startswith("“Issues” must be answered, but the list “Legal frameworks” has nothing to choose from")
+
+
+def test_a_paragraph_can_depend_on_an_item_chosen_and_names_one_the_list_no_longer_has(tmp_path):
+    lists, own, fields = _documents_fields()
+    bundle = _chosen_ids(own, "Bundle")[0]
+    written = t.TemplateField(
+        tag="DocsText",
+        label="Documents text",
+        type="written",
+        rules=[t.AnswerRule(field="Docs", answer=bundle, text="The bundle was agreed.")],
+    )
+    fields = [fields[0], written, fields[2]]
+    assert _filled(fields, {"Docs": [bundle]}, lists)["DocsText"] == "The bundle was agreed."
+    assert "DocsText" not in _filled(fields, {"Docs": _chosen_ids(own, "Skeleton")}, lists)
+    gone = [written.model_copy(update={"rules": [t.AnswerRule(field="Docs", answer="gone", text="x")]})]
+    assert t.list_problems([fields[0], *gone], list(lists.values()), judges_choose=False) == [
+        "Paragraph 1 of “Documents text” depends on an item the list “Documents” no longer has: choose another."
+    ]
+
+
+# Written text and long text --------------------------------------------------------------
+
+
+def test_written_text_prints_always_with_what_benchnotes_knows_and_the_judges_answers():
+    from datetime import date
+
+    fields = [
+        t.TemplateField(tag="Reference", label="Case number"),
+        t.TemplateField(
+            tag="Signed",
+            label="Signed",
+            type="written",
+            rules=[t.AnswerRule(text="{{Judge}}, {{Jurisdiction}}, {{Today}} ({{Year}}): {{Reference}}")],
+        ),
+        t.TemplateField(tag="JudgmentText", label="Judgment", type="dictated"),
+    ]
+    assert t.field_problems([], fields)[:1] == ["“Case number” (Reference) is not a box in the template: fields cannot be added."]
+    texts = _filled(fields, {"Reference": "1/2026"}, judge_name="Judge Smith", today=date(2026, 3, 4))
+    assert texts["Signed"] == "Judge Smith, Employment Tribunals (ET), 4 March 2026 (2026): 1/2026"
+
+
+def test_a_question_tagged_like_a_built_in_value_prints_its_own_answer():
+    fields = [
+        t.TemplateField(tag="Judge", label="Judge"),
+        t.TemplateField(tag="Signed", label="Signed", type="written", rules=[t.AnswerRule(text="By {{Judge}}")]),
+    ]
+    assert _filled(fields, {"Judge": "Judge Typed"}, judge_name="Judge Signed In")["Signed"] == "By Judge Typed"
+
+
+def test_long_text_prints_a_paragraph_for_each_line_and_is_longer_than_short_text():
+    fields = [t.TemplateField(tag="Reasons", label="Reasons", type="long_text")]
+    texts = _filled(fields, {"Reasons": "First.\n\n Second. "})
+    assert [p.text for p in texts["Reasons"]] == ["First.", "Second."]
+    long = "x" * (t.MAX_TEXT_LENGTH + 1)
+    assert t.check_values(fields, {"Reasons": long}, {})[1] == []
+    short = [t.TemplateField(tag="Reasons", label="Reasons")]
+    assert t.check_values(short, {"Reasons": long}, {})[1] == ["“Reasons” is too long."]
+
+
+@pytest.mark.parametrize("value", ["NaN", "Infinity", "-inf"])
+def test_a_number_must_be_a_finite_number(value):
+    fields = [t.TemplateField(tag="Count", label="Count", type="number")]
+    assert t.check_values(fields, {"Count": value}, {})[1] == ["“Count” must be a number."]
+
+
+def test_new_settings_are_stored_only_when_set_and_only_for_their_type():
+    _, own, fields = _documents_fields(part=own_part("Pages"), print_as="lines", text_before=" ")
+    question, printed, dictated = t.normalise_fields(fields)
+    assert printed.stored() == {
+        "tag": "DocsText",
+        "label": "Documents text",
+        "type": "from_list",
+        "required": False,
+        "options": [],
+        "source": None,
+        "question": "Docs",
+        "part": own_part("Pages"),
+        "print_as": "lines",
+    }
+    assert "content_list" not in dictated.stored()
+    assert question.stored()["content_list"] == own.id

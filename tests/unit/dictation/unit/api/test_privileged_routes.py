@@ -119,6 +119,7 @@ def mock_content(mocker):
         "transcribe_api.api.routes_dictation_privileged._frameworks_needed",
         return_value=FrameworksNeeded(templates=[], drafts=[]),
     )
+    mocker.patch("transcribe_api.api.routes_dictation_privileged._items_chosen", return_value=set())
     return data
 
 

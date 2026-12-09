@@ -22,11 +22,13 @@ from pydantic import BaseModel
 from sqlmodel import Session
 
 from transcribe_api import jurisdiction_templates
+from transcribe_api.documents.content_lists import ContentList, by_id
 from transcribe_api.domain.auth.dependencies_dictation import (
     get_active_jurisdiction,
     require_permission,
 )
 from transcribe_api.domain.jurisdictions import (
+    TEMPLATE_IAC_DECISION,
     ActiveJurisdiction,
     JurisdictionFeatures,
 )
@@ -122,21 +124,33 @@ class AvailableTemplate(BaseModel):
 
 
 def template_forms(
-    templates: list[jurisdiction_templates.TemplateVersion], jurisdiction_id: UUID
+    templates: list[jurisdiction_templates.TemplateVersion],
+    jurisdiction_id: UUID,
+    *,
+    decision_template: bool,
+    with_retired: bool = False,
 ) -> list[AvailableTemplate]:
     """Each template's Hearing Details form: the fields a judge fills (not those
-    BenchNotes fills), in the admin's order. A legal issues field offers the
-    jurisdiction's legal frameworks, as its Legal Text Manager keeps them."""
-    legal_issues: list[TemplateOption] | None = None
+    BenchNotes fills), in the admin's order. A question choosing from a content list
+    offers its items, as the jurisdiction's Legal Text Manager keeps them, by their
+    titles: not those retired, except ``with_retired`` (a draft's version, which may
+    have chosen one before it was retired, and can still make its document)."""
+    lists: dict[str, ContentList] | None = None
     result = []
     for template in templates:
         form_fields = []
         for f in jurisdiction_templates.judge_fields(template.fields):
-            if f.type == "legal_issues":
-                if legal_issues is None:
-                    frameworks = jurisdiction_templates.legal_frameworks(jurisdiction_id)
-                    legal_issues = [TemplateOption(value=i, label=t) for i, t in frameworks.items()]
-                options = legal_issues
+            if f.content_list:
+                if lists is None:
+                    lists = by_id(
+                        jurisdiction_templates.jurisdiction_lists(jurisdiction_id, decision_template=decision_template)
+                    )
+                found = lists.get(f.content_list)
+                items = (found.items if with_retired else found.offered) if found else []
+                options = [
+                    TemplateOption(value=i.id, label=f"{i.title} (no longer offered)" if i.retired else i.title)
+                    for i in items
+                ]
             else:
                 options = [TemplateOption(value=o, label=o) for o in f.options]
             form_fields.append(
@@ -167,6 +181,10 @@ def template_forms(
     return result
 
 
+def _decision_template(active: ActiveJurisdiction) -> bool:
+    return active.settings.template == TEMPLATE_IAC_DECISION
+
+
 @router.get("/jurisdictions/templates", response_model=list[AvailableTemplate])
 def available_templates(
     user=Depends(require_permission("recording.own", "dictation.use")),
@@ -181,7 +199,7 @@ def available_templates(
             for row in jurisdiction_templates.available_templates(session, active.id, user.id)
         ]
     # Outside the session: the legal frameworks are read in their own.
-    return template_forms(templates, active.id)
+    return template_forms(templates, active.id, decision_template=_decision_template(active))
 
 
 @router.get("/jurisdictions/templates/{template_id}/revisions/{revision}", response_model=AvailableTemplate)
@@ -198,5 +216,5 @@ def template_revision(
         template = jurisdiction_templates.template_version(session, active.id, template_id, user.id, revision)
     if template is None:
         raise HTTPException(status_code=404, detail="That version of the template is not available.")
-    (form,) = template_forms([template], active.id)
+    (form,) = template_forms([template], active.id, decision_template=_decision_template(active), with_retired=True)
     return form
