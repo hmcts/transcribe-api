@@ -184,6 +184,7 @@ the shared routes.)
 | `PATCH` | `/api/v1/jobs/{job_id}/hearing-date` | `recording.own` | Judge |
 | `GET` | `/api/v1/hearings` | `recording.own` | Judge |
 | `GET` | `/api/v1/hearings/{hearing_id}` | `recording.own` | Judge |
+| `PATCH` | `/api/v1/hearings/{hearing_id}/case-reference` | `recording.own` | Judge |
 | `DELETE` | `/api/v1/hearings/{hearing_id}` | `recording.own` | Judge |
 | `GET` | `/api/v1/hearings/{hearing_id}/history` | `recording.audit.read` | Judge (the owner) |
 | `GET` | `/health` | (exempt: public) | - |

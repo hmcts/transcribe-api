@@ -6,10 +6,13 @@ POST /jobs makes a new one-day hearing (its id is the job's) or, with ``hearing_
 GET /hearings lists one summary per hearing, without transcripts; GET /hearings/{id} returns every day's
 transcript in order. A day's date can be changed (audited); deleting a day deletes its recording, and the
 hearing with its last day; DELETE /hearings/{id} deletes every day and says so if one could not be.
+DIAAT-459: a hearing's case reference can be changed, with the flag on or off (audited without it), and one
+made from a recorder's file name before it could be typed shows the case number in the name.
 """
 
 from __future__ import annotations
 
+import asyncio
 from datetime import UTC, date, datetime, timedelta
 from uuid import UUID, uuid4
 
@@ -25,6 +28,7 @@ from transcribe_api.api.app import create_app
 from transcribe_api.domain.auth.app_token import Context
 from transcribe_api.domain.auth.auth_models_recording import AuthenticatedUser
 from transcribe_api.domain.auth.dependencies_recording import get_current_user
+from transcribe_api.domain.hearings import find_hearing, name_hearing, store_unstored_hearing
 from transcribe_api.domain.models_recording import Hearing, JobStatus, SpeechBatchJob, TranscriptionJobPart, User
 from transcribe_api.runtime import settings_dictation
 from transcribe_api.runtime.blob_recording import AsyncAzureBlobManager
@@ -913,4 +917,337 @@ def test_a_day_moved_to_another_date_takes_its_place_among_that_dates_recordings
         (str(morning.id), 1, 1, 3),
         (str(afternoon.id), 1, 2, 3),
         (str(moved.id), 1, 3, 3),
+    ]
+
+
+# PATCH /hearings/{id}/case-reference (DIAAT-459) -------------------------------------------------------
+
+MADE_FROM_AFTERNOON = "ABC1-000-1234567-2024/2026-12-01-14.05.30.000-UTC/0"
+
+
+def _stored_reference(engine, hearing_id: UUID) -> object:
+    with Session(engine) as session:
+        return session.get(Hearing, hearing_id).metadata_.get("case_reference")
+
+
+def _rename(client, hearing_id, case_reference):
+    return client.patch(f"/api/v1/hearings/{hearing_id}/case-reference", json={"case_reference": case_reference})
+
+
+@pytest.mark.parametrize("flag", ["on", "off"])
+def test_a_hearings_case_reference_is_changed_and_audited_without_it(client, engine, audit_capture, request, flag):
+    if flag == "on":
+        request.getfixturevalue("multi_day")
+    hearing_id = _hearing(engine, case_reference=MADE_FROM_AFTERNOON, tribunal="Taylor House")
+    _day(engine, hearing_id, metadata_={"case_reference": MADE_FROM_AFTERNOON, "audio_file_name": AFTERNOON})
+
+    response = _rename(client, hearing_id, "  PA/12345/2026 ")
+
+    assert response.status_code == 200
+    assert (response.json()["case_reference"], response.json()["tribunal"]) == ("PA/12345/2026", "Taylor House")
+    (listed,) = client.get("/api/v1/hearings").json()["hearings"]
+    assert listed["case_reference"] == _stored_reference(engine, hearing_id) == "PA/12345/2026"
+    (edit,) = _rows(audit_capture, "hearing.edit")
+    assert (edit["outcome"], edit["object_type"], edit["object_id"], edit["detail"]) == (
+        "success",
+        "hearing",
+        hearing_id,
+        {"kind": "case_reference"},
+    )
+    assert "PA/12345/2026" not in repr(audit_capture.rows)
+
+
+@pytest.mark.parametrize(
+    ("typed", "kept"),
+    [
+        ("x" * 200, "x" * 200),
+        ("  " + "x" * 200 + "\u00a0", "x" * 200),
+        ("Llys Cyflogaeth – 1234567/2024 (Ail)", "Llys Cyflogaeth – 1234567/2024 (Ail)"),
+        ("1", "1"),
+    ],
+)
+def test_a_case_reference_is_kept_as_typed_less_the_spaces_at_its_ends(client, engine, typed, kept):
+    hearing_id = _hearing(engine, case_reference="PA/1/2026")
+    _day(engine, hearing_id)
+    assert _rename(client, hearing_id, typed).status_code == 200
+    assert _stored_reference(engine, hearing_id) == kept
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {},
+        {"case_reference": None},
+        {"case_reference": 12},
+        {"case_reference": ""},
+        {"case_reference": " \t "},
+        {"case_reference": "x" * 201},
+        {"case_reference": "PA/1\n2026"},
+        {"case_reference": "PA/1\t2026"},
+        {"case_reference": "PA/1\x002026"},
+        {"case_reference": "PA/1\u20282026"},
+        {"case_reference": "PA/1\u202e2026"},
+    ],
+)
+def test_a_case_reference_that_is_not_one_line_of_1_to_200_characters_is_refused(client, engine, audit_capture, body):
+    hearing_id = _hearing(engine, case_reference="PA/1/2026")
+    _day(engine, hearing_id)
+
+    response = client.patch(f"/api/v1/hearings/{hearing_id}/case-reference", json=body)
+
+    assert response.status_code == 422
+    assert _stored_reference(engine, hearing_id) == "PA/1/2026"
+    assert _rows(audit_capture, "hearing.edit") == []
+
+
+def test_a_case_reference_with_half_of_a_character_is_refused(client, engine):
+    hearing_id = _hearing(engine, case_reference="PA/1/2026")
+    _day(engine, hearing_id)
+
+    response = client.patch(
+        f"/api/v1/hearings/{hearing_id}/case-reference",
+        content=b'{"case_reference": "PA/1\\ud8002026"}',
+        headers={"content-type": "application/json"},
+    )
+
+    assert response.status_code == 422
+    assert _stored_reference(engine, hearing_id) == "PA/1/2026"
+
+
+@pytest.mark.parametrize("owner", ["another user", "another jurisdiction"])
+def test_someone_elses_hearing_cannot_be_renamed(client, engine, audit_capture, owner):
+    if owner == "another user":
+        hearing_id = _hearing(engine, user_id=OTHER_USER, case_reference="PA/1/2026")
+        _day(engine, hearing_id, user_id=OTHER_USER)
+    else:
+        hearing_id = _hearing(engine, jurisdiction_id=OTHER_JURISDICTION, case_reference="PA/1/2026")
+        _day(engine, hearing_id, jurisdiction_id=OTHER_JURISDICTION)
+
+    response = _rename(client, hearing_id, "PA/2/2026")
+
+    assert response.status_code == 404
+    assert _stored_reference(engine, hearing_id) == "PA/1/2026"
+    refusals = [
+        (row["outcome"], row["object_type"], row["object_id"], row["detail"])
+        for row in _rows(audit_capture, "hearing.edit")
+    ]
+    refused = ("denied", "hearing", hearing_id, {"kind": "case_reference", "reason": "not_owner"})
+    assert refusals == ([refused] if owner == "another user" else [])
+
+
+def test_an_unknown_hearing_cannot_be_renamed(client, audit_capture):
+    assert _rename(client, uuid4(), "PA/2/2026").status_code == 404
+    assert audit_capture.rows == []
+
+
+def test_a_hearing_deleted_while_it_is_renamed_is_not_found(client, engine, monkeypatch):
+    hearing_id = _hearing(engine, case_reference="PA/1/2026")
+    _day(engine, hearing_id)
+    monkeypatch.setattr("transcribe_api.api.routes_recording.name_hearing", lambda *args: False)
+    assert _rename(client, hearing_id, "PA/2/2026").status_code == 404
+
+
+def test_a_rename_waits_for_its_lock_off_the_event_loop(client, engine, monkeypatch):
+    hearing_id = _hearing(engine, case_reference="PA/1/2026")
+    _day(engine, hearing_id)
+    seen = []
+
+    def naming(*args):
+        try:
+            asyncio.get_running_loop()
+            seen.append("on the event loop")
+        except RuntimeError:
+            seen.append("in a thread")
+        return name_hearing(*args)
+
+    monkeypatch.setattr("transcribe_api.api.routes_recording.name_hearing", naming)
+
+    assert _rename(client, hearing_id, "PA/2/2026").status_code == 200
+    assert seen == ["in a thread"]
+
+
+def test_a_hearing_deleted_once_its_reference_is_changed_is_not_found(client, engine, monkeypatch):
+    hearing_id = _hearing(engine, case_reference="PA/1/2026")
+    day = _day(engine, hearing_id)
+
+    def named_then_deleted(session, record, case_reference):
+        assert name_hearing(session, record, case_reference)
+        with Session(engine) as other:
+            other.delete(other.get(SpeechBatchJob, day.id))
+            other.commit()
+            other.delete(other.get(Hearing, hearing_id))
+            other.commit()
+        return True
+
+    monkeypatch.setattr("transcribe_api.api.routes_recording.name_hearing", named_then_deleted)
+
+    assert _rename(client, hearing_id, "PA/2/2026").status_code == 404
+
+
+def test_a_hearing_deleted_once_a_days_date_is_changed_is_not_found(client, engine, monkeypatch, multi_day):
+    day = _day(engine, _hearing(engine))
+    monkeypatch.setattr("transcribe_api.api.routes_recording.find_hearing", lambda *args, **kwargs: None)
+
+    response = client.patch(f"/api/v1/jobs/{day.id}/hearing-date", json={"hearing_date": "2026-12-02"})
+
+    assert response.status_code == 404
+    assert _job(engine, day.id).hearing_date == date(2026, 12, 2)
+
+
+def test_a_job_from_before_hearings_renamed_as_it_is_deleted_leaves_no_hearing(client, engine, monkeypatch):
+    from transcribe_api.api import routes_recording
+
+    legacy = _day(engine, None, metadata_={"case_reference": MADE_FROM_AFTERNOON, "audio_file_name": AFTERNOON})
+    deleting = routes_recording._delete_job
+
+    async def renamed_meanwhile(session, job):
+        with Session(engine) as other:
+            assert name_hearing(other, find_hearing(other, legacy.id), "PA/1/2026")
+        await deleting(session, job)
+
+    monkeypatch.setattr(routes_recording, "_delete_job", renamed_meanwhile)
+
+    assert client.delete(f"/api/v1/jobs/{legacy.id}").status_code == 204
+    assert _job(engine, legacy.id) is None
+    with Session(engine) as session:
+        assert session.get(Hearing, legacy.id) is None
+
+
+def test_a_job_from_before_hearings_is_stored_as_its_hearing_when_renamed(client, engine):
+    legacy = _day(
+        engine,
+        None,
+        metadata_={"case_reference": MADE_FROM_AFTERNOON, "tribunal": "Taylor House", "audio_file_name": AFTERNOON},
+    )
+    assert client.get(f"/api/v1/hearings/{legacy.id}").json()["case_reference"] == "1234567/2024"
+
+    assert _rename(client, legacy.id, "PA/1/2026").status_code == 200
+
+    body = client.get(f"/api/v1/hearings/{legacy.id}").json()
+    assert (body["case_reference"], body["tribunal"], [d["job_id"] for d in body["days"]]) == (
+        "PA/1/2026",
+        "Taylor House",
+        [str(legacy.id)],
+    )
+    assert (_stored_reference(engine, legacy.id), _job(engine, legacy.id).hearing_id) == ("PA/1/2026", legacy.id)
+
+
+@pytest.mark.parametrize("stored_by", ["adding a recording", "renaming"])
+def test_a_job_from_before_hearings_keeps_the_date_it_was_given_once_stored(client, engine, multi_day, stored_by):
+    legacy = _day(engine, None, created=datetime(2026, 7, 1, 23, 30, tzinfo=UTC))
+    moved = client.patch(f"/api/v1/jobs/{legacy.id}/hearing-date", json={"hearing_date": "2026-06-30"})
+    assert moved.status_code == 200
+
+    if stored_by == "adding a recording":
+        assert _submit(client, hearing_id=str(legacy.id)).status_code == 201
+    else:
+        assert _rename(client, legacy.id, "PA/1/2026").status_code == 200
+
+    stored = _job(engine, legacy.id)
+    assert (stored.hearing_id, stored.hearing_date) == (legacy.id, date(2026, 6, 30))
+
+
+def test_a_job_from_before_hearings_deleted_as_it_is_renamed_is_not_found_and_leaves_no_hearing(
+    client, engine, monkeypatch
+):
+    legacy = _day(engine, None)
+
+    def deleted_first(session, record, case_reference):
+        with Session(engine) as other:
+            other.delete(other.get(SpeechBatchJob, legacy.id))
+            other.commit()
+        return name_hearing(session, record, case_reference)
+
+    monkeypatch.setattr("transcribe_api.api.routes_recording.name_hearing", deleted_first)
+
+    assert _rename(client, legacy.id, "PA/1/2026").status_code == 404
+    with Session(engine) as session:
+        assert session.get(Hearing, legacy.id) is None
+
+
+def test_a_job_from_before_hearings_given_a_day_and_deleted_as_it_is_renamed_names_the_hearing_left(
+    client, engine, multi_day, monkeypatch
+):
+    legacy = _day(engine, None)
+    added = []
+
+    def given_a_day_and_deleted_first(session, record, case_reference):
+        with Session(engine) as other:
+            store_unstored_hearing(other, record)
+        added.append(_day(engine, legacy.id, day=date(2026, 12, 2)))
+        with Session(engine) as other:
+            other.delete(other.get(SpeechBatchJob, legacy.id))
+            other.commit()
+        return name_hearing(session, record, case_reference)
+
+    monkeypatch.setattr("transcribe_api.api.routes_recording.name_hearing", given_a_day_and_deleted_first)
+
+    response = _rename(client, legacy.id, "PA/1/2026")
+
+    assert response.status_code == 200
+    assert [day["job_id"] for day in response.json()["days"]] == [str(added[0].id)]
+    with Session(engine) as session:
+        assert session.get(Hearing, legacy.id).metadata_["case_reference"] == "PA/1/2026"
+
+
+@pytest.mark.parametrize(
+    ("stored", "file_name", "shown"),
+    [
+        (MADE_FROM_AFTERNOON, AFTERNOON, "1234567/2024"),
+        ("ABC1-000-1234567-2024", AFTERNOON, "ABC1-000-1234567-2024"),
+        ("PA/50123/2024/hearing", "PA_50123_2024_hearing.mp3", "PA/50123/2024/hearing"),
+    ],
+)
+def test_a_reference_made_from_a_recorders_name_shows_its_case_number_wherever_it_is_read(
+    client, engine, multi_day, stored, file_name, shown
+):
+    hearing_id = _hearing(engine, case_reference=stored)
+    day = _day(
+        engine, hearing_id, day=date(2026, 12, 1), metadata_={"case_reference": stored, "audio_file_name": file_name}
+    )
+
+    read = [
+        client.get(f"/api/v1/hearings/{hearing_id}").json()["case_reference"],
+        client.get("/api/v1/hearings").json()["hearings"][0]["case_reference"],
+        client.get(f"/api/v1/jobs/{day.id}").json()["metadata"]["case_reference"],
+        client.get("/api/v1/jobs").json()["jobs"][0]["metadata"]["case_reference"],
+        client.patch(f"/api/v1/jobs/{day.id}/hearing-date", json={"hearing_date": "2026-12-02"}).json()[
+            "case_reference"
+        ],
+    ]
+
+    assert read == [shown] * 5
+    assert (_stored_reference(engine, hearing_id), _job(engine, day.id).metadata_["case_reference"]) == (stored, stored)
+
+
+def test_the_history_says_what_an_edit_changed_and_nothing_else_of_its_detail(client, engine):
+    from transcribe_api.domain.models_dictation import AuditLog
+
+    hearing_id = _hearing(engine)
+    day = _day(engine, hearing_id)
+    rows = [
+        ("hearing.edit", hearing_id, "hearing", {"kind": "hearing_date", "job_id": str(day.id)}),
+        ("hearing.edit", hearing_id, "hearing", {"kind": "case_reference"}),
+        ("hearing.edit", hearing_id, "hearing", {"kind": "anything else"}),
+        ("hearing.edit", hearing_id, "hearing", None),
+        ("transcript.edit", day.id, "job", {"kind": "segment", "segment": "seg_1"}),
+    ]
+    with Session(engine) as session:
+        for i, (action, object_id, object_type, detail) in enumerate(rows):
+            session.add(
+                AuditLog(
+                    timestamp=T0 + timedelta(minutes=i), event_type=action, user_id=str(USER_ID), outcome="success",
+                    object_type=object_type, object_id=str(object_id), detail=detail, active_role="Judge",
+                )
+            )  # fmt: skip
+        session.commit()
+
+    items = client.get(f"/api/v1/hearings/{hearing_id}/history").json()["items"]
+
+    assert [(item["action"], item["kind"]) for item in items] == [
+        ("transcript.edit", None),
+        ("hearing.edit", None),
+        ("hearing.edit", None),
+        ("hearing.edit", "case_reference"),
+        ("hearing.edit", "hearing_date"),
     ]

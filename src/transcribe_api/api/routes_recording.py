@@ -7,6 +7,7 @@ import mimetypes
 import re
 import socket
 import tempfile
+import unicodedata
 from collections import Counter
 from collections.abc import AsyncGenerator
 from contextlib import aclosing, nullcontext
@@ -64,9 +65,12 @@ from transcribe_api.domain.hearings import (
     days_of,
     delete_hearing_if_empty,
     find_hearing,
+    hearing_case_reference,
     hearing_of,
     hearing_status,
+    job_metadata_shown,
     list_hearings_paginated,
+    name_hearing,
     new_hearing,
     places_of,
     recording_name,
@@ -109,6 +113,7 @@ from transcribe_api.runtime.security_events import (
     SUBMIT,
     TRANSCRIPT,
     UPLOAD,
+    WRITE,
     action_for_method,
     record_jurisdiction_blocked,
     record_ownership_violation,
@@ -781,7 +786,7 @@ def _to_summary(job: SpeechBatchJob, *, parts: dict[UUID, PartCounts] | None = N
         created_at=job.created_datetime.isoformat(),
         updated_at=job.updated_datetime.isoformat() if job.updated_datetime else None,
         error_message=job.error_message,
-        metadata=job.metadata_,
+        metadata=job_metadata_shown(job.metadata_),
         audio_duration_seconds=job.audio_duration_seconds,
         transcription_duration_seconds=job.transcription_duration_seconds,
         model_identifier=job.model_identifier,
@@ -1383,15 +1388,16 @@ def _check_hearing_access(
     action: AuditAction,
     resource_type: str,
     security_action: str,
+    audit_detail: dict[str, object] | None = None,
 ) -> None:
     """404 unless the hearing is the caller's and in the jurisdiction they work in; a refusal is recorded
-    as for a job (_check_job_access, _job_in_jurisdiction)."""
+    as for a job (_check_job_access, _job_in_jurisdiction), with ``audit_detail`` (what was refused)."""
     if hearing is None:
         raise HTTPException(status_code=404, detail=_HEARING_NOT_FOUND)
     if hearing.user_id is None or hearing.user_id != current_user.id:
         record_ownership_violation(resource_type, security_action, "blocked")
         reason: DenialReason = "legacy_job" if hearing.user_id is None else "not_owner"
-        write_audit(denied(action, current_user.id, hearing_id, reason, "hearing"))
+        write_audit(denied(action, current_user.id, hearing_id, reason, "hearing", audit_detail))
         raise HTTPException(status_code=404, detail=_HEARING_NOT_FOUND)
     if hearing.jurisdiction_id != jurisdiction.id:
         record_jurisdiction_blocked(resource_type, security_action, actor_id=current_user.id, object_id=hearing_id)
@@ -2303,6 +2309,8 @@ class HistoryItemResponse(BaseModel):
     outcome: str
     # DIAAT-428: the recording day the row is about, if it is about one.
     job_id: UUID | None = None
+    # DIAAT-459: what a hearing.edit changed, "hearing_date" or "case_reference".
+    kind: str | None = None
 
 
 class JobHistoryResponse(BaseModel):
@@ -2448,7 +2456,8 @@ async def delete_job(
         raise HTTPException(status_code=404, detail="Job not found")
     _check_job_access(job, current_user, "job", "delete")
     # DIAAT-428: the job is one day of its hearing; the hearing goes with its last day. A job with no
-    # hearing_id (written by the previous release) is a one-day hearing of its own, with no row to delete.
+    # hearing_id (written by the previous release) is a one-day hearing of its own, with no row to delete
+    # unless one was stored while it was being deleted (a day added to it, its case reference changed).
     hearing_id = job.hearing_id
     if (
         hearing_id is not None
@@ -2462,8 +2471,9 @@ async def delete_job(
         if hearing_id is not None:
             audit.detail["hearing_id"] = str(hearing_id)
         await _delete_job(session, job)
-    if hearing_id is not None and not await asyncio.to_thread(delete_hearing_if_empty, session, hearing_id):
-        touch_hearing(session, hearing_id)
+    its_hearing = hearing_id or job_id
+    if not await asyncio.to_thread(delete_hearing_if_empty, session, its_hearing):
+        touch_hearing(session, its_hearing)
         session.commit()
     return Response(status_code=204)
 
@@ -2589,6 +2599,27 @@ class HearingDateRequest(BaseModel):
     hearing_date: date
 
 
+CASE_REFERENCE_MAX_LENGTH = 200
+# Control and format characters, line and paragraph separators, lone surrogates: none belongs in a one-line name.
+_NOT_IN_A_CASE_REFERENCE = frozenset({"Cc", "Cf", "Cs", "Zl", "Zp"})
+
+
+class CaseReferenceRequest(BaseModel):
+    case_reference: str
+
+    @field_validator("case_reference")
+    @classmethod
+    def validate_case_reference(cls, v: str) -> str:
+        v = v.strip()
+        if not v:
+            raise ValueError("case_reference must not be empty")
+        if len(v) > CASE_REFERENCE_MAX_LENGTH:
+            raise ValueError(f"case_reference must be at most {CASE_REFERENCE_MAX_LENGTH} characters")
+        if any(unicodedata.category(c) in _NOT_IN_A_CASE_REFERENCE for c in v):
+            raise ValueError("case_reference must be one line of text")
+        return v
+
+
 def _iso(moment: datetime | None) -> str | None:
     return moment.isoformat() if moment else None
 
@@ -2600,7 +2631,9 @@ def _hearing_fields(hearing: HearingRecord, days: list[SpeechBatchJob]) -> dict[
         "hearing_id": hearing.id,
         "created_at": _iso(hearing.created_datetime),
         "updated_at": _iso(hearing.updated_datetime),
-        "case_reference": hearing.metadata.get("case_reference") or (first or {}).get("case_reference"),
+        "case_reference": hearing_case_reference(
+            hearing.metadata.get("case_reference") or (first or {}).get("case_reference"), days
+        ),
         "tribunal": hearing.metadata.get("tribunal") or (first or {}).get("tribunal"),
         "status": hearing_status(days),
         "day_count": len(days),
@@ -2645,10 +2678,22 @@ def _own_hearing(
     action: AuditAction,
     resource_type: str,
     security_action: str,
+    audit_detail: dict[str, object] | None = None,
 ) -> HearingRecord:
     hearing = find_hearing(session, hearing_id)
-    _check_hearing_access(hearing, hearing_id, current_user, jurisdiction, action, resource_type, security_action)
+    _check_hearing_access(
+        hearing, hearing_id, current_user, jurisdiction, action, resource_type, security_action, audit_detail
+    )
     return hearing
+
+
+def _edited_hearing(session: Session, hearing_id: UUID) -> HearingSummaryResponse:
+    """The hearing an edit returns: 404 if it has been deleted since the edit was committed."""
+    hearing = find_hearing(session, hearing_id)
+    if hearing is None:
+        raise HTTPException(status_code=404, detail=_HEARING_NOT_FOUND)
+    days = days_of(session, hearing_id, transcripts=False)
+    return _hearing_summary(hearing, days, part_counts(session, [d.id for d in days]))
 
 
 @router.get("/hearings", response_model=ListHearingsResponse)
@@ -2740,8 +2785,27 @@ async def set_hearing_date(
         session.add(job)
         touch_hearing(session, hearing_id)
         session.commit()
-    days = days_of(session, hearing_id, transcripts=False)
-    return _hearing_summary(find_hearing(session, hearing_id), days, part_counts(session, [d.id for d in days]))
+    return _edited_hearing(session, hearing_id)
+
+
+@router.patch("/hearings/{hearing_id}/case-reference", response_model=HearingSummaryResponse)
+async def set_case_reference(
+    hearing_id: UUID,
+    body: CaseReferenceRequest,
+    session: Session = Depends(get_session),
+    current_user: AuthenticatedUser = Depends(require_permission("recording.own")),
+    jurisdiction: ActiveJurisdiction = Depends(_recording_jurisdiction),
+) -> HearingSummaryResponse:
+    """Change the case reference the hearing goes by in its judge's list and on its page (DIAAT-459), with
+    or without ``multi_day_hearings``. The audit row says what changed, never the reference. Returns the hearing."""
+    edit: dict[str, object] = {"kind": "case_reference"}
+    hearing = _own_hearing(session, hearing_id, current_user, jurisdiction, "hearing.edit", JOB, WRITE, edit)
+    with audited("hearing.edit", current_user.id, hearing_id, "hearing") as audit:
+        audit.detail.update(edit)
+        # In a thread, as _hearing_to_add_to's lock: it may wait for a request that is waiting on this event loop.
+        if not await asyncio.to_thread(name_hearing, session, hearing, body.case_reference):
+            raise HTTPException(status_code=404, detail=_HEARING_NOT_FOUND)
+    return _edited_hearing(session, hearing_id)
 
 
 @router.delete("/hearings/{hearing_id}", status_code=204)

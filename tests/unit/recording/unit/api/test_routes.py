@@ -2966,6 +2966,10 @@ class TestListJobs:
 
 
 class TestDeleteJob:
+    @pytest.fixture(autouse=True)
+    def its_hearing_goes_with_it(self, mocker):
+        mocker.patch("transcribe_api.api.routes_recording.delete_hearing_if_empty", return_value=True)
+
     def test_returns_204(self, client, as_current_user, mocker):
         from transcribe_api.runtime.db_recording import get_session
 

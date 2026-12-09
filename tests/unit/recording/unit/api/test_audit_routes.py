@@ -297,6 +297,7 @@ def test_streamed_audio_that_fails_to_download_is_a_failed_export(azure_audio, m
 def test_delete_is_audited_after_the_row_is_deleted(stored_audio, mocker, audit_capture):
     job = _job()
     mocker.patch(f"{ROUTES}.get_job_by_id", return_value=job)
+    mocker.patch(f"{ROUTES}.delete_hearing_if_empty", return_value=True)
     session = mocker.MagicMock()
     from transcribe_api.runtime.db_recording import get_session
 
