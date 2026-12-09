@@ -16,6 +16,7 @@ DIAAT-339: changes to a template do not disrupt a judge's drafts or finished doc
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import tempfile
@@ -2047,3 +2048,83 @@ def test_a_legal_framework_a_draft_chose_stays(jurisdiction_db, admin_app, et):
     assert chosen.status_code == 409
     assert "has chosen this item" in chosen.json()["detail"]
     assert as_ltm().delete(f"{FRAMEWORKS}/wages").status_code == 204
+
+
+def test_only_a_drafts_answers_from_the_list_keep_its_items(jurisdiction_db, admin_app, et):
+    """A typed answer that happens to match an item's id does not keep the item; the
+    answer to the question on the list does."""
+    as_ltm, lst, items = _hearing_list_setup(jurisdiction_db, admin_app, et)
+    as_admin = _admin_of(jurisdiction_db, admin_app, "ET", et)
+    template = upload(as_admin(), data=HEARING_TEMPLATE).json()
+    saved = as_admin().put(f"/api/admin/jurisdictions/ET/templates/{template['id']}", json=complete(template)).json()
+    with Session(jurisdiction_db) as session:
+        judge = add_user(jurisdiction_db, "judge@et.test")
+        session.add(
+            LiveTranscriptDraft(
+                user_id=judge.id,
+                jurisdiction_id=et.id,
+                transcript={},
+                form_data={
+                    "template": {
+                        "id": saved["id"],
+                        "values": {"HearingType": items["In person"], "Reference": items["Video (CVP)"]},
+                    }
+                },
+            )
+        )
+        session.commit()
+    url = f"{LISTS}/{lst['id']}/items"
+    assert as_ltm().delete(f"{url}/{items['In person']}").status_code == 409
+    assert as_ltm().delete(f"{url}/{items['Video (CVP)']}").status_code == 204
+
+
+def test_a_legal_framework_the_decision_form_chose_stays(jurisdiction_db, admin_app, et):
+    """A draft of the decision template keeps its legal issues in its form, not in a
+    template's answers."""
+    as_ltm, _, _ = _hearing_list_setup(jurisdiction_db, admin_app, et)
+    for framework_item in (
+        {"id": "unfair", "title": "Unfair dismissal", "rank": 1, "content": "Section 98."},
+        {"id": "wages", "title": "Unlawful deductions", "rank": 2, "content": "Section 13."},
+    ):
+        assert as_ltm().post(FRAMEWORKS, json=framework_item).status_code == 201
+    with Session(jurisdiction_db) as session:
+        judge = add_user(jurisdiction_db, "judge@et.test")
+        session.add(
+            LiveTranscriptDraft(
+                user_id=judge.id,
+                jurisdiction_id=et.id,
+                transcript={},
+                form_data={"hearingType": "cmr", "legalIssues": ["wages"]},
+            )
+        )
+        session.commit()
+    assert as_ltm().delete(f"{FRAMEWORKS}/wages").status_code == 409
+    assert as_ltm().delete(f"{FRAMEWORKS}/unfair").status_code == 204
+
+
+def test_a_change_saved_meanwhile_is_never_lost(jurisdiction_db, admin_app, et, monkeypatch):
+    """Two Legal Text Managers editing at once: the second write, made from wording read
+    before the first was saved, is refused rather than undoing it."""
+    from transcribe_api.api import routes_dictation_privileged as routes
+    from transcribe_api.documents import content_loader
+
+    as_ltm, lst, items = _hearing_list_setup(jurisdiction_db, admin_app, et)
+    read = content_loader.read_document_content_versioned
+
+    def read_then_someone_saves(jurisdiction_id):
+        data, saved_at = read(jurisdiction_id)
+        other = copy.deepcopy(data)
+        other["lists"][0]["name"] = "Hearing kinds"
+        content_loader.save_document_content(jurisdiction_id, other)
+        return data, saved_at
+
+    monkeypatch.setattr(routes, "read_document_content_versioned", read_then_someone_saves)
+    late = as_ltm().delete(f"{LISTS}/{lst['id']}/items/{items['In person']}")
+    assert late.status_code == 409, late.text
+    assert "Reload" in late.json()["detail"]
+
+    monkeypatch.setattr(routes, "read_document_content_versioned", read)
+    (kept,) = [x for x in as_ltm().get(LISTS).json()["lists"] if x["id"] == lst["id"]]
+    assert kept["name"] == "Hearing kinds"
+    assert [i["title"] for i in kept["items"]] == ["Video (CVP)", "In person"]
+    assert as_ltm().delete(f"{LISTS}/{lst['id']}/items/{items['In person']}").status_code == 204

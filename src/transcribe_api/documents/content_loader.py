@@ -24,6 +24,7 @@ blocks (for the rendering pipeline).
 from __future__ import annotations
 
 import contextlib
+import copy
 import hashlib
 import json
 import logging
@@ -242,6 +243,69 @@ def save_document_content(jurisdiction_id: UUID, content: dict[str, Any]) -> Non
         )
         session.commit()
     clear_cache(jurisdiction_id)
+
+
+def read_document_content_versioned(jurisdiction_id: UUID) -> tuple[dict[str, Any], datetime | None]:
+    """A copy of a jurisdiction's legal wording to change, and when its row was last
+    saved (None before its first save), for save_document_content_if_unchanged."""
+    from sqlmodel import Session, select
+
+    from transcribe_api.domain.models_dictation import DocumentContent
+    from transcribe_api.runtime.db_connection import get_engine
+
+    def saved_at() -> datetime | None:
+        with Session(get_engine()) as session:
+            return session.exec(
+                select(DocumentContent.updated_at).where(DocumentContent.jurisdiction_id == jurisdiction_id)
+            ).first()
+
+    # When first, then what: a save in between gives newer wording with the older time,
+    # which the save then refuses, never older wording with the newer time.
+    when = saved_at()
+    content = get_document_content(jurisdiction_id)
+    if when is None and (seeded := saved_at()) is not None:
+        # The IAC's first read stores its bundled wording.
+        when, content = seeded, get_document_content(jurisdiction_id)
+    return copy.deepcopy(content), when
+
+
+def _same_instant(a: datetime, b: datetime) -> bool:
+    # SQLite (the unit tests') gives back naive UTC; PostgreSQL, aware.
+    return a.replace(tzinfo=a.tzinfo or UTC) == b.replace(tzinfo=b.tzinfo or UTC)
+
+
+def save_document_content_if_unchanged(
+    jurisdiction_id: UUID, content: dict[str, Any], saved_at: datetime | None
+) -> bool:
+    """Replace a jurisdiction's legal wording only if nobody has saved it since
+    ``saved_at`` (as read_document_content_versioned gave it): False, and nothing
+    written, when someone has, so two changes at once never lose one."""
+    from sqlalchemy import update
+    from sqlmodel import Session, select
+
+    from transcribe_api.domain.models_dictation import DocumentContent
+    from transcribe_api.runtime.db_connection import get_engine
+
+    now = datetime.now(UTC)
+    with Session(get_engine()) as session:
+        if saved_at is None:
+            _insert_if_absent(session, jurisdiction_id, content, now)
+            session.commit()
+            stored = session.exec(
+                select(DocumentContent.updated_at).where(DocumentContent.jurisdiction_id == jurisdiction_id)
+            ).first()
+            written = stored is not None and _same_instant(stored, now)
+        else:
+            result = session.execute(
+                update(DocumentContent)
+                .where(DocumentContent.jurisdiction_id == jurisdiction_id)
+                .where(DocumentContent.updated_at == saved_at)
+                .values(content=content, updated_at=now)
+            )
+            session.commit()
+            written = result.rowcount == 1
+    clear_cache(jurisdiction_id)
+    return written
 
 
 def get_document_content(jurisdiction_id: UUID | None = None) -> dict[str, Any]:

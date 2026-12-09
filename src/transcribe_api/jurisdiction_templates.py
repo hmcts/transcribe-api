@@ -39,7 +39,14 @@ from sqlalchemy.orm import defer
 from sqlmodel import Session, select
 
 from transcribe_api import setting_history
-from transcribe_api.documents.content_lists import LEGAL_FRAMEWORKS, TITLE, ContentList, by_id, content_lists
+from transcribe_api.documents.content_lists import (
+    HEARING_TYPES,
+    LEGAL_FRAMEWORKS,
+    TITLE,
+    ContentList,
+    by_id,
+    content_lists,
+)
 from transcribe_api.documents.content_loader import get_document_content
 from transcribe_api.documents.uploaded_templates import (
     LIST_TYPES,
@@ -695,19 +702,33 @@ def _templates_without_files(session: Session, jurisdiction_id: UUID) -> list[Ju
     )
 
 
+def _live_forms(session: Session, jurisdiction_id: UUID) -> list[dict[str, Any]]:
+    """The form (hearing details, and the template part) of each unfinished decision in
+    the jurisdiction."""
+    return [
+        draft.form_data
+        for draft in session.exec(
+            select(LiveTranscriptDraft)
+            .options(defer(LiveTranscriptDraft.transcript))  # type: ignore[arg-type]
+            .where(LiveTranscriptDraft.jurisdiction_id == jurisdiction_id)
+        )
+        if not _draft_expired(draft) and isinstance(draft.form_data, dict)
+    ]
+
+
 def _live_drafts(session: Session, jurisdiction_id: UUID) -> list[dict[str, Any]]:
     """The template part (id, revision, values) of each unfinished decision in the
     jurisdiction made from a template."""
-    started = []
-    for draft in session.exec(
-        select(LiveTranscriptDraft)
-        .options(defer(LiveTranscriptDraft.transcript))  # type: ignore[arg-type]
-        .where(LiveTranscriptDraft.jurisdiction_id == jurisdiction_id)
-    ):
-        template = (draft.form_data or {}).get("template")
-        if not _draft_expired(draft) and isinstance(template, dict):
-            started.append(template)
-    return started
+    return [
+        form["template"] for form in _live_forms(session, jurisdiction_id) if isinstance(form.get("template"), dict)
+    ]
+
+
+def _template_id(template: dict[str, Any]) -> UUID | None:
+    try:
+        return UUID(str(template.get("id")))
+    except ValueError:
+        return None
 
 
 def _draft_versions(
@@ -716,21 +737,26 @@ def _draft_versions(
     """The template versions the jurisdiction's unfinished decisions started with (each
     once, by the template's name, also of a deleted template), as template_version()
     serves them. A draft without a version follows the template as it is now."""
+    return list(_started_versions(session, jurisdiction_id, rows, _live_drafts(session, jurisdiction_id)).values())
+
+
+def _started_versions(
+    session: Session, jurisdiction_id: UUID, rows: list[JurisdictionTemplate], drafts: list[dict[str, Any]]
+) -> dict[tuple[UUID, str], tuple[str, list[TemplateField]]]:
+    """By (template id, revision): the name and fields of each template version the
+    drafts (their template parts) started with, that can still be found."""
     started: dict[UUID, set[str]] = {}
-    for template in _live_drafts(session, jurisdiction_id):
-        if not isinstance(template.get("revision"), str):
-            continue
-        try:
-            started.setdefault(UUID(str(template.get("id"))), set()).add(template["revision"])
-        except ValueError:
-            continue
+    for template in drafts:
+        template_id = _template_id(template)
+        if template_id is not None and isinstance(template.get("revision"), str):
+            started.setdefault(template_id, set()).add(template["revision"])
     current = {row.id: row for row in rows}
-    versions: list[tuple[str, list[TemplateField]]] = []
+    versions: dict[tuple[UUID, str], tuple[str, list[TemplateField]]] = {}
     for template_id, revisions in started.items():
         row = current.get(template_id)
-        if row is not None and revision_of(row.sha256, row.fields) in revisions:
-            versions.append((row.name, fields_of(row)))
-            revisions = revisions - {revision_of(row.sha256, row.fields)}
+        if row is not None and (now := revision_of(row.sha256, row.fields)) in revisions:
+            versions[(template_id, now)] = (row.name, fields_of(row))
+            revisions = revisions - {now}
         if not revisions:
             continue
         for saved in session.exec(
@@ -741,13 +767,14 @@ def _draft_versions(
             )
         ):
             snapshot = saved.snapshot
-            if revision_of(snapshot["sha256"], snapshot["fields"]) not in revisions:
+            revision = revision_of(snapshot["sha256"], snapshot["fields"])
+            if revision not in revisions:
                 continue
             try:
                 fields = modernise([TemplateField.model_validate(f) for f in snapshot["fields"]])
             except ValueError:
                 continue
-            versions.append((row.name if row is not None else snapshot["name"], fields))
+            versions[(template_id, revision)] = (row.name if row is not None else snapshot["name"], fields)
     return versions
 
 
@@ -802,17 +829,50 @@ def list_usage(session: Session, jurisdiction_id: UUID) -> ListUsage:
     )
 
 
-def items_chosen_in_drafts(session: Session, jurisdiction_id: UUID) -> set[str]:
-    """Every answer of the jurisdiction's unfinished decisions made from a template: an
-    item one of them chose is among them, and must stay for its document to be made."""
+# The decision template's form fields that choose from a built-in list.
+_DECISION_FORM_LISTS = {"hearingType": HEARING_TYPES, "nextHearingType": HEARING_TYPES, "legalIssues": LEGAL_FRAMEWORKS}
+
+
+def _strings(value: Any) -> set[str]:
+    if isinstance(value, str):
+        return {value} if value else set()
+    if isinstance(value, list):
+        return {v for v in value if isinstance(v, str) and v}
+    return set()
+
+
+def items_chosen_in_drafts(session: Session, jurisdiction_id: UUID, list_id: str | None = None) -> set[str]:
+    """The items the jurisdiction's unfinished decisions chose from ``list_id`` (or from
+    any list): each must stay for its decision's document to be made. A template's
+    answers are read with the version the decision started with (or the template as it
+    is now); every answer counts when neither can be found."""
+    forms = _live_forms(session, jurisdiction_id)
+    drafts = [form["template"] for form in forms if isinstance(form.get("template"), dict)]
+    rows = _templates_without_files(session, jurisdiction_id)
+    current = {row.id: fields_of(row) for row in rows}
+    versions = _started_versions(session, jurisdiction_id, rows, drafts)
     chosen: set[str] = set()
-    for template in _live_drafts(session, jurisdiction_id):
+    for form in forms:
+        for key, chosen_from in _DECISION_FORM_LISTS.items():
+            if list_id in (None, chosen_from):
+                chosen |= _strings(form.get(key))
+    for template in drafts:
         values = template.get("values")
-        for value in values.values() if isinstance(values, dict) else ():
-            if isinstance(value, str):
-                chosen.add(value)
-            elif isinstance(value, list):
-                chosen.update(v for v in value if isinstance(v, str))
+        if not isinstance(values, dict):
+            continue
+        template_id = _template_id(template)
+        revision = template.get("revision")
+        if isinstance(revision, str):
+            fields = versions.get((template_id, revision), (None, None))[1] if template_id else None
+        else:
+            fields = current.get(template_id) if template_id else None
+        if fields is None:
+            for value in values.values():
+                chosen |= _strings(value)
+            continue
+        for f in fields:
+            if f.type in LIST_TYPES and f.content_list and list_id in (None, f.content_list):
+                chosen |= _strings(values.get(f.tag))
     return chosen
 
 

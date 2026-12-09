@@ -605,10 +605,26 @@ def test_fields_saved_before_content_lists_read_as_the_types_that_replace_them()
     assert (year.type, [r.text for r in year.rules]) == ("written", ["{{Year}}"])
 
 
+def test_an_old_year_box_still_prints_the_year_beside_a_question_tagged_year():
+    fields = t.modernise(
+        [
+            t.TemplateField(tag="Year", label="Year of the claim"),
+            t.TemplateField(tag="Published", label="Published", type="benchnotes", source="year"),
+        ]
+    )
+    assert [r.text for r in fields[1].rules] == ["{{BenchNotes.Year}}"]
+    assert t._rule_problems(fields[1], fields) == []
+    texts = _filled(fields, {"Year": "2019"})
+    assert (texts["Year"], texts["Published"]) == ("2019", "2026")
+
+
 def test_the_legal_framework_text_needs_a_question_to_print_the_answers_of():
     data, fields = _framework_template()
     boxes = t.find_boxes(data)
     assert t.field_problems(boxes, fields) == []
+    # Printing the items' titles is no part: it saves (the editor's "Their titles").
+    titles = [f.model_copy(update={"part": None}) if f.type == "from_list" else f for f in t.modernise(fields)]
+    assert t.field_problems(boxes, titles) == []
     without = [f.model_copy(update={"type": "text"}) if f.tag == "Issues" else f for f in fields]
     assert t.field_problems(boxes, without) == [
         "Choose the question whose answers “Legal framework” prints: one that chooses from a list."

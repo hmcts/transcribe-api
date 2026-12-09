@@ -31,7 +31,8 @@ fields on the Hearing Details form. No code change or release is needed.
   lists and bold kept, as the IAC's decision adds its rule 28 paragraphs. A paragraph
   can hold the judge's answers (DIAAT-412): ``{{Tag}}`` prints the answer to that
   question as its own box would, as plain text, and what BenchNotes knows:
-  ``{{Judge}}``, ``{{Jurisdiction}}``, ``{{Year}}`` and ``{{Today}}``. An empty answer
+  ``{{Judge}}``, ``{{Jurisdiction}}``, ``{{Year}}`` and ``{{Today}}`` (a question with
+  that tag wins; ``{{BenchNotes.Year}}`` is always the built-in value). An empty answer
   prints nothing, and takes a comma next to it, so "{{RepName}}, Counsel" with no name
   is "Counsel".
 - Fields saved before these types are read as them (modernise): "Existing capability"
@@ -338,6 +339,15 @@ PrintAs = Literal["comma", "lines", "letters"]
 # Values BenchNotes knows, for written text: the signed-in judge's name, the
 # jurisdiction's name, and the year and date the document is made (not the hearing's).
 BUILT_IN_VALUES = ("Judge", "Jurisdiction", "Year", "Today")
+# {{BenchNotes.Year}} is always the built-in value, even with a question tagged "Year"
+# (which {{Year}} prints): what an old "Filled by BenchNotes" box becomes then.
+BUILT_IN_PREFIX = "BenchNotes."
+
+
+def built_in_value_name(name: str) -> str | None:
+    """The built-in value ``{{name}}`` can stand for, if any."""
+    bare = name.removeprefix(BUILT_IN_PREFIX)
+    return bare if bare in BUILT_IN_VALUES else None
 
 
 class AnswerRule(BaseModel):
@@ -421,6 +431,7 @@ def modernise(fields: list[TemplateField]) -> list[TemplateField]:
     {{Year}}, or its rules), or, for the legal framework text, From a list (their
     Content) of the template's first legal issues question."""
     first_issues = next((f.tag for f in fields if f.type == "legal_issues"), None)
+    asked = {f.tag for f in fields if f.type not in NOT_ASKED}
     modern: list[TemplateField] = []
     for f in fields:
         if f.type == "legal_issues":
@@ -431,6 +442,8 @@ def modernise(fields: list[TemplateField]) -> list[TemplateField]:
                 update |= {"type": "from_list", "question": first_issues or "", "part": "content"}
             elif f.source in ("jurisdiction", "year"):
                 value = "Jurisdiction" if f.source == "jurisdiction" else "Year"
+                if value in asked:  # {{Year}} would print that question's answer
+                    value = BUILT_IN_PREFIX + value
                 update |= {"type": "written", "rules": [AnswerRule(text=f"{{{{{value}}}}}")], "empty_text": None}
             else:
                 update |= {"type": "written", "empty_text": None}
@@ -580,8 +593,6 @@ def field_problems(boxes: list[Box], fields: list[TemplateField]) -> list[str]:
             question = by_tag.get(f.question or "")
             if question is None or question.type not in LIST_TYPES or not question.content_list:
                 problems.append(f"Choose the question whose answers “{f.label}” prints: one that chooses from a list.")
-            if not f.part:
-                problems.append(f"Choose what “{f.label}” prints of the items chosen.")
         if f.type == "written":
             problems.extend(_rule_problems(f, fields))
     dictated = [f.label for f in fields if f.type == "dictated"]
@@ -694,7 +705,7 @@ def _rule_problems(f: TemplateField, fields: list[TemplateField]) -> list[str]:
         if not rule.text:
             problems.append(f"{rule_name} has no text to print.")
         for unknown in dict.fromkeys(
-            n for n in PLACEHOLDER.findall(rule.text) if n not in asked and n not in BUILT_IN_VALUES
+            n for n in PLACEHOLDER.findall(rule.text) if n not in asked and built_in_value_name(n) is None
         ):
             problems.append(f"{rule_name} prints the answer to “{unknown}”, which is not a question the judge answers.")
     return problems
@@ -1094,14 +1105,16 @@ def _answers_in(
     text: str, by_tag: dict[str, TemplateField], values: dict[str, Value], context: FillContext
 ) -> dict[str, str]:
     """What each ``{{Name}}`` in ``text`` prints: a question's answer (a question named
-    as a built-in value is the question), else the built-in value."""
+    as a built-in value is the question, but not {{BenchNotes.Name}}), else the built-in
+    value."""
     answers: dict[str, str] = {}
     for name in PLACEHOLDER.findall(text):
         question = by_tag.get(name)
-        if question is not None and question.type not in NOT_ASKED:
+        built_in = built_in_value_name(name)
+        if question is not None and question.type not in NOT_ASKED and not name.startswith(BUILT_IN_PREFIX):
             answers[name] = _printed_answer(question, values.get(name), context) or ""
-        elif name in BUILT_IN_VALUES:
-            answers[name] = _built_in_value(name, context)
+        elif built_in is not None:
+            answers[name] = _built_in_value(built_in, context)
     return answers
 
 

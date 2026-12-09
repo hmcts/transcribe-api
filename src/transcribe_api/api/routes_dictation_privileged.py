@@ -10,12 +10,12 @@ jurisdiction members endpoints are gone (DIAAT-389, DIAAT-373): users and their 
 from __future__ import annotations
 
 import asyncio
-import copy
 import logging
 import shutil
 import tempfile
 import urllib.parse
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -45,8 +45,12 @@ from transcribe_api.api.routes_jurisdictions import (
     template_forms,
 )
 from transcribe_api.documents import content_lists
-from transcribe_api.documents.content_loader import get_document_content as load_document_content
-from transcribe_api.documents.content_loader import has_legal_wording, save_document_content
+from transcribe_api.documents.content_loader import (
+    has_legal_wording,
+    read_document_content_versioned,
+    save_document_content,
+    save_document_content_if_unchanged,
+)
 from transcribe_api.documents.uploaded_templates import MAX_TEMPLATE_BYTES, TemplateField
 from transcribe_api.domain.audit import record_audit
 from transcribe_api.domain.auth import context as auth_context
@@ -92,19 +96,38 @@ class AdminUserResponse(BaseModel):
 # ---------------------------------------------------------------------------
 
 
+# When the wording a request read was last saved, so its write can check nobody has
+# saved since (two editors at once would otherwise lose one's change).
+_UNREAD = object()
+_content_read_at: ContextVar[Any] = ContextVar("content_read_at", default=_UNREAD)
+
+
 def _read_content(jurisdiction_id: UUID) -> dict[str, Any]:
     """A copy of the jurisdiction's legal wording, for the route to change and write."""
     try:
-        return copy.deepcopy(load_document_content(jurisdiction_id))
+        data, saved_at = read_document_content_versioned(jurisdiction_id)
     except Exception as exc:
         raise HTTPException(status_code=500, detail="Unable to load document content") from exc
+    _content_read_at.set(saved_at)
+    return data
 
 
 def _write_content(data: dict[str, Any], jurisdiction_id: UUID) -> None:
+    """Write what the route changed: 409 if someone saved the wording since it was read."""
+    saved_at = _content_read_at.get()
     try:
-        save_document_content(jurisdiction_id, data)
+        if saved_at is _UNREAD:
+            save_document_content(jurisdiction_id, data)
+            return
+        written = save_document_content_if_unchanged(jurisdiction_id, data, saved_at)
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"Unable to persist document content: {exc}") from exc
+    if not written:
+        raise HTTPException(
+            status_code=409,
+            detail="Someone else changed this wording at the same time. Reload the page and make your change again.",
+        )
+    _content_read_at.set(_UNREAD)
 
 
 def _frameworks_needed(
@@ -116,15 +139,15 @@ def _frameworks_needed(
         return jurisdiction_templates.frameworks_needed(session, jurisdiction_id, list_id)
 
 
-def _items_chosen(jurisdiction_id: UUID) -> set[str]:
+def _items_chosen(jurisdiction_id: UUID, list_id: str) -> set[str]:
     with Session(get_engine()) as session:
-        return jurisdiction_templates.items_chosen_in_drafts(session, jurisdiction_id)
+        return jurisdiction_templates.items_chosen_in_drafts(session, jurisdiction_id, list_id)
 
 
-def _refuse_if_chosen(jurisdiction_id: UUID, item_id: str, instead: str) -> None:
+def _refuse_if_chosen(jurisdiction_id: UUID, list_id: str, item_id: str, instead: str = "") -> None:
     """409 while a judge's unfinished decision chose the item: its document could not be
     made without it."""
-    if item_id in _items_chosen(jurisdiction_id):
+    if item_id in _items_chosen(jurisdiction_id, list_id):
         hours = int(LIVE_DRAFT_MAX_AGE.total_seconds() // 3600)
         raise HTTPException(
             status_code=409,
@@ -347,7 +370,7 @@ async def delete_hearing_type(
         if needed:
             detail = _last_framework_kept(needed, "This is the last hearing type.", "its hearing type question")
             raise HTTPException(status_code=409, detail=detail)
-    _refuse_if_chosen(scope.jurisdiction.id, item_id, "")
+    _refuse_if_chosen(scope.jurisdiction.id, content_lists.HEARING_TYPES, item_id)
     _write_content(data, scope.jurisdiction.id)
     _record_content_change(scope, "deleted hearing type", item_id)
 
@@ -415,7 +438,7 @@ async def delete_legal_framework(
         needed = _frameworks_needed(scope.jurisdiction.id)
         if needed:
             raise HTTPException(status_code=409, detail=_last_framework_kept(needed))
-    _refuse_if_chosen(scope.jurisdiction.id, item_id, "")
+    _refuse_if_chosen(scope.jurisdiction.id, content_lists.LEGAL_FRAMEWORKS, item_id)
     _write_content(data, scope.jurisdiction.id)
     _record_content_change(scope, "deleted legal framework", item_id)
 
@@ -639,6 +662,7 @@ def delete_content_item(list_id: str, item_id: str, scope: LegalWordingScope = D
         content_lists.delete_item(data, list_id, item_id)
     _refuse_if_chosen(
         scope.jurisdiction.id,
+        list_id,
         item_id,
         "Retire it instead: judges are no longer offered it, and that decision can still be made. ",
     )
