@@ -161,6 +161,18 @@ def _has_text(value: Any) -> bool:
     return bool(str(value or "").strip())
 
 
+def _as_kind(value: Any, kind: str) -> Any:
+    """A part's value as the previous release reads it, whatever kind the part has since been
+    given: lines as a list (a text, one per line), any other kind as a text (lines joined)."""
+    if kind == "lines":
+        if isinstance(value, list):
+            return [str(line).strip() for line in value if str(line).strip()]
+        return [line.strip() for line in str(value or "").splitlines() if line.strip()]
+    if isinstance(value, list):
+        return "\n".join(str(line) for line in value)
+    return value
+
+
 def kept_apart(content: dict[str, Any]) -> dict[str, Any]:
     """``content`` as the previous release keeps it: the three lists back as its legal wording.
 
@@ -181,11 +193,15 @@ def kept_apart(content: dict[str, Any]) -> dict[str, Any]:
 
     def rows(list_id: str) -> list[dict[str, Any]]:
         raw = by_id.get(list_id) or {}
-        part_ids = [part_id for part_id, _, _, _ in LISTS[list_id][1]]
+        parts = LISTS[list_id][1]
         out = []
         for rank, item in enumerate(raw.get("items") or [], start=1):
             values = item.get("values") or {}
-            row = {"id": item.get("id"), "title": item.get("title"), **{p: values.get(p) for p in part_ids}}
+            row = {
+                "id": item.get("id"),
+                "title": item.get("title"),
+                **{part_id: _as_kind(values.get(part_id), kind) for part_id, _, _, kind in parts},
+            }
             if list_id == LEGAL_FRAMEWORKS:
                 row["rank"] = rank
                 row["issues"] = row.get("issues") or []

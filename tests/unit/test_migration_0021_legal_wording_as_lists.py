@@ -181,3 +181,26 @@ def test_the_downgrade_goes_ahead_over_a_part_added_since_left_empty(connection)
 
     _run(connection, "downgrade")
     assert [f["id"] for f in _content(connection)["iac"]["legal_frameworks"]] == ["a", "b"]
+
+
+def test_the_downgrade_gives_each_part_its_original_kind_back(connection):
+    """A part whose kind was changed since the upgrade is put back as the previous release
+    reads it: issues as a list (not a text it would read letter by letter), text as text."""
+    _run(connection, "upgrade")
+    content = _content(connection)["iac"]
+    frameworks = next(lst for lst in content["lists"] if lst["id"] == "legal_frameworks")
+    hearings = next(lst for lst in content["lists"] if lst["id"] == "hearing_types")
+    frameworks["parts"][1]["kind"] = "long_text"  # Issues: Lines -> Long text
+    frameworks["items"][1]["values"]["issues"] = "Issue b\n\nIssue c"
+    hearings["parts"][1]["kind"] = "lines"  # Description: Long text -> Lines
+    hearings["items"][0]["values"]["hearing_description"] = ["By video.", "Both parties joined."]
+    connection.execute(text("UPDATE document_content SET content = :c WHERE id = 1"), {"c": json.dumps(content)})
+
+    _run(connection, "downgrade")
+    iac = _content(connection)["iac"]
+    assert [f["issues"] for f in iac["legal_frameworks"]] == [[], ["Issue b", "Issue c"]]
+    assert iac["hearing_types"][0]["hearing_description"] == "By video.\nBoth parties joined."
+
+    _run(connection, "upgrade")  # and round trip
+    again = next(lst for lst in _content(connection)["iac"]["lists"] if lst["id"] == "legal_frameworks")
+    assert again["items"][1]["values"]["issues"] == ["Issue b", "Issue c"]
