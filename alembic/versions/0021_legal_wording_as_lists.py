@@ -272,12 +272,17 @@ def _each_row(change) -> None:
         if change is _back and jurisdiction_id is not None and not decision_template and _decision_lists(before):
             # A settings save since the upgrade dropped the retired setting. The previous
             # release reads hearing types and anonymity only with it (and upgrading again
-            # would drop them without it): put it back.
-            restored = {**_json(settings), "template": DECISION_TEMPLATE}
-            settings_cast = "CAST(:settings AS jsonb)" if postgres else ":settings"
+            # would drop them without it): put it back. That key alone, merged into the
+            # settings as they are when written (the lock is on document_content, not
+            # jurisdiction), so a settings save meanwhile keeps the rest.
+            merged = (
+                "settings || jsonb_build_object('template', CAST(:template AS text))"
+                if postgres
+                else "json_set(settings, '$.template', :template)"
+            )
             bind.execute(
-                sa.text(f"UPDATE jurisdiction SET settings = {settings_cast} WHERE id = :id"),
-                {"settings": json.dumps(restored), "id": jurisdiction_id},
+                sa.text(f"UPDATE jurisdiction SET settings = {merged} WHERE id = :id"),
+                {"template": DECISION_TEMPLATE, "id": jurisdiction_id},
             )
 
 

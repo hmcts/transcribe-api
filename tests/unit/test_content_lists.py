@@ -228,3 +228,84 @@ def test_a_stored_list_this_release_cannot_read_is_left_alone():
     }
     (ok,) = cl.content_lists(content)
     assert (ok.id, ok.parts) == ("ok", ())
+
+
+# ---------------------------------------------------------------------------
+# Wording an instance of the previous release saved the old way after 0021 ran
+# ---------------------------------------------------------------------------
+
+
+def _frameworks_list(*items: dict) -> dict:
+    return {
+        "id": "legal_frameworks",
+        "name": "Legal frameworks",
+        "parts": [
+            {"id": "content", "name": "Content", "tag": "LegalFramework", "kind": "long_text"},
+            {"id": "issues", "name": "Issues", "tag": "Issues", "kind": "lines"},
+        ],
+        "items": list(items),
+    }
+
+
+def test_wording_saved_the_old_way_meanwhile_is_added_to_its_list():
+    """During a rolling deployment a pod of the previous release adds a legal framework the
+    old way: it joins the list, which keeps its own items, and the old key goes."""
+    kept = {
+        "id": "refugee",
+        "title": "Refugee Convention",
+        "values": {"content": "Edited.", "issues": []},
+        "retired": True,
+    }
+    content = {
+        "lists": [_frameworks_list(kept)],
+        "legal_frameworks": [
+            {"id": "refugee", "title": "Refugee Convention", "content": "Old.", "issues": [], "rank": 1},
+            {"id": "article8", "title": "Article 8 ECHR", "content": "Family life.", "issues": ["Proportionality"]},
+        ],
+    }
+    before = repr(content)
+
+    folded = cl.with_wording_kept_apart(content)
+    assert set(folded) == {"lists"}
+    (frameworks,) = folded["lists"]
+    assert frameworks["items"] == [
+        kept,  # its own copy wins
+        {
+            "id": "article8",
+            "title": "Article 8 ECHR",
+            "values": {"content": "Family life.", "issues": ["Proportionality"]},
+            "retired": False,
+        },
+    ]
+    assert repr(content) == before  # not changed in place
+    assert [lst.id for lst in cl.content_lists(folded)] == ["legal_frameworks"]
+
+
+def test_wording_saved_the_old_way_makes_its_list_when_there_is_none():
+    content = {"lists": [{"id": "own", "name": "Hearing types", "parts": [], "items": []}], **KEPT_APART}
+    folded = cl.with_wording_kept_apart(content)
+    assert [(lst["id"], lst["name"]) for lst in folded["lists"]] == [
+        ("own", "Hearing types"),
+        ("legal_frameworks", "Legal frameworks"),
+        ("hearing_types", "Hearing types (kept before content lists)"),
+        ("anonymity", "Anonymity"),
+    ]
+    hearing = folded["lists"][2]["items"][0]
+    assert hearing["values"] == {"hearing_title": "Remote hearing"}
+
+
+def test_wording_saved_the_old_way_fits_the_parts_as_they_are_now():
+    """A part removed since is left out; a part whose kind changed takes the value in it."""
+    frameworks = _frameworks_list()
+    frameworks["parts"] = [{"id": "issues", "name": "Issues", "tag": "Issues", "kind": "long_text"}]
+    content = {
+        "lists": [frameworks],
+        "legal_frameworks": [{"id": "b", "title": "B", "content": "Gone.", "issues": ["One", "Two"]}],
+    }
+    (folded,) = cl.with_wording_kept_apart(content)["lists"]
+    assert folded["items"][0]["values"] == {"issues": "One\nTwo"}
+
+
+def test_content_without_wording_kept_apart_is_returned_as_it_is():
+    content = {"lists": [_frameworks_list()]}
+    assert cl.with_wording_kept_apart(content) is content

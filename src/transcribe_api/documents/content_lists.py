@@ -123,6 +123,90 @@ def _own(raw: dict[str, Any]) -> ContentList | None:
         return None
 
 
+# The wording kept apart before content lists, as migration 0021 made it lists: each key's
+# list name and its parts as (id, name, Word tag, kind), the part id being the key the
+# wording had it under. Fixed here as 0021 fixed them, apart from the migration itself.
+_KEPT_APART: dict[str, tuple[str, tuple[tuple[str, str, str, PartKind], ...]]] = {
+    LEGAL_FRAMEWORKS: (
+        "Legal frameworks",
+        (("content", "Content", "LegalFramework", "long_text"), ("issues", "Issues", "Issues", "lines")),
+    ),
+    "hearing_types": (
+        "Hearing types",
+        (
+            ("hearing_title", "Hearing title", "HearingTitle", "short_text"),
+            ("hearing_description", "Description", "HearingDescription", "long_text"),
+        ),
+    ),
+    "anonymity": (
+        "Anonymity",
+        (
+            ("header", "Header", "AnonymityHead", "short_text"),
+            ("identifier", "Identifier", "AnonymityOrder", "short_text"),
+            ("content", "Content", "AnonymityReasonsText", "long_text"),
+            ("order_header", "Order header", "AnonymityReasonsHeading", "short_text"),
+            ("order_text", "Order text", "AnonymityOrderText", "long_text"),
+        ),
+    ),
+}
+
+
+def _kept_apart_rows(content: dict[str, Any], key: str) -> list[dict[str, Any]]:
+    found = content.get(key)
+    if key == "anonymity":
+        found = found.get("statuses") if isinstance(found, dict) else None
+    rows = [row for row in found or [] if isinstance(row, dict) and row.get("id")]
+    if key == LEGAL_FRAMEWORKS:
+        rows.sort(key=lambda row: row.get("rank") or 0)
+    return rows
+
+
+def with_wording_kept_apart(content: dict[str, Any]) -> dict[str, Any]:
+    """``content`` with any wording kept apart (``legal_frameworks``, ``hearing_types``,
+    ``anonymity``) moved into its lists, as migration 0021 moves it.
+
+    During a rolling deployment an instance of the previous release can still save wording
+    that way after 0021 has run. Read through this, nothing it saved is lost: an item the
+    list has not got yet is added to it (the list made if there is none), and the next save
+    writes the lists alone. ``content`` itself is not changed."""
+    if not any(key in content for key in _KEPT_APART):
+        return content
+    lists = [dict(raw) for raw in content.get("lists") or [] if isinstance(raw, dict)]
+    names = {str(raw.get("name", "")).casefold() for raw in lists}
+    for key, (name, parts) in _KEPT_APART.items():
+        rows = _kept_apart_rows(content, key)
+        if not rows:
+            continue
+        target = next((raw for raw in lists if raw.get("id") == key), None)
+        if target is None:
+            if name.casefold() in names:  # a list of the jurisdiction's own has the name
+                name = f"{name} (kept before content lists)"
+            names.add(name.casefold())
+            target = {
+                "id": key,
+                "name": name,
+                "parts": [{"id": pid, "name": n, "tag": tag, "kind": kind} for pid, n, tag, kind in parts],
+                "items": [],
+            }
+            lists.append(target)
+        kinds = {part.get("id"): part.get("kind") for part in target.get("parts") or []}
+        have = {item.get("id") for item in target.get("items") or []}
+        added = [
+            {
+                "id": str(row["id"]),
+                "title": str(row.get("title") or row["id"]),
+                "values": {pid: _fitted(row.get(pid), kinds[pid]) for pid in kinds if pid in row},
+                "retired": False,
+            }
+            for row in rows
+            if str(row["id"]) not in have
+        ]
+        target["items"] = [*(target.get("items") or []), *added]
+    moved = {key: value for key, value in content.items() if key not in _KEPT_APART}
+    moved["lists"] = lists
+    return moved
+
+
 def content_lists(content: dict[str, Any]) -> list[ContentList]:
     """The jurisdiction's lists, in their order."""
     own = [_own(raw) for raw in content.get("lists") or [] if isinstance(raw, dict)]

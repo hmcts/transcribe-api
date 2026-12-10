@@ -20,6 +20,7 @@ from sqlalchemy.exc import IntegrityError
 
 from alembic import command
 from transcribe_api.documents import content_loader
+from transcribe_api.documents.content_lists import with_wording_kept_apart
 from transcribe_api.runtime import migrations
 
 IAC_ID = UUID("6a1c0f3e-3b7d-4c2a-9e51-1ac000000001")
@@ -152,7 +153,7 @@ def test_instances_reading_wording_never_saved_all_get_none_and_add_no_row(pg, c
 
 def test_first_saves_of_a_new_jurisdiction_at_once_make_one_row(pg):
     et = _add_jurisdiction(pg, "ET")
-    contents = [{"hearing_types": [], "legal_frameworks": [{"id": f"f{n}"}], "anonymity": {}} for n in range(8)]
+    contents = [{"lists": [{"id": f"f{n}"}]} for n in range(8)]
     errors = _in_threads(8, lambda n: content_loader.save_document_content(et, contents[n]))
     assert errors == []
     rows = _rows(pg)
@@ -166,13 +167,13 @@ def test_saves_of_two_jurisdictions_at_once_do_not_touch_each_other(pg):
     errors = _in_threads(
         8,
         lambda n: content_loader.save_document_content(
-            [et, sscs][n % 2], {"hearing_types": [], "legal_frameworks": [{"id": ["et", "sscs"][n % 2]}], "anonymity": {}}
+            [et, sscs][n % 2], {"lists": [{"id": ["et", "sscs"][n % 2]}]}
         ),
     )
     assert errors == []
     content_loader.clear_cache()
-    assert content_loader.get_document_content(et)["legal_frameworks"] == [{"id": "et"}]
-    assert content_loader.get_document_content(sscs)["legal_frameworks"] == [{"id": "sscs"}]
+    assert content_loader.get_document_content(et)["lists"] == [{"id": "et"}]
+    assert content_loader.get_document_content(sscs)["lists"] == [{"id": "sscs"}]
 
 
 # ---------------------------------------------------------------------------
@@ -226,14 +227,14 @@ def test_0006_keeps_the_iacs_row_unchanged_and_reverses():
             assert connection.execute(text(snapshot)).all() == before
             assert connection.execute(text("SELECT jurisdiction_id FROM document_content")).scalar_one() == IAC_ID
 
-        # The application reads it as it is: no re-seed, no change.
+        # The application reads it (as lists, as 0021 would make them): no re-seed, no change.
         from transcribe_api.runtime import db_connection
 
         original = db_connection.get_engine
         db_connection.get_engine = lambda: engine
         try:
             content_loader.clear_cache()
-            assert content_loader.get_document_content(IAC_ID) == EDITED
+            assert content_loader.get_document_content(IAC_ID) == with_wording_kept_apart(EDITED)
         finally:
             db_connection.get_engine = original
             content_loader.clear_cache()
@@ -319,8 +320,8 @@ def test_changes_to_a_jurisdictions_wording_take_turns_with_what_reads_its_lists
     from sqlmodel import Session
 
     et, sscs = _add_jurisdiction(pg, "ET"), _add_jurisdiction(pg, "SSCS")
-    content_loader.save_document_content(et, {"hearing_types": [], "legal_frameworks": [], "anonymity": {}})
-    content_loader.save_document_content(sscs, {"hearing_types": [], "legal_frameworks": [], "anonymity": {}})
+    content_loader.save_document_content(et, {"lists": []})
+    content_loader.save_document_content(sscs, {"lists": []})
 
     def blocked(jurisdiction_id: UUID, take) -> bool:
         """Whether ``take`` would have to wait now."""
@@ -342,12 +343,12 @@ def test_changes_to_a_jurisdictions_wording_take_turns_with_what_reads_its_lists
 
     with Session(pg) as session:
         wording = content_loader.document_content_in(session, et, lock="update")
-        assert wording["hearing_types"] == []
+        assert wording["lists"] == []
         assert blocked(et, change)
         assert blocked(et, template_save)
         assert blocked(et, draft)
         assert not blocked(sscs, change)  # another jurisdiction's
-        wording["hearing_types"] = [{"id": "cvp", "title": "Video"}]
+        wording["lists"] = [{"id": "cvp", "title": "Video"}]
         content_loader.save_document_content_in(session, et, wording)  # commits: the lock ends
         assert not blocked(et, change)
     with Session(pg) as saving, Session(pg) as drafting:
@@ -357,7 +358,7 @@ def test_changes_to_a_jurisdictions_wording_take_turns_with_what_reads_its_lists
         saving.commit()
         drafting.commit()
     assert not blocked(et, change)
-    assert content_loader.get_document_content(et)["hearing_types"] == [{"id": "cvp", "title": "Video"}]
+    assert content_loader.get_document_content(et)["lists"] == [{"id": "cvp", "title": "Video"}]
 
 
 def test_wording_never_saved_is_locked_all_the_same(pg):
@@ -421,6 +422,6 @@ def test_a_change_to_wording_never_saved_adds_its_row_to_lock(pg):
     et = _add_jurisdiction(pg, "ET")
     with Session(pg) as session:
         wording = content_loader.document_content_in(session, et, lock="update")
-        wording["legal_frameworks"] = [{"id": "own", "title": "Own", "rank": 1, "content": "c"}]
+        wording["lists"] = [{"id": "own", "name": "Own", "parts": [], "items": []}]
         content_loader.save_document_content_in(session, et, wording)
-    assert [f["id"] for f in content_loader.get_document_content(et)["legal_frameworks"]] == ["own"]
+    assert [f["id"] for f in content_loader.get_document_content(et)["lists"]] == ["own"]

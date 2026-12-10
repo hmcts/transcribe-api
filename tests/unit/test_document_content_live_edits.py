@@ -309,7 +309,13 @@ def test_0021_downgrade_puts_back_the_setting_a_save_dropped(engine):
         )
     migrate("0021")
     with engine.begin() as connection:  # a settings save under this release
-        connection.execute(text("UPDATE jurisdiction SET settings = settings - 'template' WHERE id = :id"), {"id": str(IAC_ID)})
+        connection.execute(
+            text(
+                "UPDATE jurisdiction SET settings = (settings - 'template')"
+                " || '{\"wording\": {\"help.subtitle\": \"Saved meanwhile\"}}' WHERE id = :id"
+            ),
+            {"id": str(IAC_ID)},
+        )
 
     migrate("0020", down=True)
     with engine.connect() as connection:
@@ -317,8 +323,39 @@ def test_0021_downgrade_puts_back_the_setting_a_save_dropped(engine):
             text("SELECT settings FROM jurisdiction WHERE id = :id"), {"id": str(IAC_ID)}
         ).scalar_one()
     assert settings["template"] == "iac_decision"
+    assert settings["wording"] == {"help.subtitle": "Saved meanwhile"}  # the save's change kept
     [(_, content, _)] = _stored_rows(engine)
     assert content["hearing_types"][0]["hearing_description"] == "By video."
+
+
+@needs_postgres
+def test_wording_an_old_pod_saves_after_0021_is_read_and_kept(engine):
+    """During a rolling deployment, after 0021 has run, a pod of the previous release adds a
+    legal framework the old way. This release reads it as part of the list, and its next
+    save writes the lists alone, the framework included."""
+    from sqlalchemy import text
+    from sqlmodel import Session
+
+    migrations.run_migrations(engine)
+    lists = {"lists": [{"id": "legal_frameworks", "name": "Legal frameworks", "parts": [], "items": []}]}
+    _insert_edited_row(engine, lists)
+    old_pod = {**lists, "legal_frameworks": [{"id": "article8", "title": "Article 8 ECHR", "content": "Family life."}]}
+    with engine.begin() as connection:
+        connection.execute(
+            text("UPDATE document_content SET content = CAST(:c AS jsonb), updated_at = now() WHERE id = 1"),
+            {"c": json.dumps(old_pod)},
+        )
+
+    read = content_loader.get_document_content(IAC_ID)
+    assert [item["id"] for item in read["lists"][0]["items"]] == ["article8"]
+    assert "legal_frameworks" not in read
+
+    with Session(engine) as session:  # a change under this release
+        content = content_loader.document_content_in(session, IAC_ID, lock="update")
+        content_loader.save_document_content_in(session, IAC_ID, content)
+    [(_, stored, _)] = _stored_rows(engine)
+    assert set(stored) == {"lists"}
+    assert [item["id"] for item in stored["lists"][0]["items"]] == ["article8"]
 
 
 @needs_postgres

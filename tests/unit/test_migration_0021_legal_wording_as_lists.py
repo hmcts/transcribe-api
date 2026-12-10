@@ -237,11 +237,14 @@ def test_a_settings_save_then_a_downgrade_then_an_upgrade_keeps_the_decision_lis
     it back where the jurisdiction has the decision's lists, so the previous release reads
     them, and upgrading again keeps them."""
     _run(connection, "upgrade")
-    connection.execute(text("UPDATE jurisdiction SET settings = '{}' WHERE id = 'iac'"))  # the save
+    saved = {"wording": {"help.subtitle": "Saved meanwhile"}, "features": {"hearing_recordings": True}}
+    connection.execute(  # the save: the retired key gone, the rest kept
+        text("UPDATE jurisdiction SET settings = :s WHERE id = 'iac'"), {"s": json.dumps(saved)}
+    )
     lists = [lst["id"] for lst in _content(connection)["iac"]["lists"]]
 
     _run(connection, "downgrade")
-    assert _settings(connection, "iac") == {"template": "iac_decision"}
+    assert _settings(connection, "iac") == {**saved, "template": "iac_decision"}  # that key alone added
     assert _content(connection)["iac"]["hearing_types"][0]["id"] == "cvp"
     # Jurisdictions without those lists are left as they are.
     assert _settings(connection, "et") == {}

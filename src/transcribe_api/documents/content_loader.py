@@ -18,6 +18,7 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Literal
 from uuid import UUID
 
+from transcribe_api.documents.content_lists import with_wording_kept_apart
 from transcribe_api.domain.jurisdictions import IAC_JURISDICTION_ID
 
 logger = logging.getLogger(__name__)
@@ -165,9 +166,12 @@ def document_content_in(session: Session, jurisdiction_id: UUID, *, lock: Wordin
     from transcribe_api.domain.models_dictation import DocumentContent
 
     if lock is not None:
-        return copy.deepcopy(_locked_row(session, jurisdiction_id, lock, wording=True).content)
-    row = session.exec(select(DocumentContent).where(DocumentContent.jurisdiction_id == jurisdiction_id)).first()
-    return copy.deepcopy(row.content) if row is not None else {}
+        content = _locked_row(session, jurisdiction_id, lock, wording=True).content
+    else:
+        row = session.exec(select(DocumentContent).where(DocumentContent.jurisdiction_id == jurisdiction_id)).first()
+        content = row.content if row is not None else {}
+    # Wording an instance of the previous release saved the old way meanwhile is kept.
+    return copy.deepcopy(with_wording_kept_apart(content))
 
 
 def share_document_content(session: Session, jurisdiction_id: UUID) -> None:
@@ -222,16 +226,15 @@ def get_document_content(jurisdiction_id: UUID) -> dict[str, Any]:
     if row is None:
         _cache.pop(jurisdiction_id, None)
         return _used({})
-    _cache[jurisdiction_id] = (row.updated_at, row.content)
-    return _used(row.content)
+    content = with_wording_kept_apart(row.content)  # see document_content_in
+    _cache[jurisdiction_id] = (row.updated_at, content)
+    return _used(content)
 
 
 def clear_cache(jurisdiction_id: UUID | None = None) -> None:
     """Forget the cached content (one jurisdiction's, or all) so the next read
     re-checks the database."""
-    global _defaults
     if jurisdiction_id is None:
         _cache.clear()
-        _defaults = None
     else:
         _cache.pop(jurisdiction_id, None)
