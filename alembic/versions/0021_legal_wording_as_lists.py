@@ -14,7 +14,8 @@ wording into its ``lists``, with the parts the decision read, so nothing typed i
 Each becomes the jurisdiction's own list: renamed, changed or deleted as any other. The three
 keys are removed. Content only, no schema change: pods of the previous release read the
 jurisdiction's lists as before, and find no legal wording kept apart. The downgrade puts the
-three lists back where that release reads them, and refuses to (naming what) where a list has
+three lists back where that release reads them (with the decision template setting, where a
+settings save since dropped it), and refuses to (naming what) where a list has
 wording that release has no place for: a part added since, with text in it.
 
 The table is locked against changes while its rows are rewritten (as 0011 and 0013 do: retried
@@ -55,6 +56,7 @@ LOCK_TIMEOUT = "500ms"
 LOCK_ATTEMPTS = 120
 LOCK_NOT_AVAILABLE = "55P03"
 
+DECISION_TEMPLATE = "iac_decision"
 LEGAL_FRAMEWORKS = "legal_frameworks"
 HEARING_TYPES = "hearing_types"
 ANONYMITY = "anonymity"
@@ -170,7 +172,9 @@ def _as_kind(value: Any, kind: str) -> Any:
         return [line.strip() for line in str(value or "").splitlines() if line.strip()]
     if isinstance(value, list):
         return "\n".join(str(line) for line in value)
-    return value
+    # Never null: the previous release appends to these (an item saved with a title only, or
+    # a part removed since, has no value).
+    return str(value or "")
 
 
 def kept_apart(content: dict[str, Any]) -> dict[str, Any]:
@@ -248,21 +252,41 @@ def _each_row(change) -> None:
         _lock(bind)
     rows = bind.execute(
         sa.text(
-            "SELECT d.id, d.content, j.settings FROM document_content d"
+            "SELECT d.id, d.content, j.id, j.settings FROM document_content d"
             " LEFT JOIN jurisdiction j ON j.id = d.jurisdiction_id"
         )
     ).all()
-    cast = "CAST(:content AS jsonb)" if bind.dialect.name == "postgresql" else ":content"
-    for row_id, content, settings in rows:
-        decision_template = _json(settings).get("template") == "iac_decision"
+    postgres = bind.dialect.name == "postgresql"
+    cast = "CAST(:content AS jsonb)" if postgres else ":content"
+    for row_id, content, jurisdiction_id, settings in rows:
+        decision_template = _json(settings).get("template") == DECISION_TEMPLATE
+        before = _json(content)
         try:
-            changed = change(_json(content), decision_template=decision_template)
+            changed = change(before, decision_template=decision_template)
         except LossyDowngradeError as exc:
             raise LossyDowngradeError(f"document_content row {row_id}: {exc}") from exc
         bind.execute(
             sa.text(f"UPDATE document_content SET content = {cast} WHERE id = :id"),
             {"content": json.dumps(changed), "id": row_id},
         )
+        if change is _back and jurisdiction_id is not None and not decision_template and _decision_lists(before):
+            # A settings save since the upgrade dropped the retired setting. The previous
+            # release reads hearing types and anonymity only with it (and upgrading again
+            # would drop them without it): put it back.
+            restored = {**_json(settings), "template": DECISION_TEMPLATE}
+            settings_cast = "CAST(:settings AS jsonb)" if postgres else ":settings"
+            bind.execute(
+                sa.text(f"UPDATE jurisdiction SET settings = {settings_cast} WHERE id = :id"),
+                {"settings": json.dumps(restored), "id": jurisdiction_id},
+            )
+
+
+def _decision_lists(content: dict[str, Any]) -> bool:
+    """Whether the jurisdiction has the lists only the decision template had: hearing types or
+    anonymity text (their ids are 0021's; a list made since gets an id of its own)."""
+    return any(
+        isinstance(raw, dict) and raw.get("id") in (HEARING_TYPES, ANONYMITY) for raw in content.get("lists") or []
+    )
 
 
 def upgrade() -> None:

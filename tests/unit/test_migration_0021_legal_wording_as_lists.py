@@ -204,3 +204,48 @@ def test_the_downgrade_gives_each_part_its_original_kind_back(connection):
     _run(connection, "upgrade")  # and round trip
     again = next(lst for lst in _content(connection)["iac"]["lists"] if lst["id"] == "legal_frameworks")
     assert again["items"][1]["values"]["issues"] == ["Issue b", "Issue c"]
+
+
+def test_the_downgrade_writes_no_null_text(connection):
+    """An item saved with a title only, or a text part removed since: the previous release
+    appends to these texts, so they go back empty, never null."""
+    _run(connection, "upgrade")
+    content = _content(connection)["iac"]
+    hearings = next(lst for lst in content["lists"] if lst["id"] == "hearing_types")
+    hearings["parts"] = [part for part in hearings["parts"] if part["id"] != "hearing_description"]
+    for item in hearings["items"]:
+        item["values"].pop("hearing_description", None)
+    hearings["items"].append({"id": "paper", "title": "Paper", "values": {}, "retired": False})
+    connection.execute(text("UPDATE document_content SET content = :c WHERE id = 1"), {"c": json.dumps(content)})
+
+    _run(connection, "downgrade")
+    rows = _content(connection)["iac"]["hearing_types"]
+    assert [(r["id"], r["hearing_title"], r["hearing_description"]) for r in rows] == [
+        ("cvp", "Remote", ""),
+        ("paper", "", ""),
+    ]
+
+
+def _settings(connection, jurisdiction: str) -> dict:
+    return json.loads(
+        connection.execute(text("SELECT settings FROM jurisdiction WHERE id = :id"), {"id": jurisdiction}).scalar_one()
+    )
+
+
+def test_a_settings_save_then_a_downgrade_then_an_upgrade_keeps_the_decision_lists(connection):
+    """A settings save after the upgrade drops the retired template setting. The downgrade puts
+    it back where the jurisdiction has the decision's lists, so the previous release reads
+    them, and upgrading again keeps them."""
+    _run(connection, "upgrade")
+    connection.execute(text("UPDATE jurisdiction SET settings = '{}' WHERE id = 'iac'"))  # the save
+    lists = [lst["id"] for lst in _content(connection)["iac"]["lists"]]
+
+    _run(connection, "downgrade")
+    assert _settings(connection, "iac") == {"template": "iac_decision"}
+    assert _content(connection)["iac"]["hearing_types"][0]["id"] == "cvp"
+    # Jurisdictions without those lists are left as they are.
+    assert _settings(connection, "et") == {}
+    assert _settings(connection, "sscs") == {}
+
+    _run(connection, "upgrade")
+    assert [lst["id"] for lst in _content(connection)["iac"]["lists"]] == lists

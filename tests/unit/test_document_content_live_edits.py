@@ -286,6 +286,42 @@ def test_0021_waits_for_a_wording_change_under_way_and_keeps_it(engine):
 
 
 @needs_postgres
+def test_0021_downgrade_puts_back_the_setting_a_save_dropped(engine):
+    """After the upgrade a settings save drops the retired template setting; the downgrade
+    puts it back (JSONB), so the previous release reads the hearing types again."""
+    from sqlalchemy import text
+
+    from alembic import command
+
+    def migrate(revision: str, *, down: bool = False) -> None:
+        with engine.begin() as connection:
+            config = migrations.alembic_config()
+            config.attributes["connection"] = connection
+            (command.downgrade if down else command.upgrade)(config, revision)
+
+    migrate("0020")
+    hearing = {"id": "cvp", "title": "Video", "hearing_title": "H", "hearing_description": "By video."}
+    _insert_edited_row(engine, {"hearing_types": [hearing], "legal_frameworks": []})
+    with engine.begin() as connection:
+        connection.execute(
+            text("UPDATE jurisdiction SET settings = settings || '{\"template\": \"iac_decision\"}' WHERE id = :id"),
+            {"id": str(IAC_ID)},
+        )
+    migrate("0021")
+    with engine.begin() as connection:  # a settings save under this release
+        connection.execute(text("UPDATE jurisdiction SET settings = settings - 'template' WHERE id = :id"), {"id": str(IAC_ID)})
+
+    migrate("0020", down=True)
+    with engine.connect() as connection:
+        settings = connection.execute(
+            text("SELECT settings FROM jurisdiction WHERE id = :id"), {"id": str(IAC_ID)}
+        ).scalar_one()
+    assert settings["template"] == "iac_decision"
+    [(_, content, _)] = _stored_rows(engine)
+    assert content["hearing_types"][0]["hearing_description"] == "By video."
+
+
+@needs_postgres
 def test_startup_keeps_an_edited_row(engine, monkeypatch):
     """The real startup path: migrate, check the settings, serve a request that reads the content."""
     migrations.run_migrations(engine)
