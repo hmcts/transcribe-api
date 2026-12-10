@@ -1,5 +1,5 @@
 """DIAAT-343: a deployment never overwrites what an admin changed in the live service,
-and tells the product team where the live service differs from the shipped defaults.
+and tells the product team where the live settings differ from the shipped ones.
 
 Against a real database (fresh_postgres, TEST_POSTGRES_URL: a throwaway Postgres; skipped
 without one): edit the live IAC jurisdiction row and the document_content row, run the
@@ -9,7 +9,6 @@ check that both rows, and their updated timestamps, are as the admin left them.
 
 from __future__ import annotations
 
-import copy
 import json
 import logging
 
@@ -18,7 +17,6 @@ from fastapi.testclient import TestClient
 from sqlalchemy import text
 
 from transcribe_api import jurisdictions_admin as admin
-from transcribe_api.documents.content_loader import _load_from_file
 from transcribe_api.runtime import migrations
 
 CONTENT_EDITED_AT = "2026-03-04 05:06:07+00"
@@ -94,9 +92,17 @@ def _edit_the_live_iac_at_0004(engine) -> None:
 
 
 def _edit_the_live_content(engine) -> dict:
-    content = copy.deepcopy(_load_from_file())
-    content["hearing_types"][0]["hearing_title"] = WORDING
-    content["legal_frameworks"].pop()
+    """The IAC's content lists, as its Legal Text Manager left them."""
+    content = {
+        "lists": [
+            {
+                "id": "hearing-types",
+                "name": "Hearing types",
+                "parts": [{"id": "text", "name": "Hearing text", "tag": "HearingText", "kind": "long_text"}],
+                "items": [{"id": "cvp", "title": "Video (CVP)", "values": {"text": WORDING}, "retired": False}],
+            }
+        ]
+    }
     with engine.begin() as connection:
         connection.execute(
             text("INSERT INTO document_content (id, content, updated_at) VALUES (1, CAST(:c AS jsonb), :t)"),
@@ -105,7 +111,7 @@ def _edit_the_live_content(engine) -> dict:
     return content
 
 
-def test_a_deployment_keeps_live_edits_and_reports_the_differences(live_db, events, caplog):
+def test_a_deployment_keeps_live_edits_and_reports_the_settings_differences(live_db, events, caplog):
     _edit_the_live_iac(live_db)
     edited_content = _edit_the_live_content(live_db)
     jurisdictions_before, content_before = _jurisdiction_rows(live_db), _content_rows(live_db)
@@ -117,7 +123,7 @@ def test_a_deployment_keeps_live_edits_and_reports_the_differences(live_db, even
     from transcribe_api.api.app import create_app
 
     migrations.run_migrations(live_db)  # a later release's upgrade head: nothing to do, nothing rewritten
-    with caplog.at_level(logging.WARNING), TestClient(create_app()):  # and the startup of a pod: migrate, then the drift checks
+    with caplog.at_level(logging.WARNING), TestClient(create_app()):  # and the startup of a pod: migrate, then the drift check
         pass
 
     assert _jurisdiction_rows(live_db) == jurisdictions_before  # settings and updated_datetime
@@ -130,17 +136,11 @@ def test_a_deployment_keeps_live_edits_and_reports_the_differences(live_db, even
         "settings.wording_edited_count": 2,
         "settings.wording_live_only_count": 1,
         "settings.wording_default_only_count": 0,
-        "settings.template_changed": False,
         "settings.features_changed_count": 1,
     }
-    assert drift_events["content.drift_detected"] == {
-        "content.edited_count": 1,
-        "content.live_only_count": 0,
-        "content.default_only_count": 1,
-    }
+    assert set(drift_events) == {"settings.drift_detected"}  # the content is never compared with anything
     assert {r.name for r in caplog.records if r.levelno == logging.WARNING} >= {
         "transcribe_api.domain.jurisdiction_settings_drift",
-        "transcribe_api.documents.content_drift",
     }
     assert "home.intro" in caplog.text
     assert "added.by.hand" in caplog.text
@@ -157,13 +157,14 @@ def test_a_deployment_with_nothing_edited_is_silent(live_db, events, caplog):
         pass
 
     assert _jurisdiction_rows(live_db) == jurisdictions_before
-    assert _content_rows(live_db) == []  # not seeded by the check
+    assert _content_rows(live_db) == []  # nothing written
     assert events == []
     assert "differ" not in caplog.text
 
 
 def test_the_migrations_a_release_brings_keep_edits_made_before_it(live_db):
-    """Edit the rows at 0004, then upgrade to head: the later migrations (0005) rewrite neither."""
+    """Edit the rows at 0004, then upgrade to head: the later migrations rewrite neither (0021
+    leaves content already in lists as it is)."""
     from alembic import command
 
     with live_db.begin() as connection:

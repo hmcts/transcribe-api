@@ -127,17 +127,6 @@ def test_reset_onboarding_returns_403_in_test_environment(client, as_user):
 # GET /api/document-content — any authenticated user
 # ---------------------------------------------------------------------------
 
-def test_document_content_returns_200_for_authenticated_user(client, as_user, mocker):
-    as_user(_make_user(roles=["Judge"]))
-    mocker.patch(
-        "transcribe_api.api.routes_dictation.get_document_content",
-        return_value={"hearing_types": [], "legal_frameworks": [], "anonymity": {}},
-    )
-    response = client.get("/api/document-content")
-    assert response.status_code == 200
-    assert response.headers["cache-control"] == "no-store"
-
-
 # ---------------------------------------------------------------------------
 # GET /api/templates
 # ---------------------------------------------------------------------------

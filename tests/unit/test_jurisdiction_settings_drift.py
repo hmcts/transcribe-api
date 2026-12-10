@@ -86,12 +86,18 @@ def _shipped() -> dict:
 
 def test_the_shipped_copy_is_the_frozen_seed_of_migration_0004():
     module = load_migration("0004_jurisdictions.py")
-    assert drift_check.SHIPPED_IAC_SETTINGS == module.IAC_SETTINGS
+    # Less the retired decision template, which is no longer compared.
+    assert drift_check.SHIPPED_IAC_SETTINGS == {k: v for k, v in module.IAC_SETTINGS.items() if k != "template"}
     assert drift_check.SHIPPED_CODE == module.IAC_CODE
 
 
 def test_identical_settings_have_no_drift():
     assert not drift_check.compare_settings(_shipped(), drift_check.SHIPPED_IAC_SETTINGS)
+
+
+def test_the_retired_template_setting_is_not_compared():
+    for template in ("iac_decision", None, "something_else"):
+        assert not drift_check.compare_settings(_shipped() | {"template": template}, drift_check.SHIPPED_IAC_SETTINGS)
 
 
 def test_compare_finds_every_kind_of_difference_by_key():
@@ -101,7 +107,6 @@ def test_compare_finds_every_kind_of_difference_by_key():
     live["wording"]["records.open"] = WORDING
     live["wording"]["not.shipped"] = WORDING
     del live["wording"]["records.no_match"]
-    live["template"] = None
     live["features"] = {"hearing_recordings": False, "added_flag": True}
 
     drift = drift_check.compare_settings(live, drift_check.SHIPPED_IAC_SETTINGS)
@@ -109,7 +114,6 @@ def test_compare_finds_every_kind_of_difference_by_key():
     assert drift.wording_edited == ["home.intro", "nav.recordings", "records.open"]
     assert drift.wording_live_only == ["not.shipped"]
     assert drift.wording_default_only == ["records.no_match"]
-    assert drift.template_changed
     assert drift.features_changed == ["added_flag", "hearing_recordings"]
 
 
@@ -130,7 +134,6 @@ def test_compare_tolerates_missing_or_malformed_settings():
     assert drift.wording_edited == []
     assert drift.wording_live_only == []
     assert len(drift.wording_default_only) == len(drift_check.SHIPPED_IAC_SETTINGS["wording"])
-    assert drift.template_changed
     assert drift.features_changed == ["hearing_recordings"]
 
 
@@ -138,7 +141,7 @@ def test_drift_warns_with_key_names_and_counts_and_records_the_event(monkeypatch
     live = _shipped()
     live["wording"]["home.intro"] = WORDING
     live["wording"]["not.shipped"] = WORDING
-    live["template"] = "something_else"
+    live["template"] = "something_else"  # retired: not compared
     live["features"]["hearing_recordings"] = False
     _live(monkeypatch, writes, _row("IAC", live))
 
@@ -153,7 +156,6 @@ def test_drift_warns_with_key_names_and_counts_and_records_the_event(monkeypatch
                 "settings.wording_edited_count": 1,
                 "settings.wording_live_only_count": 1,
                 "settings.wording_default_only_count": 0,
-                "settings.template_changed": True,
                 "settings.features_changed_count": 1,
             },
         )
@@ -221,7 +223,7 @@ def test_an_unavailable_database_is_skipped_without_raising(monkeypatch, events,
 
 def test_a_failure_recording_the_event_does_not_raise(monkeypatch, writes):
     live = _shipped()
-    live["template"] = None
+    live["wording"]["home.intro"] = WORDING
     _live(monkeypatch, writes, _row("IAC", live))
 
     def broken(*args, **kwargs):

@@ -28,7 +28,6 @@ from transcribe_api.domain.auth.dependencies_dictation import (
     require_permission,
 )
 from transcribe_api.domain.jurisdictions import (
-    TEMPLATE_IAC_DECISION,
     ActiveJurisdiction,
     JurisdictionFeatures,
 )
@@ -41,7 +40,9 @@ class CurrentJurisdiction(BaseModel):
     code: str
     # What users see: the display name, else the name (DIAAT-345).
     name: str
-    template: str | None
+    # Retired with the IAC's built-in decision template: always null, for pages from
+    # before, which read it.
+    template: None = None
     features: JurisdictionFeatures
     wording: dict[str, str]
 
@@ -53,7 +54,7 @@ def current_jurisdiction(
     _user=Depends(require_permission("app.access")),
     active: ActiveJurisdiction = Depends(get_active_jurisdiction),
 ) -> CurrentJurisdiction:
-    """The jurisdiction the user is acting in: its template, features and wording. 403
+    """The jurisdiction the user is acting in: its features and wording. 403
     ``context_required`` before a context is chosen, and ``no_jurisdiction`` for a role
     that has none (the global one)."""
     response.headers["Cache-Control"] = "no-store"
@@ -61,7 +62,6 @@ def current_jurisdiction(
     return CurrentJurisdiction(
         code=active.code,
         name=active.current.shown_name,
-        template=settings.template,
         features=settings.features,
         wording=settings.wording,
     )
@@ -127,7 +127,6 @@ def template_forms(
     templates: list[jurisdiction_templates.TemplateVersion],
     jurisdiction_id: UUID,
     *,
-    decision_template: bool,
     with_retired: bool = False,
 ) -> list[AvailableTemplate]:
     """Each template's Hearing Details form: the fields a judge fills (not those
@@ -142,9 +141,7 @@ def template_forms(
         for f in jurisdiction_templates.judge_fields(template.fields):
             if f.content_list:
                 if lists is None:
-                    lists = by_id(
-                        jurisdiction_templates.jurisdiction_lists(jurisdiction_id, decision_template=decision_template)
-                    )
+                    lists = by_id(jurisdiction_templates.jurisdiction_lists(jurisdiction_id))
                 found = lists.get(f.content_list)
                 items = (found.items if with_retired else found.offered) if found else []
                 options = [
@@ -181,10 +178,6 @@ def template_forms(
     return result
 
 
-def _decision_template(active: ActiveJurisdiction) -> bool:
-    return active.settings.template == TEMPLATE_IAC_DECISION
-
-
 @router.get("/jurisdictions/templates", response_model=list[AvailableTemplate])
 def available_templates(
     user=Depends(require_permission("recording.own", "dictation.use")),
@@ -198,8 +191,8 @@ def available_templates(
             jurisdiction_templates.TemplateVersion.of(row)
             for row in jurisdiction_templates.available_templates(session, active.id, user.id)
         ]
-    # Outside the session: the legal frameworks are read in their own.
-    return template_forms(templates, active.id, decision_template=_decision_template(active))
+    # Outside the session: the content lists are read in their own.
+    return template_forms(templates, active.id)
 
 
 @router.get("/jurisdictions/templates/{template_id}/revisions/{revision}", response_model=AvailableTemplate)
@@ -216,5 +209,5 @@ def template_revision(
         template = jurisdiction_templates.template_version(session, active.id, template_id, user.id, revision)
     if template is None:
         raise HTTPException(status_code=404, detail="That version of the template is not available.")
-    (form,) = template_forms([template], active.id, decision_template=_decision_template(active), with_retired=True)
+    (form,) = template_forms([template], active.id, with_retired=True)
     return form

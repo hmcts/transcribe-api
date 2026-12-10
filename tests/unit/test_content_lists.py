@@ -7,12 +7,9 @@ import pytest
 
 from transcribe_api.documents import content_lists as cl
 
-LEGAL_WORDING = {
-    "legal_frameworks": [
-        {"id": "second", "title": "Second", "content": "B", "issues": ["b1", " ", "b2"], "rank": 2},
-        {"id": "first", "title": "First", "content": "A", "issues": [], "rank": 1},
-        {"title": "No id"},  # cannot be chosen: skipped
-    ],
+# Wording as releases before content lists kept it, which migration 0021 moves into lists.
+KEPT_APART = {
+    "legal_frameworks": [{"id": "first", "title": "First", "content": "A", "issues": [], "rank": 1}],
     "hearing_types": [{"id": "cvp", "title": "Video (CVP)", "hearing_title": "Remote hearing"}],
     "anonymity": {"statuses": [{"id": "none", "title": "No order", "content": "[DELETE]"}]},
 }
@@ -29,24 +26,29 @@ def _hearing_list() -> cl.ListWrite:
     )
 
 
-def test_every_jurisdiction_has_the_legal_frameworks_in_rank_order():
-    (frameworks,) = cl.content_lists(LEGAL_WORDING, decision_template=False)
-    assert (frameworks.id, frameworks.name, frameworks.built_in) == (cl.LEGAL_FRAMEWORKS, "Legal frameworks", True)
-    assert [i.id for i in frameworks.items] == ["first", "second"]
-    assert frameworks.item("second").value("issues") == ["b1", "b2"]
-    assert frameworks.item("second").value(cl.TITLE) == "Second"
+def test_a_jurisdiction_has_only_the_lists_it_made():
+    """Nothing is built in: wording kept apart before content lists is not a list."""
+    assert cl.content_lists(KEPT_APART) == []
+    assert cl.content_lists({}) == []
 
 
-def test_hearing_types_and_anonymity_are_lists_only_with_the_decision_template():
-    lists = cl.by_id(cl.content_lists(LEGAL_WORDING, decision_template=True))
-    assert list(lists) == [cl.LEGAL_FRAMEWORKS, cl.HEARING_TYPES, cl.ANONYMITY]
-    assert lists[cl.HEARING_TYPES].item("cvp").value("hearing_title") == "Remote hearing"
-    assert lists[cl.HEARING_TYPES].part("hearing_title").tag == "HearingTitle"
-    # The decision's way of removing a box prints nothing.
-    assert lists[cl.ANONYMITY].item("none").value("content") == ""
+def test_an_items_value_written_as_nothing_here_prints_nothing():
+    """How the anonymity text kept before content lists said "nothing here", kept by 0021."""
+    content = {
+        "lists": [
+            {
+                "id": "anonymity",
+                "name": "Anonymity",
+                "parts": [{"id": "content", "name": "Content", "tag": "AnonymityReasonsText", "kind": "long_text"}],
+                "items": [{"id": "none", "title": "No order", "values": {"content": " [DELETE] "}}],
+            }
+        ]
+    }
+    (anonymity,) = cl.content_lists(content)
+    assert anonymity.item("none").value("content") == ""
 
 
-def test_a_new_list_has_parts_tagged_from_their_names_and_follows_the_built_in_ones():
+def test_a_new_list_has_parts_tagged_from_their_names():
     content: dict = {}
     added = cl.add_list(content, _hearing_list())
     assert [(p["name"], p["tag"], p["kind"]) for p in added["parts"]] == [
@@ -54,9 +56,7 @@ def test_a_new_list_has_parts_tagged_from_their_names_and_follows_the_built_in_o
         ("Text", "Text", "long_text"),
         ("Pages", "Pages", "lines"),
     ]
-    lists = cl.content_lists(content, decision_template=False)
-    assert [lst.name for lst in lists] == ["Legal frameworks", "Documents considered"]
-    assert not lists[1].built_in
+    assert [lst.name for lst in cl.content_lists(content)] == ["Documents considered"]
 
 
 @pytest.mark.parametrize(
@@ -72,12 +72,9 @@ def test_list_names_and_part_names_and_tags_are_each_their_own():
     cl.add_list(content, _hearing_list())
     with pytest.raises(cl.ListError, match="already a list called"):
         cl.add_list(content, cl.ListWrite(name="documents CONSIDERED"))
-    with pytest.raises(cl.ListError, match="already a list called"):
-        cl.add_list(content, cl.ListWrite(name="Legal frameworks"))
-    # Hearing types is built in only with the decision template.
-    with pytest.raises(cl.ListError, match="already a list called"):
-        cl.add_list(content, cl.ListWrite(name="Hearing types"), decision_template=True)
-    assert cl.add_list(content, cl.ListWrite(name="Hearing types"))["name"] == "Hearing types"
+    # No name is kept for a list the jurisdiction does not have.
+    for name in ("Legal frameworks", "Hearing types", "Anonymity"):
+        assert cl.add_list(content, cl.ListWrite(name=name))["name"] == name
     twice = cl.ListWrite(
         name="Other", parts=[cl.PartWrite(name="A", kind="short_text"), cl.PartWrite(name="a", kind="lines")]
     )
@@ -131,7 +128,7 @@ def test_a_retired_item_is_no_longer_offered_but_can_still_be_printed():
     kept = cl.add_item(content, lst["id"], cl.ItemWrite(title="Kept"))
     gone = cl.add_item(content, lst["id"], cl.ItemWrite(title="Gone"))
     cl.update_item(content, lst["id"], gone["id"], cl.ItemWrite(title="Gone", retired=True))
-    (_, own) = cl.content_lists(content, decision_template=False)
+    (own,) = cl.content_lists(content)
     assert [i.id for i in own.offered] == [kept["id"]]
     assert own.item(gone["id"]).retired
 
@@ -167,10 +164,10 @@ def test_a_part_changes_kind_only_when_every_item_fits_it():
     # Its text is too long for short text: refused, and nothing changes.
     with pytest.raises(cl.ListError, match="“Bundle” cannot keep its wording .* too long"):
         cl.update_list(content, lst["id"], kinds(**{text: "short_text"}), parts_in_use=set())
-    assert cl.content_lists(content, decision_template=False)[1].item(item["id"]).values[text] == long
+    assert cl.content_lists(content)[0].item(item["id"]).values[text] == long
     # Lines become text, one per line, which fits.
     cl.update_list(content, lst["id"], kinds(**{pages: "long_text"}), parts_in_use=set())
-    assert cl.content_lists(content, decision_template=False)[1].item(item["id"]).values[pages] == "1\n2"
+    assert cl.content_lists(content)[0].item(item["id"]).values[pages] == "1\n2"
     # So the item can still be changed by its title alone.
     assert cl.update_item(content, lst["id"], item["id"], cl.ItemWrite(title="Bundle", retired=True))["retired"]
 
@@ -211,10 +208,13 @@ def test_a_part_a_template_prints_keeps_its_kind_and_cannot_be_removed():
     assert updated["items"][0]["values"] == {pages["id"]: "1\n2"}
 
 
-def test_built_in_lists_are_not_changed_as_lists():
-    content = dict(LEGAL_WORDING)
-    with pytest.raises(cl.ListError, match="built in"):
-        cl.delete_list(content, cl.LEGAL_FRAMEWORKS)
+def test_a_list_kept_before_content_lists_is_changed_as_any_other():
+    """Migration 0021's legal frameworks: renamed and deleted like a list the jurisdiction made."""
+    content = {"lists": [{"id": cl.LEGAL_FRAMEWORKS, "name": "Legal frameworks", "parts": [], "items": []}]}
+    cl.update_list(content, cl.LEGAL_FRAMEWORKS, cl.ListWrite(name="Statutes"), parts_in_use=set())
+    assert [lst.name for lst in cl.content_lists(content)] == ["Statutes"]
+    cl.delete_list(content, cl.LEGAL_FRAMEWORKS)
+    assert cl.content_lists(content) == []
     with pytest.raises(cl.ListNotFoundError):
         cl.delete_list(content, "missing")
 
@@ -226,5 +226,86 @@ def test_a_stored_list_this_release_cannot_read_is_left_alone():
             {"id": "ok", "name": "OK", "parts": [{"id": "p", "name": "P", "tag": "P", "kind": "table"}]},
         ]
     }
-    (_, ok) = cl.content_lists(content, decision_template=False)
+    (ok,) = cl.content_lists(content)
     assert (ok.id, ok.parts) == ("ok", ())
+
+
+# ---------------------------------------------------------------------------
+# Wording an instance of the previous release saved the old way after 0021 ran
+# ---------------------------------------------------------------------------
+
+
+def _frameworks_list(*items: dict) -> dict:
+    return {
+        "id": "legal_frameworks",
+        "name": "Legal frameworks",
+        "parts": [
+            {"id": "content", "name": "Content", "tag": "LegalFramework", "kind": "long_text"},
+            {"id": "issues", "name": "Issues", "tag": "Issues", "kind": "lines"},
+        ],
+        "items": list(items),
+    }
+
+
+def test_wording_saved_the_old_way_meanwhile_is_added_to_its_list():
+    """During a rolling deployment a pod of the previous release adds a legal framework the
+    old way: it joins the list, which keeps its own items, and the old key goes."""
+    kept = {
+        "id": "refugee",
+        "title": "Refugee Convention",
+        "values": {"content": "Edited.", "issues": []},
+        "retired": True,
+    }
+    content = {
+        "lists": [_frameworks_list(kept)],
+        "legal_frameworks": [
+            {"id": "refugee", "title": "Refugee Convention", "content": "Old.", "issues": [], "rank": 1},
+            {"id": "article8", "title": "Article 8 ECHR", "content": "Family life.", "issues": ["Proportionality"]},
+        ],
+    }
+    before = repr(content)
+
+    folded = cl.with_wording_kept_apart(content)
+    assert set(folded) == {"lists"}
+    (frameworks,) = folded["lists"]
+    assert frameworks["items"] == [
+        kept,  # its own copy wins
+        {
+            "id": "article8",
+            "title": "Article 8 ECHR",
+            "values": {"content": "Family life.", "issues": ["Proportionality"]},
+            "retired": False,
+        },
+    ]
+    assert repr(content) == before  # not changed in place
+    assert [lst.id for lst in cl.content_lists(folded)] == ["legal_frameworks"]
+
+
+def test_wording_saved_the_old_way_makes_its_list_when_there_is_none():
+    content = {"lists": [{"id": "own", "name": "Hearing types", "parts": [], "items": []}], **KEPT_APART}
+    folded = cl.with_wording_kept_apart(content)
+    assert [(lst["id"], lst["name"]) for lst in folded["lists"]] == [
+        ("own", "Hearing types"),
+        ("legal_frameworks", "Legal frameworks"),
+        ("hearing_types", "Hearing types (kept before content lists)"),
+        ("anonymity", "Anonymity"),
+    ]
+    hearing = folded["lists"][2]["items"][0]
+    assert hearing["values"] == {"hearing_title": "Remote hearing"}
+
+
+def test_wording_saved_the_old_way_fits_the_parts_as_they_are_now():
+    """A part removed since is left out; a part whose kind changed takes the value in it."""
+    frameworks = _frameworks_list()
+    frameworks["parts"] = [{"id": "issues", "name": "Issues", "tag": "Issues", "kind": "long_text"}]
+    content = {
+        "lists": [frameworks],
+        "legal_frameworks": [{"id": "b", "title": "B", "content": "Gone.", "issues": ["One", "Two"]}],
+    }
+    (folded,) = cl.with_wording_kept_apart(content)["lists"]
+    assert folded["items"][0]["values"] == {"issues": "One\nTwo"}
+
+
+def test_content_without_wording_kept_apart_is_returned_as_it_is():
+    content = {"lists": [_frameworks_list()]}
+    assert cl.with_wording_kept_apart(content) is content

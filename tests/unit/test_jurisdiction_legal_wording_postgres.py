@@ -20,6 +20,7 @@ from sqlalchemy.exc import IntegrityError
 
 from alembic import command
 from transcribe_api.documents import content_loader
+from transcribe_api.documents.content_lists import with_wording_kept_apart
 from transcribe_api.runtime import migrations
 
 IAC_ID = UUID("6a1c0f3e-3b7d-4c2a-9e51-1ac000000001")
@@ -71,17 +72,14 @@ def _rows(engine) -> list[tuple]:
 def test_a_fresh_database_numbers_other_jurisdictions_from_2_whichever_is_saved_first(pg):
     et, sscs = _add_jurisdiction(pg, "ET"), _add_jurisdiction(pg, "SSCS")
     # Other jurisdictions save before the IAC's row exists (nobody has read it yet).
-    content_loader.save_document_content(et, {"hearing_types": [], "legal_frameworks": [], "anonymity": {}})
-    content_loader.save_document_content(sscs, {"hearing_types": [], "legal_frameworks": [], "anonymity": {}})
-    # Then the IAC's is seeded by the first read, with id 1.
-    content_loader.get_document_content(IAC_ID)
+    content_loader.save_document_content(et, {"lists": []})
+    content_loader.save_document_content(sscs, {"lists": []})
+    # Then the IAC's is saved, and takes id 1.
+    content_loader.save_document_content(IAC_ID, {"lists": []})
 
     rows = _rows(pg)
     assert [(r[0], r[1]) for r in rows] == [(1, IAC_ID), (2, et), (3, sscs)]
-    bundled = json.loads(
-        (content_loader.CONTENT_FILE).read_text(encoding="utf-8")
-    )
-    assert json.loads(rows[0][2]) == bundled  # seeded from the bundled file
+    assert json.loads(rows[0][2]) == {"lists": []}
 
 
 def test_the_database_refuses_id_1_for_any_jurisdiction_but_the_iac(pg):
@@ -138,27 +136,24 @@ def _in_threads(count: int, target) -> list[BaseException]:
     return errors
 
 
-def test_instances_reading_the_iacs_wording_for_the_first_time_seed_it_once(pg, caplog):
-    """The first request after a deployment, on every pod at once: one row, the same
-    content for all, and no failed insert (ON CONFLICT DO NOTHING, not an error caught)."""
+def test_instances_reading_wording_never_saved_all_get_none_and_add_no_row(pg, caplog):
+    """The first request after a deployment, on every pod at once: nothing is seeded any
+    more, so each reads no wording, without an error, and the table stays empty."""
     results: list[dict] = []
     caplog.set_level(logging.WARNING, logger=content_loader.logger.name)
     for _round in range(5):
-        with pg.begin() as connection:
-            connection.execute(text("DELETE FROM document_content"))
         content_loader.clear_cache()
         results.clear()
         errors = _in_threads(8, lambda _n: results.append(content_loader.get_document_content(IAC_ID)))
         assert errors == []
-        assert len(results) == 8
-        assert all(r == results[0] for r in results)
-        assert [(r[0], r[1]) for r in _rows(pg)] == [(1, IAC_ID)]
-    assert "Failed to seed" not in caplog.text
+        assert results == [{}] * 8
+        assert _rows(pg) == []
+    assert caplog.text == ""
 
 
 def test_first_saves_of_a_new_jurisdiction_at_once_make_one_row(pg):
     et = _add_jurisdiction(pg, "ET")
-    contents = [{"hearing_types": [], "legal_frameworks": [{"id": f"f{n}"}], "anonymity": {}} for n in range(8)]
+    contents = [{"lists": [{"id": f"f{n}"}]} for n in range(8)]
     errors = _in_threads(8, lambda n: content_loader.save_document_content(et, contents[n]))
     assert errors == []
     rows = _rows(pg)
@@ -172,13 +167,13 @@ def test_saves_of_two_jurisdictions_at_once_do_not_touch_each_other(pg):
     errors = _in_threads(
         8,
         lambda n: content_loader.save_document_content(
-            [et, sscs][n % 2], {"hearing_types": [], "legal_frameworks": [{"id": ["et", "sscs"][n % 2]}], "anonymity": {}}
+            [et, sscs][n % 2], {"lists": [{"id": ["et", "sscs"][n % 2]}]}
         ),
     )
     assert errors == []
     content_loader.clear_cache()
-    assert content_loader.get_document_content(et)["legal_frameworks"] == [{"id": "et"}]
-    assert content_loader.get_document_content(sscs)["legal_frameworks"] == [{"id": "sscs"}]
+    assert content_loader.get_document_content(et)["lists"] == [{"id": "et"}]
+    assert content_loader.get_document_content(sscs)["lists"] == [{"id": "sscs"}]
 
 
 # ---------------------------------------------------------------------------
@@ -232,14 +227,14 @@ def test_0006_keeps_the_iacs_row_unchanged_and_reverses():
             assert connection.execute(text(snapshot)).all() == before
             assert connection.execute(text("SELECT jurisdiction_id FROM document_content")).scalar_one() == IAC_ID
 
-        # The application reads it as it is: no re-seed, no change.
+        # The application reads it (as lists, as 0021 would make them): no re-seed, no change.
         from transcribe_api.runtime import db_connection
 
         original = db_connection.get_engine
         db_connection.get_engine = lambda: engine
         try:
             content_loader.clear_cache()
-            assert content_loader.get_document_content(IAC_ID) == EDITED
+            assert content_loader.get_document_content(IAC_ID) == with_wording_kept_apart(EDITED)
         finally:
             db_connection.get_engine = original
             content_loader.clear_cache()
@@ -262,8 +257,9 @@ def test_0006_keeps_the_iacs_row_unchanged_and_reverses():
             ).scalars().all()
         assert sorted(columns) == ["content", "id", "updated_at"]
 
-        # And it can be upgraded again.
-        _migrate(engine, "head")
+        # And it can be upgraded again (to 0020: 0021 reshapes the wording into lists, as
+        # test_document_content_live_edits checks).
+        _migrate(engine, "0020")
         with engine.connect() as connection:
             assert connection.execute(text(snapshot)).all() == before
     finally:
@@ -324,8 +320,8 @@ def test_changes_to_a_jurisdictions_wording_take_turns_with_what_reads_its_lists
     from sqlmodel import Session
 
     et, sscs = _add_jurisdiction(pg, "ET"), _add_jurisdiction(pg, "SSCS")
-    content_loader.save_document_content(et, {"hearing_types": [], "legal_frameworks": [], "anonymity": {}})
-    content_loader.save_document_content(sscs, {"hearing_types": [], "legal_frameworks": [], "anonymity": {}})
+    content_loader.save_document_content(et, {"lists": []})
+    content_loader.save_document_content(sscs, {"lists": []})
 
     def blocked(jurisdiction_id: UUID, take) -> bool:
         """Whether ``take`` would have to wait now."""
@@ -347,12 +343,12 @@ def test_changes_to_a_jurisdictions_wording_take_turns_with_what_reads_its_lists
 
     with Session(pg) as session:
         wording = content_loader.document_content_in(session, et, lock="update")
-        assert wording["hearing_types"] == []
+        assert wording["lists"] == []
         assert blocked(et, change)
         assert blocked(et, template_save)
         assert blocked(et, draft)
         assert not blocked(sscs, change)  # another jurisdiction's
-        wording["hearing_types"] = [{"id": "cvp", "title": "Video"}]
+        wording["lists"] = [{"id": "cvp", "title": "Video"}]
         content_loader.save_document_content_in(session, et, wording)  # commits: the lock ends
         assert not blocked(et, change)
     with Session(pg) as saving, Session(pg) as drafting:
@@ -362,7 +358,7 @@ def test_changes_to_a_jurisdictions_wording_take_turns_with_what_reads_its_lists
         saving.commit()
         drafting.commit()
     assert not blocked(et, change)
-    assert content_loader.get_document_content(et)["hearing_types"] == [{"id": "cvp", "title": "Video"}]
+    assert content_loader.get_document_content(et)["lists"] == [{"id": "cvp", "title": "Video"}]
 
 
 def test_wording_never_saved_is_locked_all_the_same(pg):
@@ -426,6 +422,6 @@ def test_a_change_to_wording_never_saved_adds_its_row_to_lock(pg):
     et = _add_jurisdiction(pg, "ET")
     with Session(pg) as session:
         wording = content_loader.document_content_in(session, et, lock="update")
-        wording["legal_frameworks"] = [{"id": "own", "title": "Own", "rank": 1, "content": "c"}]
+        wording["lists"] = [{"id": "own", "name": "Own", "parts": [], "items": []}]
         content_loader.save_document_content_in(session, et, wording)
-    assert [f["id"] for f in content_loader.get_document_content(et)["legal_frameworks"]] == ["own"]
+    assert [f["id"] for f in content_loader.get_document_content(et)["lists"]] == ["own"]

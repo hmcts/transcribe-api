@@ -31,21 +31,13 @@ def judge_in_both(jurisdiction_db):
     return judge, iac, et
 
 
-def test_the_template_follows_the_context_the_judge_switched_to(
-    jurisdiction_db, judge_in_both, jurisdiction_app, monkeypatch
-):
+def test_the_jurisdiction_follows_the_context_the_judge_switched_to(jurisdiction_db, judge_in_both, jurisdiction_app):
     judge, _iac, _et = judge_in_both
-    monkeypatch.setattr(
-        "transcribe_api.api.routes_dictation.get_document_content",
-        lambda _jurisdiction_id: {"hearing_types": [], "legal_frameworks": [], "anonymity": {}},
-    )
-    # In the ET the IAC's document content is not theirs...
     et_client = client_as(jurisdiction_app, jurisdiction_db, judge, ctx=("ET", "Judge"))
-    assert et_client.get("/api/document-content").status_code == 404
-    # ...and it is again once they have switched back (a new token, a new context).
+    assert et_client.get("/api/jurisdictions/current").json()["code"] == "ET"
+    # ...and the IAC once they have switched back (a new token, a new context).
     iac_client = client_as(jurisdiction_app, jurisdiction_db, judge, ctx=("IAC", "Judge"))
     assert iac_client.get("/api/jurisdictions/current").json()["code"] == "IAC"
-    assert iac_client.get("/api/document-content").status_code == 200
 
 
 def test_a_user_with_no_context_chosen_works_in_none(jurisdiction_db, judge_in_both, jurisdiction_app, mocker):

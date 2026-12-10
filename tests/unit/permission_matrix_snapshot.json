@@ -4,12 +4,6 @@
     "jurisdiction_super_admin.assign",
     "users.manage"
   ],
-  "DELETE /api/admin/document-content/hearing-types/{item_id}": [
-    "legal_text.manage"
-  ],
-  "DELETE /api/admin/document-content/legal-frameworks/{item_id}": [
-    "legal_text.manage"
-  ],
   "DELETE /api/admin/document-content/lists/{list_id}": [
     "legal_text.manage"
   ],
@@ -42,9 +36,6 @@
   ],
   "GET /api/admin/access-requests": [
     "access.approve"
-  ],
-  "GET /api/admin/document-content": [
-    "legal_text.manage"
   ],
   "GET /api/admin/document-content/lists": [
     "legal_text.manage"
@@ -94,9 +85,6 @@
     "jurisdiction_admin.assign",
     "jurisdiction_super_admin.assign",
     "users.manage"
-  ],
-  "GET /api/document-content": [
-    "document_content.read"
   ],
   "GET /api/download": [
     "documents.export"
@@ -246,12 +234,6 @@
     "jurisdiction_super_admin.assign",
     "users.manage"
   ],
-  "POST /api/admin/document-content/hearing-types": [
-    "legal_text.manage"
-  ],
-  "POST /api/admin/document-content/legal-frameworks": [
-    "legal_text.manage"
-  ],
   "POST /api/admin/document-content/lists": [
     "legal_text.manage"
   ],
@@ -349,15 +331,6 @@
   ],
   "POST /api/v1/uploads": [
     "recording.upload"
-  ],
-  "PUT /api/admin/document-content/anonymity-statuses/{item_id}": [
-    "legal_text.manage"
-  ],
-  "PUT /api/admin/document-content/hearing-types/{item_id}": [
-    "legal_text.manage"
-  ],
-  "PUT /api/admin/document-content/legal-frameworks/{item_id}": [
-    "legal_text.manage"
   ],
   "PUT /api/admin/document-content/lists/{list_id}": [
     "legal_text.manage"

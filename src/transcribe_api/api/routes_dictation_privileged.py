@@ -32,13 +32,6 @@ from sqlmodel import Session, select
 from starlette.background import BackgroundTask
 
 from transcribe_api import jurisdiction_templates, jurisdictions_admin, setting_history
-from transcribe_api.api.document_content_models import (
-    AdminDocumentContentResponse,
-    AnonymityStatusPayload,
-    HearingTypePayload,
-    JurisdictionRef,
-    LegalFrameworkPayload,
-)
 from transcribe_api.api.routes_jurisdictions import (
     AvailableTemplate,
     JurisdictionWording,
@@ -48,7 +41,6 @@ from transcribe_api.api.routes_jurisdictions import (
 from transcribe_api.documents import content_lists
 from transcribe_api.documents.content_loader import (
     document_content_in,
-    has_legal_wording,
     save_document_content_in,
 )
 from transcribe_api.documents.content_loader import get_document_content as load_document_content
@@ -69,7 +61,6 @@ from transcribe_api.domain.auth.permissions import assignable_roles
 from transcribe_api.domain.jurisdictions import (
     STAGE_DRAFT,
     STAGE_LIVE,
-    TEMPLATE_IAC_DECISION,
     WORDING_KEYS,
     ActiveJurisdiction,
 )
@@ -121,42 +112,31 @@ def _write_content(change: WordingChange, data: dict[str, Any]) -> None:
         raise HTTPException(status_code=500, detail=f"Unable to persist document content: {exc}") from exc
 
 
-def _frameworks_needed(
-    change: WordingChange, list_id: str = content_lists.LEGAL_FRAMEWORKS
-) -> jurisdiction_templates.FrameworksNeeded:
-    """What keeps the jurisdiction's last legal framework (DIAAT-415), or the last item
-    of another list templates choose from."""
+def _last_item_needed(change: WordingChange, list_id: str) -> jurisdiction_templates.FrameworksNeeded:
+    """What keeps the last item judges can choose in the list (DIAAT-415)."""
     return jurisdiction_templates.frameworks_needed(change.session, change.jurisdiction.id, list_id)
 
 
-def _items_chosen(change: WordingChange, list_id: str, wording: dict[str, Any]) -> set[str]:
-    return jurisdiction_templates.items_chosen_in_drafts(change.session, change.jurisdiction.id, list_id, wording=wording)
-
-
-def _refuse_if_chosen(
-    change: WordingChange, list_id: str, item_id: str, wording: dict[str, Any], instead: str = ""
-) -> None:
+def _refuse_if_chosen(change: WordingChange, list_id: str, item_id: str) -> None:
     """409 while a judge's unfinished decision chose the item: its document could not be
-    made without it. ``wording``: the jurisdiction's, the item still in it."""
-    if item_id in _items_chosen(change, list_id, wording):
+    made without it. Retiring it instead keeps that decision's document."""
+    chosen = jurisdiction_templates.items_chosen_in_drafts(change.session, change.jurisdiction.id, list_id)
+    if item_id in chosen:
         hours = int(LIVE_DRAFT_MAX_AGE.total_seconds() // 3600)
         raise HTTPException(
             status_code=409,
             detail=(
                 "A judge's unfinished decision has chosen this item, so it cannot be deleted yet. "
-                f"{instead}It can be deleted once that decision is submitted or discarded, or after {hours} hours."
+                "Retire it instead: judges are no longer offered it, and that decision can still be made. "
+                f"It can be deleted once that decision is submitted or discarded, or after {hours} hours."
             ),
         )
 
 
-def _last_framework_kept(
-    needed: jurisdiction_templates.FrameworksNeeded,
-    last: str = "This is the last legal framework.",
-    question: str = "its Legal issues question",
-) -> str:
-    """Why the last legal framework (or the last item of a content list judges can
-    choose) cannot go yet, and what lets it go."""
-    reasons = [last]
+def _last_item_kept(needed: jurisdiction_templates.FrameworksNeeded, list_name: str) -> str:
+    """Why the last item judges can choose in a list cannot go yet, and what lets it go."""
+    question = "its question on this list"
+    reasons = [f"This is the last item judges can choose in “{list_name}”."]
     if needed.templates:
         names = ", ".join(f"“{name}”" for name in needed.templates)
         reasons.append(
@@ -237,14 +217,11 @@ async def get_admin_roles(
 # ---------------------------------------------------------------------------
 # Legal wording access (DIAAT-342, DIAAT-376)
 #
-# The routes below edit the legal wording (hearing types, legal frameworks, anonymity
-# text) of ONE jurisdiction: the one the request works in (the token's context, as for every
-# route). Who may: whoever holds ``legal_text.manage`` in it, which is the LegalTextManager
-# acting in that jurisdiction (DIAAT-373, DIAAT-406: no administrator edits legal text, and a
-# SystemAdministrator reads no jurisdiction's material). Every jurisdiction has legal
-# frameworks to edit, for its uploaded templates' legal issues questions and legal
-# framework boxes (DIAAT-415). Hearing types and anonymity text are the IAC decision
-# template's alone: a jurisdiction without it cannot change them (404, as for its judges).
+# The routes below edit the legal wording (its content lists) of ONE jurisdiction: the one
+# the request works in (the token's context, as for every route). Who may: whoever holds
+# ``legal_text.manage`` in it, which is the LegalTextManager acting in that jurisdiction
+# (DIAAT-373, DIAAT-406: no administrator edits legal text, and a SystemAdministrator reads
+# no jurisdiction's material).
 # ---------------------------------------------------------------------------
 
 
@@ -265,16 +242,6 @@ def _legal_wording_scope(
     return LegalWordingScope(user=current_user, jurisdiction=jurisdiction)
 
 
-def _decision_wording_scope(scope: LegalWordingScope = Depends(_legal_wording_scope)) -> LegalWordingScope:
-    if not _uses_decision_template(scope.jurisdiction):
-        raise HTTPException(status_code=404, detail="Not available in this jurisdiction")
-    return scope
-
-
-def _uses_decision_template(jurisdiction: ActiveJurisdiction) -> bool:
-    return jurisdiction.settings.template == TEMPLATE_IAC_DECISION
-
-
 @dataclass(frozen=True)
 class WordingChange(LegalWordingScope):
     """A change to the legal wording, made in one transaction on ``session``: it locks
@@ -290,200 +257,13 @@ def _wording_change(scope: LegalWordingScope = Depends(_legal_wording_scope)) ->
         yield WordingChange(user=scope.user, jurisdiction=scope.jurisdiction, session=session)
 
 
-def _decision_wording_change(
-    scope: LegalWordingScope = Depends(_decision_wording_scope),
-) -> Iterator[WordingChange]:
-    yield from _wording_change(scope)
-
-
 _LEGAL_WORDING_READ = _legal_wording_scope
-_FRAMEWORKS_WRITE = _wording_change
-_DECISION_WORDING_WRITE = _decision_wording_change
+_WORDING_WRITE = _wording_change
 
 
 # ---------------------------------------------------------------------------
-# Read all
-# ---------------------------------------------------------------------------
-
-
-@router.get("/document-content", response_model=AdminDocumentContentResponse)
-async def get_document_content(
-    scope: LegalWordingScope = Depends(_LEGAL_WORDING_READ),
-) -> AdminDocumentContentResponse:
-    """Return the legal wording of the jurisdiction the admin is working in (and only
-    that one), with ``has_legal_wording``, which jurisdiction it is and whether it uses
-    the decision template (without it, only its legal frameworks are used)."""
-    data = _read_content(scope.jurisdiction.id)
-    return AdminDocumentContentResponse(
-        hearing_types=data.get("hearing_types", []),
-        legal_frameworks=data.get("legal_frameworks", []),
-        anonymity=data.get("anonymity", {}),
-        has_legal_wording=has_legal_wording(data),
-        jurisdiction=JurisdictionRef(code=scope.jurisdiction.code, name=scope.jurisdiction.current.name),
-        decision_template=_uses_decision_template(scope.jurisdiction),
-    )
-
-
-# ---------------------------------------------------------------------------
-# Hearing types
-# ---------------------------------------------------------------------------
-
-
-@router.put("/document-content/hearing-types/{item_id}")
-def update_hearing_type(
-    item_id: str,
-    payload: HearingTypePayload,
-    scope: WordingChange = Depends(_DECISION_WORDING_WRITE),
-) -> dict[str, Any]:
-    """Update an existing hearing type by ID."""
-    data = _editable_content(scope)
-    items: list[dict] = data.get("hearing_types", [])
-    for i, item in enumerate(items):
-        if item.get("id") == item_id:
-            items[i] = payload.model_dump()
-            _write_content(scope, data)
-            _record_content_change(scope, "updated hearing type", item_id)
-            return items[i]
-    raise HTTPException(status_code=404, detail=f"Hearing type '{item_id}' not found")
-
-
-@router.post("/document-content/hearing-types", status_code=201)
-def create_hearing_type(
-    payload: HearingTypePayload,
-    scope: WordingChange = Depends(_DECISION_WORDING_WRITE),
-) -> dict[str, Any]:
-    """Create a new hearing type."""
-    data = _editable_content(scope)
-    items: list[dict] = data.setdefault("hearing_types", [])
-    if any(item.get("id") == payload.id for item in items):
-        raise HTTPException(status_code=409, detail=f"Hearing type with id '{payload.id}' already exists")
-    new_item = payload.model_dump()
-    items.append(new_item)
-    _write_content(scope, data)
-    _record_content_change(scope, "created hearing type", payload.id)
-    return new_item
-
-
-@router.delete("/document-content/hearing-types/{item_id}", status_code=204)
-def delete_hearing_type(
-    item_id: str,
-    scope: WordingChange = Depends(_DECISION_WORDING_WRITE),
-) -> None:
-    """Delete a hearing type by ID."""
-    data = _editable_content(scope)
-    items: list[dict] = data.get("hearing_types", [])
-    remaining = [item for item in items if item.get("id") != item_id]
-    if len(remaining) == len(items):
-        raise HTTPException(status_code=404, detail=f"Hearing type '{item_id}' not found")
-    # Templates can choose from the hearing types too (content lists).
-    if not remaining:
-        needed = _frameworks_needed(scope, content_lists.HEARING_TYPES)
-        if needed:
-            detail = _last_framework_kept(needed, "This is the last hearing type.", "its hearing type question")
-            raise HTTPException(status_code=409, detail=detail)
-    _refuse_if_chosen(scope, content_lists.HEARING_TYPES, item_id, data)
-    data["hearing_types"] = remaining
-    _write_content(scope, data)
-    _record_content_change(scope, "deleted hearing type", item_id)
-
-
-# ---------------------------------------------------------------------------
-# Legal frameworks
-# ---------------------------------------------------------------------------
-
-
-@router.put("/document-content/legal-frameworks/{item_id}")
-def update_legal_framework(
-    item_id: str,
-    payload: LegalFrameworkPayload,
-    scope: WordingChange = Depends(_FRAMEWORKS_WRITE),
-) -> dict[str, Any]:
-    """Update an existing legal framework by ID."""
-    data = _editable_content(scope)
-    items: list[dict] = data.get("legal_frameworks", [])
-    for i, item in enumerate(items):
-        if item.get("id") == item_id:
-            items[i] = payload.model_dump()
-            _write_content(scope, data)
-            _record_content_change(scope, "updated legal framework", item_id)
-            return items[i]
-    raise HTTPException(status_code=404, detail=f"Legal framework '{item_id}' not found")
-
-
-@router.post("/document-content/legal-frameworks", status_code=201)
-def create_legal_framework(
-    payload: LegalFrameworkPayload,
-    scope: WordingChange = Depends(_FRAMEWORKS_WRITE),
-) -> dict[str, Any]:
-    """Create a new legal framework. A jurisdiction's first one turns its legal wording
-    on: with the decision template, its form gets the legal issues step and its
-    documents the Issues and Legal Framework sections; its uploaded templates' legal
-    issues questions offer it either way."""
-    data = _editable_content(scope)
-    items: list[dict] = data.setdefault("legal_frameworks", [])
-    if any(item.get("id") == payload.id for item in items):
-        raise HTTPException(status_code=409, detail=f"Legal framework with id '{payload.id}' already exists")
-    new_item = payload.model_dump()
-    items.append(new_item)
-    items.sort(key=lambda x: x.get("rank", 999))
-    data["legal_frameworks"] = items
-    _write_content(scope, data)
-    _record_content_change(scope, "created legal framework", payload.id)
-    return new_item
-
-
-@router.delete("/document-content/legal-frameworks/{item_id}", status_code=204)
-def delete_legal_framework(
-    item_id: str,
-    scope: WordingChange = Depends(_FRAMEWORKS_WRITE),
-) -> None:
-    """Delete a legal framework by ID. Deleting the last one turns the jurisdiction's
-    legal wording off, so it is refused (409) while a template judges can choose asks a
-    required legal issues question (DIAAT-415): nobody could answer it."""
-    data = _editable_content(scope)
-    items: list[dict] = data.get("legal_frameworks", [])
-    remaining = [item for item in items if item.get("id") != item_id]
-    if len(remaining) == len(items):
-        raise HTTPException(status_code=404, detail=f"Legal framework '{item_id}' not found")
-    if not remaining:
-        needed = _frameworks_needed(scope)
-        if needed:
-            raise HTTPException(status_code=409, detail=_last_framework_kept(needed))
-    _refuse_if_chosen(scope, content_lists.LEGAL_FRAMEWORKS, item_id, data)
-    data["legal_frameworks"] = remaining
-    _write_content(scope, data)
-    _record_content_change(scope, "deleted legal framework", item_id)
-
-
-# ---------------------------------------------------------------------------
-# Anonymity statuses
-# ---------------------------------------------------------------------------
-
-
-@router.put("/document-content/anonymity-statuses/{item_id}")
-def update_anonymity_status(
-    item_id: str,
-    payload: AnonymityStatusPayload,
-    scope: WordingChange = Depends(_DECISION_WORDING_WRITE),
-) -> dict[str, Any]:
-    """Update an existing anonymity status by ID."""
-    data = _editable_content(scope)
-    statuses: list[dict] = data.get("anonymity", {}).get("statuses", [])
-    for i, item in enumerate(statuses):
-        if item.get("id") == item_id:
-            statuses[i] = payload.model_dump()
-            data["anonymity"]["statuses"] = statuses
-            _write_content(scope, data)
-            _record_content_change(scope, "updated anonymity status", item_id)
-            return statuses[i]
-    raise HTTPException(status_code=404, detail=f"Anonymity status '{item_id}' not found")
-
-
-# ---------------------------------------------------------------------------
-# Content lists: the jurisdiction's own lists of wording for its templates
-# (documents/content_lists.py), with the built-in ones (legal frameworks; hearing types
-# and anonymity with the decision template) shown alongside, edited in their sections.
-# A list, part or item stays while something uses it: a part or list while a template
+# Content lists: the jurisdiction's lists of wording for its templates
+# (documents/content_lists.py), none built in. A list, part or item stays while something uses it: a part or list while a template
 # prints it, an item while an unfinished decision chose it, and the last item judges
 # can choose while a template judges can choose must have one chosen.
 # ---------------------------------------------------------------------------
@@ -506,7 +286,6 @@ class ContentItemRecord(BaseModel):
 class ContentListRecord(BaseModel):
     id: str
     name: str
-    built_in: bool
     parts: list[ContentPartRecord]
     items: list[ContentItemRecord]
     # The templates of the jurisdiction that choose from it, and that print each part.
@@ -546,7 +325,7 @@ def _list_usage(scope: LegalWordingScope) -> jurisdiction_templates.ListUsage:
 
 def _lists_response(scope: LegalWordingScope, data: dict[str, Any]) -> ContentListsResponse:
     usage = _list_usage(scope)
-    lists = content_lists.content_lists(data, decision_template=_uses_decision_template(scope.jurisdiction))
+    lists = content_lists.content_lists(data)
     return ContentListsResponse(
         lists=[
             ContentListRecord(
@@ -562,37 +341,29 @@ def _lists_response(scope: LegalWordingScope, data: dict[str, Any]) -> ContentLi
 def _list_kept(scope: WordingChange, list_id: str, data: dict[str, Any]) -> None:
     """Refuse (409) a change that leaves the list with nothing judges can choose while a
     template they can choose, or an unfinished decision, must have one chosen from it."""
-    lists = content_lists.by_id(
-        content_lists.content_lists(data, decision_template=_uses_decision_template(scope.jurisdiction))
-    )
-    lst = lists.get(list_id)
+    lst = content_lists.by_id(content_lists.content_lists(data)).get(list_id)
     if lst is None or lst.offered:
         return
-    needed = _frameworks_needed(scope, list_id)
+    needed = _last_item_needed(scope, list_id)
     if needed:
-        detail = _last_framework_kept(
-            needed, f"This is the last item judges can choose in “{lst.name}”.", "its question on this list"
-        )
-        raise HTTPException(status_code=409, detail=detail)
+        raise HTTPException(status_code=409, detail=_last_item_kept(needed, lst.name))
 
 
 @router.get("/document-content/lists", response_model=ContentListsResponse)
 def get_content_lists(scope: LegalWordingScope = Depends(_LEGAL_WORDING_READ)) -> ContentListsResponse:
-    """The jurisdiction's content lists, built-in ones first, each with the templates
-    that choose from it and print each of its parts."""
+    """The jurisdiction's content lists, each with the templates that choose from it and
+    print each of its parts."""
     return _lists_response(scope, _read_content(scope.jurisdiction.id))
 
 
 @router.post("/document-content/lists", response_model=ContentListRecord, status_code=201)
 def create_content_list(
-    payload: content_lists.ListWrite, scope: WordingChange = Depends(_FRAMEWORKS_WRITE)
+    payload: content_lists.ListWrite, scope: WordingChange = Depends(_WORDING_WRITE)
 ) -> ContentListRecord:
     """A new list of the jurisdiction's, with its parts and no items yet."""
     data = _editable_content(scope)
     with _list_errors():
-        raw = content_lists.add_list(
-            data, payload, decision_template=_uses_decision_template(scope.jurisdiction)
-        )
+        raw = content_lists.add_list(data, payload)
     _write_content(scope, data)
     _record_content_change(scope, "created content list", raw["id"])
     return _one_list(scope, data, raw["id"])
@@ -604,26 +375,20 @@ def _one_list(scope: LegalWordingScope, data: dict[str, Any], list_id: str) -> C
 
 @router.put("/document-content/lists/{list_id}", response_model=ContentListRecord)
 def update_content_list(
-    list_id: str, payload: content_lists.ListWrite, scope: WordingChange = Depends(_FRAMEWORKS_WRITE)
+    list_id: str, payload: content_lists.ListWrite, scope: WordingChange = Depends(_WORDING_WRITE)
 ) -> ContentListRecord:
     """Rename a list or change its parts: a part a template prints is kept (409)."""
     data = _editable_content(scope)
     in_use = set(_list_usage(scope).parts.get(list_id, {}))
     with _list_errors():
-        content_lists.update_list(
-            data,
-            list_id,
-            payload,
-            parts_in_use=in_use,
-            decision_template=_uses_decision_template(scope.jurisdiction),
-        )
+        content_lists.update_list(data, list_id, payload, parts_in_use=in_use)
     _write_content(scope, data)
     _record_content_change(scope, "updated content list", list_id)
     return _one_list(scope, data, list_id)
 
 
 @router.delete("/document-content/lists/{list_id}", status_code=204)
-def delete_content_list(list_id: str, scope: WordingChange = Depends(_FRAMEWORKS_WRITE)) -> None:
+def delete_content_list(list_id: str, scope: WordingChange = Depends(_WORDING_WRITE)) -> None:
     """Delete a list: refused (409) while a template chooses from it."""
     data = _editable_content(scope)
     users = _list_usage(scope).lists.get(list_id)
@@ -639,7 +404,7 @@ def delete_content_list(list_id: str, scope: WordingChange = Depends(_FRAMEWORKS
 
 @router.post("/document-content/lists/{list_id}/items", response_model=ContentItemRecord, status_code=201)
 def create_content_item(
-    list_id: str, payload: content_lists.ItemWrite, scope: WordingChange = Depends(_FRAMEWORKS_WRITE)
+    list_id: str, payload: content_lists.ItemWrite, scope: WordingChange = Depends(_WORDING_WRITE)
 ) -> ContentItemRecord:
     data = _editable_content(scope)
     with _list_errors():
@@ -654,7 +419,7 @@ def update_content_item(
     list_id: str,
     item_id: str,
     payload: content_lists.ItemWrite,
-    scope: WordingChange = Depends(_FRAMEWORKS_WRITE),
+    scope: WordingChange = Depends(_WORDING_WRITE),
 ) -> ContentItemRecord:
     """Change an item, or retire it: a retired item is no longer offered to judges, and
     decisions that chose it still make their document."""
@@ -668,19 +433,13 @@ def update_content_item(
 
 
 @router.delete("/document-content/lists/{list_id}/items/{item_id}", status_code=204)
-def delete_content_item(list_id: str, item_id: str, scope: WordingChange = Depends(_FRAMEWORKS_WRITE)) -> None:
+def delete_content_item(list_id: str, item_id: str, scope: WordingChange = Depends(_WORDING_WRITE)) -> None:
     """Delete an item: refused (409) while an unfinished decision chose it (retire it
     instead), or when it is the last one judges can choose and one must be chosen."""
     data = _editable_content(scope)
     with _list_errors():
         content_lists.delete_item(data, list_id, item_id)
-    _refuse_if_chosen(
-        scope,
-        list_id,
-        item_id,
-        data,
-        "Retire it instead: judges are no longer offered it, and that decision can still be made. ",
-    )
+    _refuse_if_chosen(scope, list_id, item_id)
     _list_kept(scope, list_id, data)
     _write_content(scope, data)
     _record_content_change(scope, "deleted content list item", f"{list_id}/{item_id}")
@@ -688,7 +447,7 @@ def delete_content_item(list_id: str, item_id: str, scope: WordingChange = Depen
 
 @router.put("/document-content/lists/{list_id}/order", status_code=204)
 def order_content_items(
-    list_id: str, payload: ItemOrder, scope: WordingChange = Depends(_FRAMEWORKS_WRITE)
+    list_id: str, payload: ItemOrder, scope: WordingChange = Depends(_WORDING_WRITE)
 ) -> None:
     """Put a list's items in a new order: the order judges see them in, and documents
     print them in."""
@@ -1269,7 +1028,6 @@ class TemplateContentList(BaseModel):
 
     id: str
     name: str
-    built_in: bool
     parts: list[TemplateListPart]
     items: list[TemplateListItem]
 
@@ -1286,7 +1044,6 @@ def admin_template_content_lists(
         TemplateContentList(
             id=lst.id,
             name=lst.name,
-            built_in=lst.built_in,
             parts=[TemplateListPart(id=p.id, name=p.name, tag=p.tag, kind=p.kind) for p in lst.parts],
             items=[TemplateListItem(id=i.id, title=i.title, retired=i.retired) for i in lst.items],
         )
@@ -1345,14 +1102,8 @@ def admin_template_form(
     """DIAAT-346: the template's Hearing Details form as its judges will get it, for
     the admin to fill with sample details, whether or not judges can choose it yet."""
     assert_jurisdiction_in_scope(admin_user, code)
-    row, jurisdiction = _admin_session_run(
-        lambda s: (jurisdiction_templates.template_of(s, code, template_id), jurisdictions_admin._jurisdiction(s, code))
-    )
-    (result,) = template_forms(
-        [jurisdiction_templates.TemplateVersion.of(row)],
-        row.jurisdiction_id,
-        decision_template=jurisdiction_templates.uses_decision_template(jurisdiction),
-    )
+    row = _admin_session_run(lambda s: jurisdiction_templates.template_of(s, code, template_id))
+    (result,) = template_forms([jurisdiction_templates.TemplateVersion.of(row)], row.jurisdiction_id)
     return result
 
 

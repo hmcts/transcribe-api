@@ -8,16 +8,9 @@ part of the items chosen (documents/uploaded_templates.py). New lists and parts 
 content, not code: they need no release.
 
 Lists are kept with the jurisdiction's legal wording (``document_content.content``,
-under ``lists``). The legal wording the service has always had is offered as lists too,
-built in and read from where it has always been kept, so nothing moves and the IAC's
-decision prints as before:
-
-- Legal frameworks, in every jurisdiction: their content and issues, in rank order.
-- Hearing types and Anonymity, only where the jurisdiction uses the IAC's decision
-  template: elsewhere they hold the bundled wording, which is the IAC's.
-
-A built-in list's parts are fixed (the decision reads them by name), and its items are
-edited where they always were.
+under ``lists``). None is built in: a jurisdiction has the lists its Legal Text Manager
+made, and no others. The legal frameworks, hearing types and anonymity text kept apart
+before content lists were made lists like any other by migration 0021.
 """
 
 from __future__ import annotations
@@ -35,10 +28,9 @@ PART_KINDS: tuple[PartKind, ...] = ("short_text", "long_text", "lines")
 # What a box prints of a list when it prints an item's title rather than a part.
 TITLE = "title"
 
+# The id migration 0021 gave a jurisdiction's legal frameworks as a list, which the
+# templates saved before content lists still name (uploaded_templates.modernise).
 LEGAL_FRAMEWORKS = "legal_frameworks"
-HEARING_TYPES = "hearing_types"
-ANONYMITY = "anonymity"
-BUILT_IN = (LEGAL_FRAMEWORKS, HEARING_TYPES, ANONYMITY)
 
 MAX_LISTS = 50
 MAX_PARTS = 20
@@ -48,8 +40,8 @@ MAX_SHORT_TEXT = 2000
 MAX_LONG_TEXT = 200_000
 MAX_LINES = 200
 
-# The IAC decision's way of removing a box (the anonymity text of no order): printed
-# from a list, it is an empty part.
+# How the anonymity text kept before content lists said "nothing here": printed from a
+# list, it is an empty part.
 _DELETE = "[DELETE]"
 
 
@@ -86,7 +78,6 @@ class ContentList:
     name: str
     parts: tuple[Part, ...]
     items: tuple[Item, ...]
-    built_in: bool = False
 
     def part(self, part_id: str) -> Part | None:
         return next((p for p in self.parts if p.id == part_id), None)
@@ -107,64 +98,7 @@ class ContentList:
         return part.kind if part else None
 
 
-# The built-in lists ---------------------------------------------------------------------
-
-_BUILT_IN_NAMES = {LEGAL_FRAMEWORKS: "Legal frameworks", HEARING_TYPES: "Hearing types", ANONYMITY: "Anonymity"}
-
-# Their parts are the fields the IAC decision has always read, tagged as its Word file's boxes.
-_BUILT_IN_PARTS: dict[str, tuple[Part, ...]] = {
-    LEGAL_FRAMEWORKS: (
-        Part("content", "Content", "LegalFramework", "long_text"),
-        Part("issues", "Issues", "Issues", "lines"),
-    ),
-    HEARING_TYPES: (
-        Part("hearing_title", "Hearing title", "HearingTitle", "short_text"),
-        Part("hearing_description", "Description", "HearingDescription", "long_text"),
-    ),
-    ANONYMITY: (
-        Part("header", "Header", "AnonymityHead", "short_text"),
-        Part("identifier", "Identifier", "AnonymityOrder", "short_text"),
-        Part("content", "Content", "AnonymityReasonsText", "long_text"),
-        Part("order_header", "Order header", "AnonymityReasonsHeading", "short_text"),
-        Part("order_text", "Order text", "AnonymityOrderText", "long_text"),
-    ),
-}
-
-
-def _built_in_items(content: dict[str, Any], list_id: str) -> tuple[Item, ...]:
-    parts = _BUILT_IN_PARTS[list_id]
-    if list_id == LEGAL_FRAMEWORKS:
-        rows = sorted(content.get("legal_frameworks") or [], key=lambda f: f.get("rank", 0))
-    elif list_id == HEARING_TYPES:
-        rows = content.get("hearing_types") or []
-    else:
-        rows = (content.get("anonymity") or {}).get("statuses") or []
-    items = []
-    for row in rows:
-        if not isinstance(row, dict) or not row.get("id"):
-            continue
-        values: dict[str, str | list[str]] = {}
-        for part in parts:
-            raw = row.get(part.id)
-            if part.kind == "lines":
-                values[part.id] = [str(line).strip() for line in raw or [] if str(line).strip()]
-            else:
-                values[part.id] = str(raw or "")
-        items.append(Item(id=str(row["id"]), title=str(row.get("title") or row["id"]), values=values))
-    return tuple(items)
-
-
-def _built_in(content: dict[str, Any], list_id: str) -> ContentList:
-    return ContentList(
-        id=list_id,
-        name=_BUILT_IN_NAMES[list_id],
-        parts=_BUILT_IN_PARTS[list_id],
-        items=_built_in_items(content, list_id),
-        built_in=True,
-    )
-
-
-# The jurisdiction's own lists, as stored -----------------------------------------------
+# The jurisdiction's lists, as stored --------------------------------------------------
 
 
 def _own(raw: dict[str, Any]) -> ContentList | None:
@@ -189,11 +123,94 @@ def _own(raw: dict[str, Any]) -> ContentList | None:
         return None
 
 
-def content_lists(content: dict[str, Any], *, decision_template: bool) -> list[ContentList]:
-    """The jurisdiction's lists: the built-in ones it uses, then its own, in their order."""
-    built_in = [LEGAL_FRAMEWORKS, *((HEARING_TYPES, ANONYMITY) if decision_template else ())]
+# The wording kept apart before content lists, as migration 0021 made it lists: each key's
+# list name and its parts as (id, name, Word tag, kind), the part id being the key the
+# wording had it under. Fixed here as 0021 fixed them, apart from the migration itself.
+_KEPT_APART: dict[str, tuple[str, tuple[tuple[str, str, str, PartKind], ...]]] = {
+    LEGAL_FRAMEWORKS: (
+        "Legal frameworks",
+        (("content", "Content", "LegalFramework", "long_text"), ("issues", "Issues", "Issues", "lines")),
+    ),
+    "hearing_types": (
+        "Hearing types",
+        (
+            ("hearing_title", "Hearing title", "HearingTitle", "short_text"),
+            ("hearing_description", "Description", "HearingDescription", "long_text"),
+        ),
+    ),
+    "anonymity": (
+        "Anonymity",
+        (
+            ("header", "Header", "AnonymityHead", "short_text"),
+            ("identifier", "Identifier", "AnonymityOrder", "short_text"),
+            ("content", "Content", "AnonymityReasonsText", "long_text"),
+            ("order_header", "Order header", "AnonymityReasonsHeading", "short_text"),
+            ("order_text", "Order text", "AnonymityOrderText", "long_text"),
+        ),
+    ),
+}
+
+
+def _kept_apart_rows(content: dict[str, Any], key: str) -> list[dict[str, Any]]:
+    found = content.get(key)
+    if key == "anonymity":
+        found = found.get("statuses") if isinstance(found, dict) else None
+    rows = [row for row in found or [] if isinstance(row, dict) and row.get("id")]
+    if key == LEGAL_FRAMEWORKS:
+        rows.sort(key=lambda row: row.get("rank") or 0)
+    return rows
+
+
+def with_wording_kept_apart(content: dict[str, Any]) -> dict[str, Any]:
+    """``content`` with any wording kept apart (``legal_frameworks``, ``hearing_types``,
+    ``anonymity``) moved into its lists, as migration 0021 moves it.
+
+    During a rolling deployment an instance of the previous release can still save wording
+    that way after 0021 has run. Read through this, nothing it saved is lost: an item the
+    list has not got yet is added to it (the list made if there is none), and the next save
+    writes the lists alone. ``content`` itself is not changed."""
+    if not any(key in content for key in _KEPT_APART):
+        return content
+    lists = [dict(raw) for raw in content.get("lists") or [] if isinstance(raw, dict)]
+    names = {str(raw.get("name", "")).casefold() for raw in lists}
+    for key, (name, parts) in _KEPT_APART.items():
+        rows = _kept_apart_rows(content, key)
+        if not rows:
+            continue
+        target = next((raw for raw in lists if raw.get("id") == key), None)
+        if target is None:
+            if name.casefold() in names:  # a list of the jurisdiction's own has the name
+                name = f"{name} (kept before content lists)"
+            names.add(name.casefold())
+            target = {
+                "id": key,
+                "name": name,
+                "parts": [{"id": pid, "name": n, "tag": tag, "kind": kind} for pid, n, tag, kind in parts],
+                "items": [],
+            }
+            lists.append(target)
+        kinds = {part.get("id"): part.get("kind") for part in target.get("parts") or []}
+        have = {item.get("id") for item in target.get("items") or []}
+        added = [
+            {
+                "id": str(row["id"]),
+                "title": str(row.get("title") or row["id"]),
+                "values": {pid: _fitted(row.get(pid), kinds[pid]) for pid in kinds if pid in row},
+                "retired": False,
+            }
+            for row in rows
+            if str(row["id"]) not in have
+        ]
+        target["items"] = [*(target.get("items") or []), *added]
+    moved = {key: value for key, value in content.items() if key not in _KEPT_APART}
+    moved["lists"] = lists
+    return moved
+
+
+def content_lists(content: dict[str, Any]) -> list[ContentList]:
+    """The jurisdiction's lists, in their order."""
     own = [_own(raw) for raw in content.get("lists") or [] if isinstance(raw, dict)]
-    return [_built_in(content, list_id) for list_id in built_in] + [o for o in own if o is not None]
+    return [o for o in own if o is not None]
 
 
 def by_id(lists: list[ContentList]) -> dict[str, ContentList]:
@@ -214,7 +231,7 @@ def tag_key(tag: str) -> str:
     return re.sub(r"[^a-z0-9]", "", tag.lower())
 
 
-# Writing a jurisdiction's own lists ------------------------------------------------------
+# Writing a jurisdiction's lists ----------------------------------------------------------
 
 
 class PartWrite(BaseModel):
@@ -274,9 +291,6 @@ def _stored_lists(content: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 def _stored_list(content: dict[str, Any], list_id: str) -> dict[str, Any]:
-    if list_id in BUILT_IN:
-        msg = "This list is built in: its items are edited in its own section."
-        raise ListError(msg)
     for raw in _stored_lists(content):
         if isinstance(raw, dict) and raw.get("id") == list_id:
             return raw
@@ -284,12 +298,9 @@ def _stored_list(content: dict[str, Any], list_id: str) -> dict[str, Any]:
     raise ListNotFoundError(msg)
 
 
-def _check_name(content: dict[str, Any], name: str, *, decision_template: bool, other_than: str | None = None) -> None:
-    """A list's name is its own in the jurisdiction: the names of the built-in lists it
-    has are taken (a jurisdiction without the decision template can have its own
-    Hearing types)."""
-    built_in = [LEGAL_FRAMEWORKS, *((HEARING_TYPES, ANONYMITY) if decision_template else ())]
-    taken = {_BUILT_IN_NAMES[list_id].casefold() for list_id in built_in} | {
+def _check_name(content: dict[str, Any], name: str, *, other_than: str | None = None) -> None:
+    """A list's name is its own in the jurisdiction."""
+    taken = {
         str(raw.get("name", "")).casefold()
         for raw in _stored_lists(content)
         if isinstance(raw, dict) and raw.get("id") != other_than
@@ -327,12 +338,12 @@ def _parts(written: list[PartWrite], existing: list[dict[str, Any]]) -> list[dic
     return parts
 
 
-def add_list(content: dict[str, Any], written: ListWrite, *, decision_template: bool = False) -> dict[str, Any]:
+def add_list(content: dict[str, Any], written: ListWrite) -> dict[str, Any]:
     lists = _stored_lists(content)
     if len(lists) >= MAX_LISTS:
         msg = f"A jurisdiction can have up to {MAX_LISTS} lists."
         raise ListError(msg)
-    _check_name(content, written.name, decision_template=decision_template)
+    _check_name(content, written.name)
     new = {"id": uuid4().hex, "name": written.name, "parts": _parts(written.parts, []), "items": []}
     lists.append(new)
     return new
@@ -344,14 +355,13 @@ def update_list(
     written: ListWrite,
     *,
     parts_in_use: set[str],
-    decision_template: bool = False,
 ) -> dict[str, Any]:
     """Rename a list and change its parts. A part a template prints cannot be removed,
     nor have its kind changed (ListInUseError). Items keep their values of the parts
     kept, as each part's kind holds them; a removed part's values go. A kind that cannot
     hold an item's value (too long, too many lines) is refused (ListError)."""
     raw = _stored_list(content, list_id)
-    _check_name(content, written.name, decision_template=decision_template, other_than=list_id)
+    _check_name(content, written.name, other_than=list_id)
     before = {p["id"]: p for p in raw.get("parts") or []}
     parts = _parts(written.parts, list(before.values()))
     kept = {p["id"]: p for p in parts}
@@ -484,7 +494,6 @@ def list_record(lst: ContentList) -> dict[str, Any]:
     return {
         "id": lst.id,
         "name": lst.name,
-        "built_in": lst.built_in,
         "parts": [{"id": p.id, "name": p.name, "tag": p.tag, "kind": p.kind} for p in lst.parts],
         "items": [{"id": i.id, "title": i.title, "values": dict(i.values), "retired": i.retired} for i in lst.items],
     }

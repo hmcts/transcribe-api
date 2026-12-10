@@ -56,17 +56,12 @@ from transcribe_api.runtime.telemetry import JOURNEY_SUBMISSION
 OID = "a1b2c3d4-e5f6-7890-abcd-ef1234567890"
 SPEECH_SESSION_1 = "0f" * 16  # Speech SDK session IDs: 32 hex
 SPEECH_SESSION_2 = "1e" * 16
+# The judge's uploaded template, and their answers to its questions.
+TEMPLATE_ID = "6f1d2c3b-4a5e-4f60-8a7b-9c8d7e6f5a4b"
+ANSWERS = {"Judge": PII_JUDGE, "Appellant": PII_APPELLANT, "Respondent": PII_RESPONDENT, "Heard": "2026-01-15"}
 SUBMISSION = {
-    "form_data": {
-        "location": "Birmingham",
-        "hearingDate": "2026-01-15",
-        "judgeName": PII_JUDGE,
-        "appellantName": PII_APPELLANT,
-        "respondent": PII_RESPONDENT,
-        "hearingType": "substantive",
-        "appealableDecisionDate": "2025-06-01",
-        "documentType": "determination",
-    },
+    "template_id": TEMPLATE_ID,
+    "values": ANSWERS,
     "messages": {
         "background": [{"speaker": "Judge", "text": TRANSCRIPT_TEXT, "timestamp": "00:00:00", "timestampMs": 0}],
         "evidence": [{"speaker": "Judge", "text": f"Email {APPELLANT_EMAIL}", "timestamp": "00:01:00"}],
@@ -74,7 +69,7 @@ SUBMISSION = {
     },
     "notes": NOTE_TEXT,
 }
-DRAFT = {"transcript": SUBMISSION["messages"], "form_data": SUBMISSION["form_data"]}
+DRAFT = {"transcript": SUBMISSION["messages"], "form_data": {"template": {"id": TEMPLATE_ID, "values": ANSWERS}}}
 
 
 # The application, as create_app builds it ------------------------------------------------
@@ -148,7 +143,7 @@ class Services:
         )
         mocker.patch("transcribe_api.api.routes_dictation.get_settings", return_value=settings)
         mocker.patch("transcribe_api.api.routes_dictation.AsyncAzureBlobManager", side_effect=self._blob_manager)
-        mocker.patch("transcribe_api.api.routes_dictation.render_hearing_document", side_effect=self._render)
+        mocker.patch("transcribe_api.api.routes_dictation._uploaded_template_plan", side_effect=self._plan)
         mocker.patch("transcribe_api.api.routes_dictation.save_transcription", side_effect=self._save_transcription)
         mocker.patch("transcribe_api.api.routes_dictation.save_transcription_job", side_effect=self._save_job)
         mocker.patch("transcribe_api.api.routes_dictation.get_transcription_by_id", side_effect=self._get_transcription)
@@ -173,11 +168,24 @@ class Services:
         context.__aexit__ = AsyncMock(return_value=False)
         return context
 
-    def _render(self, request, output_dir, user_email, jurisdiction_id=None):
+    def _plan(self, request, jurisdiction, user_id, judge_name=""):
+        """What the judge's template makes of the submission, without a template in a database."""
+        from transcribe_api.api.routes_dictation import _DocumentPlan
+
+        return _DocumentPlan(
+            template="uploaded",
+            render_kwargs={"renderer": self._render, "jurisdiction_id": jurisdiction.id, "values": request.values},
+            form_record={"template_id": str(request.template_id), "template_name": "Decision", "values": request.values},
+            title=f"{request.values['Appellant']} v {request.values['Respondent']}",
+            download_filename="[2026-01-15] Decision.docx",
+            version="0123456789ab",
+        )
+
+    def _render(self, *, jurisdiction_id, values):
         self.rendered_in.append(jurisdiction_id)
         if not self.document_renders:
             # Exception text can quote content: it must never be exported.
-            message = f"template field missing for {request.form_data.appellant_name}"
+            message = f"template field missing for {values['Appellant']}"
             raise RuntimeError(message)
         path = MagicMock(spec=Path)
         path.__str__ = lambda _: "/tmp/hearing-document.docx"
@@ -207,7 +215,8 @@ class Services:
     def _upsert_draft(self, user_id, jurisdiction_id, transcript, form_data):
         if not self.draft_store_up:
             # A database error that quotes the row, as drivers do.
-            message = f"could not write draft: {form_data['appellantName']} {transcript['background'][0]['text']}"
+            appellant = form_data["template"]["values"]["Appellant"]
+            message = f"could not write draft: {appellant} {transcript['background'][0]['text']}"
             raise ConnectionError(message)
 
     # Speech STS and the storage HTTP client (both httpx in api.routes)
@@ -577,7 +586,7 @@ def test_successful_dictation_submission_and_download_is_one_traceable_journey(
     assert not [e for e in _named(events, *SUBMISSION_SUCCESS) if e not in submission_events]
 
     (available,) = _named(journey, "document.available")
-    assert available["document.template"] == "decision"
+    assert available["document.template"] == "uploaded"
     (transcript,) = _named(journey, "transcript.available")
     assert transcript["dictation.transcription_id"] == transcription_id
     (stopped, _) = _named(journey, "speech.session_stopped")

@@ -28,7 +28,8 @@ fields on the Hearing Details form. No code change or release is needed.
   "when there is nothing to print" text, or the box and its line go.
 - Text written here (DIAAT-411): paragraphs the admin writes, each printed always or
   only when a question has a given answer, in the admin's order, with its paragraphs,
-  lists and bold kept, as the IAC's decision adds its rule 28 paragraphs. A paragraph
+  lists and bold kept (a rule 28 paragraph, say, only when the appellant did not
+  attend). A paragraph
   can hold the judge's answers (DIAAT-412): ``{{Tag}}`` prints the answer to that
   question as its own box would, as plain text, and what BenchNotes knows:
   ``{{Judge}}``, ``{{Jurisdiction}}``, ``{{Year}}`` and ``{{Today}}`` (a question with
@@ -36,10 +37,12 @@ fields on the Hearing Details form. No code change or release is needed.
   prints nothing, and takes a comma next to it, so "{{RepName}}, Counsel" with no name
   is "Counsel".
 - Fields saved before these types are read as them (modernise): "Existing capability"
-  (Legal issues) is Choose several from the legal frameworks, and "Filled by BenchNotes"
-  is Text written here, or From a list for the legal framework text.
-- A short text can start with the signed-in judge's name (DIAAT-340), as the IAC's form
-  does for its first judge; the judge can change it. An upload proposes it for a box
+  (Legal issues) is Choose several from the jurisdiction's legal frameworks (the list
+  migration 0021 made of them), and "Filled by BenchNotes" is Text written here, or From
+  a list for the legal framework text. A jurisdiction without that list is told so when
+  the template is next saved (list_problems).
+- A short text can start with the signed-in judge's name (DIAAT-340), as the IAC's
+  decision form did for its first judge; the judge can change it. An upload proposes it for a box
   tagged for the first judge (Judge, JudgeName, Judge1...; not Judge2), and proposes a
   box named for a content list as its question, and one named for a list's part as
   printing it.
@@ -478,7 +481,8 @@ _KNOWN_BOXES = {
     "yearofpublication": "Year",
     "publicationyear": "Year",
 }
-# A box named for the legal issues chosen asks for them, from the list of legal frameworks.
+# A box named for the legal issues chosen asks for them, from the jurisdiction's legal
+# frameworks, where it has them as a list (migration 0021).
 _LEGAL_ISSUES_BOXES = ("legalissues", "legalissue")
 # A box for the first judge's name (DIAAT-438): not "Judge2" (another panel member).
 _FIRST_JUDGE = re.compile(r"(nameof)?judge(s|1|one)?(name)?")
@@ -537,8 +541,8 @@ def _list_named(key: str, lists: list[ContentList]) -> ContentList | None:
     return None
 
 
-# Other tags templates have used for a built-in part: the legal frameworks' text was
-# also tagged LegalFrameworkContent or Legal_Framework_Text.
+# Other tags templates have used for a part of the legal frameworks' list (migration
+# 0021): their text was also tagged LegalFrameworkContent or Legal_Framework_Text.
 _PART_ALIASES = {(LEGAL_FRAMEWORKS, "content"): ("legalframeworkcontent", "legalframeworktext")}
 
 

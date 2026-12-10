@@ -24,17 +24,13 @@ PII_JUDGE = "HHJ-Blackwood-DIAAT298"
 PII_NOTE = "PrivateJudicialNote-DIAAT298"
 PII_TRANSCRIPT = "AppellantStatesDIAAT298sentinel"
 
+# An uploaded template's submission: its answers carry the case's details.
+TEMPLATE_ID = "6f1d2c3b-4a5e-4f60-8a7b-9c8d7e6f5a4b"
+_ANSWERS = {"Judge": PII_JUDGE, "Appellant": PII_APPELLANT, "Respondent": PII_RESPONDENT, "Heard": "2026-01-15"}
+
 _MINIMAL_BODY = {
-    "form_data": {
-        "location": "Birmingham",
-        "hearingDate": "2026-01-15",
-        "judgeName": PII_JUDGE,
-        "appellantName": PII_APPELLANT,
-        "respondent": PII_RESPONDENT,
-        "hearingType": "substantive",
-        "appealableDecisionDate": "2025-06-01",
-        "documentType": "determination",
-    },
+    "template_id": TEMPLATE_ID,
+    "values": _ANSWERS,
     "messages": {
         "background": [
             {
@@ -92,6 +88,21 @@ def as_user(app):
     app.dependency_overrides.pop(get_current_user, None)
 
 
+def _template_plan(renderer):
+    """What the judge's template makes of the submission (routes_dictation._uploaded_template_plan),
+    without a template in a database: ``renderer`` makes the document."""
+    from transcribe_api.api.routes_dictation import _DocumentPlan
+
+    return _DocumentPlan(
+        template="uploaded",
+        render_kwargs={"renderer": renderer},
+        form_record={"template_id": TEMPLATE_ID, "template_name": "Decision", "template_revision": "r1", "values": _ANSWERS},
+        title=f"{PII_APPELLANT} v {PII_RESPONDENT}",
+        download_filename="[2026-01-15] Decision.docx",
+        version="0123456789ab",
+    )
+
+
 def _patch_submission_deps(mocker, *, direct_sdk_access: bool = False):
     """Patch the heavy dependencies of save_live_transcription_submission."""
     mocker.patch("transcribe_api.api.routes_dictation.AsyncAzureBlobManager", return_value=_make_blob_manager_mock())
@@ -99,7 +110,10 @@ def _patch_submission_deps(mocker, *, direct_sdk_access: bool = False):
     mock_doc_path = MagicMock(spec=Path)
     mock_doc_path.__str__ = lambda _: "/tmp/test-doc.docx"
     mock_doc_path.exists.return_value = False
-    mocker.patch("transcribe_api.api.routes_dictation.render_hearing_document", return_value=mock_doc_path)
+    mocker.patch(
+        "transcribe_api.api.routes_dictation._uploaded_template_plan",
+        return_value=_template_plan(lambda **_: mock_doc_path),
+    )
 
     saved_transcription = MagicMock()
     saved_transcription.id = uuid.uuid4()

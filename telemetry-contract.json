@@ -71,27 +71,6 @@
       "pattern": null,
       "type": "str"
     },
-    "content.default_only_count": {
-      "allowed_values": null,
-      "description": "Items in the bundled document content defaults that are missing from the live content.",
-      "max_length": 128,
-      "pattern": null,
-      "type": "int"
-    },
-    "content.edited_count": {
-      "allowed_values": null,
-      "description": "Items whose live document content differs from the bundled defaults.",
-      "max_length": 128,
-      "pattern": null,
-      "type": "int"
-    },
-    "content.live_only_count": {
-      "allowed_values": null,
-      "description": "Items in the live document content that are not in the defaults.",
-      "max_length": 128,
-      "pattern": null,
-      "type": "int"
-    },
     "dependency.name": {
       "allowed_values": [
         "database",
@@ -616,13 +595,6 @@
       "pattern": null,
       "type": "int"
     },
-    "settings.template_changed": {
-      "allowed_values": null,
-      "description": "Whether the live IAC template differs from the shipped one.",
-      "max_length": 128,
-      "pattern": null,
-      "type": "bool"
-    },
     "settings.wording_default_only_count": {
       "allowed_values": null,
       "description": "Wording keys in the shipped IAC settings that are missing from the live ones.",
@@ -884,16 +856,6 @@
       "browser": false,
       "class": "operational",
       "description": "An audit record could not be written to the database; the request carried on (fail-open). hmcts.error.code: audit.write_failed. Correlate on hmcts.request.id. Never carries the actor, the job or any content."
-    },
-    "content.drift_detected": {
-      "attributes": [
-        "content.edited_count",
-        "content.live_only_count",
-        "content.default_only_count"
-      ],
-      "browser": false,
-      "class": "operational",
-      "description": "At startup, the live document content (hearing types, legal frameworks, anonymity statuses) differs from the bundled defaults. The live content is kept; the item ids are in the warning log. Counts only, never the wording."
     },
     "dependency.health_changed": {
       "attributes": [
@@ -1344,12 +1306,11 @@
         "settings.wording_edited_count",
         "settings.wording_live_only_count",
         "settings.wording_default_only_count",
-        "settings.template_changed",
         "settings.features_changed_count"
       ],
       "browser": false,
       "class": "operational",
-      "description": "At startup, the live IAC jurisdiction settings (wording, template, feature flags) differ from the ones it was created with. The live settings are kept; the key names are in the warning log. Counts only, never the wording."
+      "description": "At startup, the live IAC jurisdiction settings (wording, feature flags) differ from the ones it was created with. The live settings are kept; the key names are in the warning log. Counts only, never the wording."
     },
     "speakers.sample_played": {
       "attributes": [

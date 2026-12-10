@@ -365,12 +365,21 @@ def test_the_judges_values_are_checked_against_the_fields():
 
 
 def _frameworks(titles: dict[str, str], texts: dict[str, str] | None = None) -> dict[str, cl.ContentList]:
-    """The jurisdiction's lists, with these legal frameworks in this order."""
-    rows = [
-        {"id": i, "title": title, "content": (texts or {}).get(i, ""), "rank": rank}
-        for rank, (i, title) in enumerate(titles.items())
-    ]
-    return cl.by_id(cl.content_lists({"legal_frameworks": rows}, decision_template=False))
+    """The jurisdiction's lists: its legal frameworks, in this order, as migration 0021 made
+    them a list (the list templates saved before content lists name)."""
+    frameworks = {
+        "id": cl.LEGAL_FRAMEWORKS,
+        "name": "Legal frameworks",
+        "parts": [
+            {"id": "content", "name": "Content", "tag": "LegalFramework", "kind": "long_text"},
+            {"id": "issues", "name": "Issues", "tag": "Issues", "kind": "lines"},
+        ],
+        "items": [
+            {"id": i, "title": title, "values": {"content": (texts or {}).get(i, ""), "issues": []}}
+            for i, title in titles.items()
+        ],
+    }
+    return cl.by_id(cl.content_lists({"lists": [frameworks]}))
 
 
 def _filled(fields, values, lists=None, **context):
@@ -1382,20 +1391,20 @@ def _documents_list() -> dict[str, cl.ContentList]:
         cl.add_item(content, lst["id"], cl.ItemWrite(title=title, values=values))
     old = content["lists"][0]["items"][2]
     cl.update_item(content, lst["id"], old["id"], cl.ItemWrite(title="Old", values=old["values"], retired=True))
-    return cl.by_id(cl.content_lists(content, decision_template=False))
+    return cl.by_id(cl.content_lists(content))
 
 
 DOCUMENTS = _documents_list()
 
 
 def own_part(name: str) -> str:
-    own = next(lst for lst in DOCUMENTS.values() if not lst.built_in)
+    (own,) = DOCUMENTS.values()
     return next(p.id for p in own.parts if p.name == name)
 
 
 def _documents_fields(**box):
     lists = DOCUMENTS
-    own = next(lst for lst in lists.values() if not lst.built_in)
+    (own,) = lists.values()
     question = t.TemplateField(tag="Docs", label="Documents", type="multi_select", content_list=own.id, required=False)
     printed = t.TemplateField(tag="DocsText", label="Documents text", type="from_list", question="Docs").model_copy(
         update=box

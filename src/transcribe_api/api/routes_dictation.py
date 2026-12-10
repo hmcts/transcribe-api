@@ -22,8 +22,6 @@ from sqlmodel import Session
 from starlette.responses import JSONResponse, StreamingResponse
 
 from transcribe_api import jurisdiction_templates
-from transcribe_api.api.document_content_models import DocumentContentResponse
-from transcribe_api.documents.content_loader import get_document_content, has_legal_wording
 from transcribe_api.documents.llm.langfuse_models import (
     LangfuseScoreRequest,
     LangfuseTraceRequest,
@@ -47,8 +45,6 @@ from transcribe_api.documents.minutes.types import (
     UploadUrlRequest,
     UploadUrlResponse,
 )
-from transcribe_api.documents.models import DEFAULT_JURISDICTION
-from transcribe_api.documents.template_renderer import render_hearing_document
 from transcribe_api.documents.uploaded_templates import (
     BoxContent,
     dictated_texts,
@@ -56,7 +52,7 @@ from transcribe_api.documents.uploaded_templates import (
     sections_cover,
     unknown_sections,
 )
-from transcribe_api.documents.versioning import DECISION_TEMPLATE, track_render
+from transcribe_api.documents.versioning import track_render
 from transcribe_api.domain.audit import (
     SECTIONED_TRANSCRIPT,
     TRANSCRIPT,
@@ -100,7 +96,6 @@ from transcribe_api.domain.interface_dictation import (
     upsert_live_draft,
 )
 from transcribe_api.domain.jurisdictions import (
-    TEMPLATE_IAC_DECISION,
     ActiveJurisdiction,
     owned_transcription_jurisdiction,
     record_upload_jurisdiction,
@@ -310,42 +305,6 @@ async def security_alert_test(
 async def health_check_legacy():
     """Legacy endpoint for backwards compatibility"""
     return JSONResponse(status_code=200, content={"status": "ok", "version": APP_VERSION})
-
-
-# The 404 of a template a jurisdiction does not use (not a 403: no access is refused).
-TEMPLATE_NOT_AVAILABLE = "Not available in this jurisdiction"
-
-
-def _require_decision_template(jurisdiction: ActiveJurisdiction) -> None:
-    """404 unless the jurisdiction uses the IAC decision template (DIAAT-322): its
-    form, document content and document. A jurisdiction without it dictates into the
-    general section and copies its text out (DIAAT-333)."""
-    if jurisdiction.settings.template != TEMPLATE_IAC_DECISION:
-        raise HTTPException(status_code=404, detail=TEMPLATE_NOT_AVAILABLE)
-
-
-@router.get("/document-content", response_model=DocumentContentResponse)
-async def get_document_content_route(
-    response: Response,
-    current_user: User = Depends(require_permission("document_content.read")),
-    jurisdiction: ActiveJurisdiction = Depends(get_active_jurisdiction),
-) -> DocumentContentResponse:
-    """Return editable document content for allowlisted recorder users.
-
-    It is the IAC decision template's (legal frameworks, hearing types): a jurisdiction
-    without that template never sees it (DIAAT-330). It is the active jurisdiction's
-    own legal wording (DIAAT-342); ``has_legal_wording`` is false when it has no legal
-    framework, and the form then has no legal issues step.
-    """
-    response.headers["Cache-Control"] = "no-store"
-    _require_decision_template(jurisdiction)
-    data = get_document_content(jurisdiction.id)
-    return DocumentContentResponse(
-        hearing_types=data.get("hearing_types", []),
-        legal_frameworks=data.get("legal_frameworks", []),
-        anonymity=data.get("anonymity", {}),
-        has_legal_wording=has_legal_wording(data),
-    )
 
 
 @router.get("/user/onboarding-status", response_model=OnboardingStatusResponse)
@@ -1227,48 +1186,22 @@ class SectionedMessages(BaseModel):
         return self.background + self.evidence + self.facts
 
 
-class LiveTranscriptionFormRequest(BaseModel):
-    """Form submission payload from the live transcription page."""
-
-    model_config = ConfigDict(populate_by_name=True, extra="allow")
-
-    case_id: str | None = Field(default=None, alias="caseId")
-    location: str
-    location_other: str | None = Field(default=None, alias="locationOther")
-    jurisdiction: str = Field(default=DEFAULT_JURISDICTION)
-    hearing_date: str = Field(alias="hearingDate")
-    judge_name: str = Field(alias="judgeName")
-    anonymity_order: str | None = Field(default=None, alias="anonymityOrder")
-    appellant_name: str = Field(alias="appellantName")
-    respondent: str
-    hearing_type: str = Field(alias="hearingType")
-    # Appellant representation fields
-    appellant_rep_type: str | None = Field(default=None, alias="appellantRepType")
-    appellant_rep_details: str | None = Field(default=None, alias="appellantRepDetails")
-    # Respondent representation fields
-    respondent_rep_type: str | None = Field(default=None, alias="respondentRepType")
-    respondent_rep_name: str | None = Field(default=None, alias="respondentRepName")
-    appealable_decision_date: str = Field(alias="appealableDecisionDate")
-    legal_issues: list[str] = Field(default_factory=list, alias="legalIssues")
-    document_type: str = Field(alias="documentType")
-    next_hearing_type: str | None = Field(default=None, alias="nextHearingType")
-    next_hearing_adjudicator: str | None = Field(default=None, alias="nextHearingAdjudicator")
-
-
 class LiveTranscriptionSubmissionRequest(BaseModel):
     """Request model that accepts either sectioned or flat message formats.
 
-    Either the IAC decision's ``form_data``, or (DIAAT-344) an uploaded template's
-    ``template_id`` and the judge's ``values`` for its fields, by box tag. With a
-    template, ``sections`` (DIAAT-416) is what was dictated for each of its dictation
-    sections, by box tag; without it, all of ``messages`` goes in its first one.
+    An uploaded template (DIAAT-344): its ``template_id`` and the judge's ``values`` for its
+    fields, by box tag. ``sections`` (DIAAT-416) is what was dictated for each of its
+    dictation sections, by box tag; without it, all of ``messages`` goes in its first one.
     ``template_revision`` (DIAAT-339) is the version of the template the draft started
     with, which fills the document; without it, the template as it is now.
+
+    ``form_data`` is the retired IAC decision form's, which a page from before sends: it
+    is accepted only to be refused in plain words (submission_without_template).
     """
 
     model_config = ConfigDict(extra="forbid")
 
-    form_data: LiveTranscriptionFormRequest | None = None
+    form_data: dict | None = None
     template_id: uuid.UUID | None = None
     template_revision: str | None = Field(default=None, max_length=64)
     values: dict[str, str | bool | list[str] | None] | None = Field(default=None, max_length=500)
@@ -1279,9 +1212,6 @@ class LiveTranscriptionSubmissionRequest(BaseModel):
 
     @model_validator(mode="after")
     def _one_form(self) -> "LiveTranscriptionSubmissionRequest":
-        if (self.form_data is None) == (self.template_id is None):
-            msg = "Send either form_data, or template_id with values."
-            raise ValueError(msg)
         if (self.template_id is None) != (self.values is None):
             msg = "Send template_id and values together."
             raise ValueError(msg)
@@ -1411,8 +1341,8 @@ class _RenderHandoff:
         self.abandoned = False
         self.path: Path | None = None
 
-    def render(self, renderer=None, **kwargs) -> Path:
-        path = (renderer or render_hearing_document)(**kwargs)
+    def render(self, renderer, **kwargs) -> Path:
+        path = renderer(**kwargs)
         with self.lock:
             if self.abandoned:
                 path.unlink(missing_ok=True)
@@ -1452,15 +1382,20 @@ async def save_live_transcription_submission(
 ) -> LiveTranscriptionSubmissionResponse:
     """Persist live transcription form and transcript data as JSON in the audio uploads bucket.
 
-    The document is the IAC decision (``form_data``) or, DIAAT-344, one of the
-    jurisdiction's uploaded templates filled with the judge's ``values``."""
+    The document is one of the jurisdiction's uploaded templates (DIAAT-344) filled with
+    the judge's ``values``. A submission without one comes from a page from before the
+    IAC's decision form was retired: refused (400), so the judge reloads and chooses one."""
     if request.template_id is None:
-        _require_decision_template(jurisdiction)
-        plan = None
-    else:
-        plan = await asyncio.to_thread(
-            _uploaded_template_plan, request, jurisdiction, current_user.id, current_user.name or ""
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "code": "submission_without_template",
+                "message": "This hearing form is no longer available. Reload the page and choose a template.",
+            },
         )
+    plan = await asyncio.to_thread(
+        _uploaded_template_plan, request, jurisdiction, current_user.id, current_user.name or ""
+    )
     # DIAAT-276: the submission is a journey; the transcription it creates is related
     # on the transcript.available event.
     submission_id = uuid.uuid4()
@@ -1492,8 +1427,7 @@ async def save_live_transcription_submission(
 
 @dataclass
 class _DocumentPlan:
-    """How a submission's document is made and named: the IAC decision, or (DIAAT-344)
-    an uploaded template."""
+    """How a submission's document is made and named: an uploaded template (DIAAT-344)."""
 
     template: str
     render_kwargs: dict[str, Any]
@@ -1501,7 +1435,7 @@ class _DocumentPlan:
     form_record: dict[str, Any]
     title: str
     download_filename: str
-    # An uploaded template's: its file's hash. The decision's comes from the render.
+    # Its file's hash: the version that made the document.
     version: str | None = None
 
 
@@ -1511,28 +1445,6 @@ def _filename_part(name: str) -> str:
 
 
 _HEARING_DOCUMENTS_DIR = Path(tempfile.gettempdir()) / "hearing_documents"
-
-
-def _decision_plan(
-    request: LiveTranscriptionSubmissionRequest, current_user: User, jurisdiction: ActiveJurisdiction
-) -> _DocumentPlan:
-    form = request.form_data
-    assert form is not None  # checked by the request model
-    # Format: "[{date}] {Appellant} v {Respondent}.docx"
-    return _DocumentPlan(
-        template=DECISION_TEMPLATE,
-        render_kwargs={
-            "request": request,
-            "output_dir": _HEARING_DOCUMENTS_DIR,
-            "user_email": current_user.email,
-            # DIAAT-342: the active jurisdiction's legal wording, not the form's
-            # free-text jurisdiction.
-            "jurisdiction_id": jurisdiction.id,
-        },
-        form_record=form.model_dump(by_alias=True, exclude_none=True),
-        title=f"{form.appellant_name} v {form.respondent}",
-        download_filename=f"[{form.hearing_date}] {_filename_part(form.appellant_name)} v {_filename_part(form.respondent)}.docx",
-    )
 
 
 def _render_uploaded_template(*, content: bytes, texts: dict[str, BoxContent], output_dir: Path) -> Path:
@@ -1587,7 +1499,6 @@ def _uploaded_template_plan(
             request.values or {},
             jurisdiction_id=jurisdiction.id,
             jurisdiction_name=jurisdiction.current.shown_name,
-            decision_template=jurisdiction.settings.template == TEMPLATE_IAC_DECISION,
             dictated=dictated_texts(fields, sections, transcript, request.notes),
             judge_name=judge_name,
         )
@@ -1637,9 +1548,8 @@ async def _save_live_transcription_submission(  # NOSONAR
     jurisdiction: ActiveJurisdiction,
     submission_id: uuid.UUID,
     submission_stage: StageHandle,
-    plan: _DocumentPlan | None = None,
+    plan: _DocumentPlan,
 ) -> LiveTranscriptionSubmissionResponse:
-    plan = plan or _decision_plan(request, current_user, jurisdiction)
     # DIAAT-279: on the document events; the version is added once rendering has
     # loaded the document content: the content of this render only (DIAAT-286, see
     # documents/versioning.py), also stored as the document's provenance.

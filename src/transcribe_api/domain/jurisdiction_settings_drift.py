@@ -50,7 +50,6 @@ SHIPPED_IAC_SETTINGS: dict[str, Any] = {
             "decision in another way and raise with your Support team for investigation."
         ),
     },
-    "template": "iac_decision",
     "features": {"hearing_recordings": True},
 }
 
@@ -64,17 +63,10 @@ class SettingsDrift:
     wording_default_only: list[str] = field(
         default_factory=list
     )  # shipped, missing live (blank = the web app's default)
-    template_changed: bool = False
     features_changed: list[str] = field(default_factory=list)  # flag differs, or is on one side only
 
     def __bool__(self) -> bool:
-        return bool(
-            self.wording_edited
-            or self.wording_live_only
-            or self.wording_default_only
-            or self.template_changed
-            or self.features_changed
-        )
+        return bool(self.wording_edited or self.wording_live_only or self.wording_default_only or self.features_changed)
 
 
 def _mapping(value: Any) -> dict[str, Any]:
@@ -97,7 +89,6 @@ def compare_settings(live: dict[str, Any] | None, shipped: dict[str, Any]) -> Se
         ),
         wording_live_only=sorted(live_wording.keys() - shipped_wording.keys()),
         wording_default_only=sorted(shipped_wording.keys() - live_wording.keys()),
-        template_changed=_differs(live.get("template"), shipped.get("template")),
         features_changed=sorted(
             k
             for k in live_features.keys() | shipped_features.keys()
@@ -138,7 +129,6 @@ def check_settings_drift() -> SettingsDrift | None:
             ATTR_SETTINGS_DEFAULT_ONLY_COUNT,
             ATTR_SETTINGS_FEATURES_CHANGED_COUNT,
             ATTR_SETTINGS_LIVE_ONLY_COUNT,
-            ATTR_SETTINGS_TEMPLATE_CHANGED,
             ATTR_SETTINGS_WORDING_EDITED_COUNT,
             EVENT_SETTINGS_DRIFT_DETECTED,
         )
@@ -146,7 +136,7 @@ def check_settings_drift() -> SettingsDrift | None:
         logger.warning(
             "Live %s settings differ from the shipped ones; the live settings are kept. "
             "Wording edited live (%d): %s. Wording only live (%d): %s. Wording only in the shipped settings, "
-            "not live (%d): %s. Template changed: %s. Feature flags changed (%d): %s.",
+            "not live (%d): %s. Feature flags changed (%d): %s.",
             SHIPPED_CODE,
             len(drift.wording_edited),
             ", ".join(drift.wording_edited),
@@ -154,7 +144,6 @@ def check_settings_drift() -> SettingsDrift | None:
             ", ".join(drift.wording_live_only),
             len(drift.wording_default_only),
             ", ".join(drift.wording_default_only),
-            drift.template_changed,
             len(drift.features_changed),
             ", ".join(drift.features_changed),
         )
@@ -164,7 +153,6 @@ def check_settings_drift() -> SettingsDrift | None:
                 ATTR_SETTINGS_WORDING_EDITED_COUNT: len(drift.wording_edited),
                 ATTR_SETTINGS_LIVE_ONLY_COUNT: len(drift.wording_live_only),
                 ATTR_SETTINGS_DEFAULT_ONLY_COUNT: len(drift.wording_default_only),
-                ATTR_SETTINGS_TEMPLATE_CHANGED: drift.template_changed,
                 ATTR_SETTINGS_FEATURES_CHANGED_COUNT: len(drift.features_changed),
             },
         )

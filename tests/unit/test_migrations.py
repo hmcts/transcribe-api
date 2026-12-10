@@ -103,7 +103,7 @@ def _alter_type_sql(table: str, column: str, type_sql: str) -> re.Pattern[str]:
 def test_there_is_one_history_with_one_head():
     script = ScriptDirectory.from_config(migrations.alembic_config())
     assert script.get_bases() == ["0001"]
-    assert script.get_heads() == ["0020"]
+    assert script.get_heads() == ["0021"]
 
 
 def test_baseline_creates_every_table(monkeypatch):
@@ -354,7 +354,7 @@ def test_0004_iac_settings_are_valid_and_set_every_wording_key():
 
     settings = JurisdictionSettings.model_validate(module.IAC_SETTINGS)
     assert set(settings.wording) == set(WORDING_KEYS)
-    assert settings.template == "iac_decision"
+    assert module.IAC_SETTINGS["template"] == "iac_decision"  # retired since: accepted, dropped
     assert settings.features.hearing_recordings is True
     assert module.IAC_ID == IAC_ID
 
@@ -454,6 +454,8 @@ def _revisions_after_0004() -> list[tuple[str, str]]:
 
 
 def test_no_migration_after_0004_writes_the_live_settings_or_content(monkeypatch):
+    """0021 moves the legal wording into lists, keeping every word: online only, so not in
+    the offline SQL checked here (test_migration_0021_legal_wording_as_lists.py)."""
     for previous, revision in _revisions_after_0004():
         sql = _offline_sql(monkeypatch, f"{previous}:{revision}")
         assert _forbidden_live_writes(revision, sql) == [], revision
@@ -975,7 +977,8 @@ def test_0004_and_0005_keep_every_existing_value_unchanged():
         assert all(before.values()), before  # a row in every table, or the check proves nothing
         migrate("0004")
         assert snapshot() == before
-        migrate("head")
+        # Up to 0020: 0021 reshapes document_content into lists (test_migration_0021_...).
+        migrate("0020")
         assert snapshot() == before
     finally:
         engine.dispose()
