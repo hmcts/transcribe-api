@@ -73,6 +73,8 @@ EXEMPT_ROUTES: dict[tuple[str, str], str] = {
     ("POST", "/api/access-requests"): EXEMPT_SIGNED_IN,
     ("GET", "/api/access-requests/mine"): EXEMPT_SIGNED_IN,
     ("POST", "/api/access-requests/{request_id}/withdraw"): EXEMPT_SIGNED_IN,
+    # DIAAT-461: a report of a problem, or feedback, from anyone signed in, with or without a role
+    ("POST", "/api/feedback"): EXEMPT_SIGNED_IN,
     # a signed, expiring URL (Azure Speech fetches it without our token; 404 unless the local backend is on)
 }
 # Routes that are not API routes (no dependencies at all): FastAPI's own OpenAPI document.

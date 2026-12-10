@@ -34,6 +34,12 @@ with no row has its default, which comes from configuration. The flags:
     an announcement keeps the speaker name it had if that speaker was renamed throughout.
     Default: ``TRANSCRIPT_ANNOUNCEMENTS`` (false).
 
+``feedback_reports``
+    DIAAT-461. Whether POST /api/feedback accepts a report of a problem or feedback from a signed-in
+    user, and the web app shows its links to the form. Off until the report has somewhere agreed to go
+    and its text an agreed retention: until then a report is accepted and dropped, and only its audit
+    row remains. Default: ``FEEDBACK_REPORTS`` (false).
+
 A flag is read with a short in-process cache (``CACHE_TTL_SECONDS``, 5 s): the permission check
 reads ``dictation_enabled`` on every dictation request, and that is one database read per five
 seconds per process instead of one per request. A change made through this process
@@ -71,6 +77,7 @@ ASYNC_UPLOAD_PREPARATION = "async_upload_preparation"
 LONG_RECORDINGS_ENABLED = "long_recordings_enabled"
 MULTI_DAY_HEARINGS = "multi_day_hearings"
 TRANSCRIPT_ANNOUNCEMENTS = "transcript_announcements"
+FEEDBACK_REPORTS = "feedback_reports"
 
 # Every flag, with the setting its default comes from.
 FLAG_DEFAULTS: dict[str, str] = {
@@ -79,6 +86,7 @@ FLAG_DEFAULTS: dict[str, str] = {
     LONG_RECORDINGS_ENABLED: "LONG_RECORDINGS_ENABLED",
     MULTI_DAY_HEARINGS: "MULTI_DAY_HEARINGS",
     TRANSCRIPT_ANNOUNCEMENTS: "TRANSCRIPT_ANNOUNCEMENTS",
+    FEEDBACK_REPORTS: "FEEDBACK_REPORTS",
 }
 # What each flag does, for the admin list.
 FLAG_DESCRIPTIONS: dict[str, str] = {
@@ -98,6 +106,10 @@ FLAG_DESCRIPTIONS: dict[str, str] = {
     TRANSCRIPT_ANNOUNCEMENTS: (
         "Recognise automated announcements in a hearing transcript (the message repeated while people wait "
         "for the hearing to start), so they can be shown as one line and left out of the accuracy figures."
+    ),
+    FEEDBACK_REPORTS: (
+        "Whether signed-in users can report a problem or send feedback from inside BenchNotes. "
+        "Reports are not kept or sent anywhere yet: leave this off until they are."
     ),
 }
 # The flags a flag needs on as well before it does anything (stt/recording_limits.py), so the admin
@@ -201,6 +213,11 @@ def is_multi_day_hearings_enabled() -> bool:
 def is_transcript_announcements_enabled() -> bool:
     """Whether automated announcements in a transcript are recognised (DIAAT-458)."""
     return flag_value(TRANSCRIPT_ANNOUNCEMENTS)
+
+
+def is_feedback_reports_enabled() -> bool:
+    """Whether reports of a problem or feedback are accepted (DIAAT-461)."""
+    return flag_value(FEEDBACK_REPORTS)
 
 
 @dataclass(frozen=True)

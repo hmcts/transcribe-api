@@ -242,7 +242,7 @@ for this one to do anything (empty for most; `long_recordings_enabled` requires 
 and so is every flag it requires: a flag can be on and not in effect. The PUT does not refuse such a combination. The flags are `dictation_enabled`, and, from DIAAT-408, `async_upload_preparation` and
 `long_recordings_enabled` (both off by default; defaults `ASYNC_UPLOAD_PREPARATION`, `LONG_RECORDINGS_ENABLED`; see [long-recordings.md](long-recordings.md)), and, from DIAAT-428,
 `multi_day_hearings` (off by default; `MULTI_DAY_HEARINGS`), and, from DIAAT-458, `transcript_announcements`
-(off by default; `TRANSCRIPT_ANNOUNCEMENTS`). 404 `flag_not_found`;
+(off by default; `TRANSCRIPT_ANNOUNCEMENTS`), and, from DIAAT-461, `feedback_reports` (off by default; `FEEDBACK_REPORTS`). 404 `flag_not_found`;
 a value that is not a JSON boolean is 422. Audited as `feature_flag.changed` with `flag`, `from`, `to` and `acted_as`.
 
 ```json

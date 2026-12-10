@@ -163,6 +163,7 @@ the shared routes.)
 | `POST` | `/api/access-requests` | (exempt: signed_in) | - |
 | `GET` | `/api/access-requests/mine` | (exempt: signed_in) | - |
 | `POST` | `/api/access-requests/{request_id}/withdraw` | (exempt: signed_in) | - |
+| `POST` | `/api/feedback` | (exempt: signed_in) | - |
 | `GET` | `/api/v1/health` | (exempt: public) | - |
 | `GET` | `/api/v1/version` | (exempt: public) | - |
 | `POST` | `/api/v1/uploads` | `recording.upload` | Judge |
@@ -195,7 +196,7 @@ the shared routes.)
 |---|---|---|
 | `public_endpoint` | `GET /health`, `/api/health`, `/api/healthcheck`, `/api/health/dependencies`, `/api/v1/health`, `/api/v1/version` | health and version, for probes: no authentication. `/api/health/dependencies` shows names and states only |
 | `sign_in_endpoint` | `POST /api/auth/session` | authenticates by the Entra ID token (or, locally, a dev persona) and mints the BenchNotes token |
-| `signed_in_endpoint` | `GET /api/me/permissions`, `PUT /api/me/context`, `DELETE /api/me/jurisdictions/{code}`, `GET /api/jurisdictions/public`, `GET /api/flags`, `POST /api/access-requests`, `GET /api/access-requests/mine`, `POST /api/access-requests/{request_id}/withdraw` | any signed-in user, with or without a context or a role (contract section 3): a user with no role is who asks for one |
+| `signed_in_endpoint` | `GET /api/me/permissions`, `PUT /api/me/context`, `DELETE /api/me/jurisdictions/{code}`, `GET /api/jurisdictions/public`, `GET /api/flags`, `POST /api/access-requests`, `GET /api/access-requests/mine`, `POST /api/access-requests/{request_id}/withdraw`, `POST /api/feedback` | any signed-in user, with or without a context or a role (contract section 3): a user with no role is who asks for one |
 
 `/api/openapi.json` (FastAPI's own, not an API route) is not guarded by the application; `/docs` is on only in local and dev.
 

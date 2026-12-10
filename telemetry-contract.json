@@ -43,6 +43,7 @@
         "assignment.removed",
         "audio.export",
         "feature_flag.changed",
+        "feedback.submit",
         "hearing.add_recording",
         "hearing.delete",
         "hearing.edit",
