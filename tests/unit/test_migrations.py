@@ -828,10 +828,15 @@ def test_0004_and_0005_put_existing_users_and_records_in_the_iac_and_reverse():
     from transcribe_api.domain import interface_dictation
 
     interface_dictation.engine, saved_engine = engine, interface_dictation.engine
+    # Its share of the legal wording's lock reads document_content by jurisdiction, from
+    # 0006: a pod migrates to head before it serves, so the code with it never runs on 0004.
+    saved_share = interface_dictation.share_document_content
+    interface_dictation.share_document_content = lambda *_: None
     try:
         interface_dictation.upsert_live_draft(user_id, IAC_ID, {"saved": "by the new code"}, {})
     finally:
         interface_dictation.engine = saved_engine
+        interface_dictation.share_document_content = saved_share
     with engine.connect() as connection:
         drafts = connection.execute(text("SELECT jurisdiction_id::text, transcript FROM live_transcript_draft")).all()
     assert [tuple(d) for d in drafts] == [(IAC_ID, {"saved": "by the new code"})]

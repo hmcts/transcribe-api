@@ -10,6 +10,12 @@
   "DELETE /api/admin/document-content/legal-frameworks/{item_id}": [
     "LegalTextManager"
   ],
+  "DELETE /api/admin/document-content/lists/{list_id}": [
+    "LegalTextManager"
+  ],
+  "DELETE /api/admin/document-content/lists/{list_id}/items/{item_id}": [
+    "LegalTextManager"
+  ],
   "DELETE /api/admin/jurisdictions/{code}/templates/{template_id}": [
     "JurisdictionAdministrator"
   ],
@@ -34,6 +40,9 @@
   "GET /api/admin/document-content": [
     "LegalTextManager"
   ],
+  "GET /api/admin/document-content/lists": [
+    "LegalTextManager"
+  ],
   "GET /api/admin/feature-flags": [
     "SystemAdministrator"
   ],
@@ -44,6 +53,9 @@
     "JurisdictionSuperAdministrator"
   ],
   "GET /api/admin/jurisdictions/{code}/base-templates": [
+    "JurisdictionAdministrator"
+  ],
+  "GET /api/admin/jurisdictions/{code}/content-lists": [
     "JurisdictionAdministrator"
   ],
   "GET /api/admin/jurisdictions/{code}/history": [
@@ -220,6 +232,12 @@
   "POST /api/admin/document-content/legal-frameworks": [
     "LegalTextManager"
   ],
+  "POST /api/admin/document-content/lists": [
+    "LegalTextManager"
+  ],
+  "POST /api/admin/document-content/lists/{list_id}/items": [
+    "LegalTextManager"
+  ],
   "POST /api/admin/jurisdictions/{code}/history/{number}/restore": [
     "JurisdictionSuperAdministrator"
   ],
@@ -328,6 +346,15 @@
     "LegalTextManager"
   ],
   "PUT /api/admin/document-content/legal-frameworks/{item_id}": [
+    "LegalTextManager"
+  ],
+  "PUT /api/admin/document-content/lists/{list_id}": [
+    "LegalTextManager"
+  ],
+  "PUT /api/admin/document-content/lists/{list_id}/items/{item_id}": [
+    "LegalTextManager"
+  ],
+  "PUT /api/admin/document-content/lists/{list_id}/order": [
     "LegalTextManager"
   ],
   "PUT /api/admin/feature-flags/{name}": [

@@ -10,6 +10,7 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import selectinload
 from sqlmodel import Session, select
 
+from transcribe_api.documents.content_loader import share_document_content
 from transcribe_api.documents.minutes.types import TranscriptionMetadata
 from transcribe_api.domain.exceptions import (
     JurisdictionConflictError,
@@ -713,6 +714,9 @@ def upsert_live_draft(user_id: UUID, jurisdiction_id: UUID, transcript: dict, fo
                 LiveTranscriptDraft.user_id == user_id, LiveTranscriptDraft.jurisdiction_id.is_(None)
             )
         )
+        # Not while a Legal Text Manager deletes a list item (which checks no draft chose
+        # it): saved before that check, or after the deletion is written.
+        share_document_content(session, jurisdiction_id)
         session.execute(stmt)
         session.commit()
 

@@ -309,3 +309,123 @@ def test_0006_after_rows_were_inserted_with_ids_keeps_numbering_from_2():
         assert new_id == 2
     finally:
         engine.dispose()
+
+
+# ---------------------------------------------------------------------------
+# Template saves and list changes take turns
+# ---------------------------------------------------------------------------
+
+
+def test_changes_to_a_jurisdictions_wording_take_turns_with_what_reads_its_lists(pg):
+    """A change locks the wording alone, from its checks to its write; template saves and
+    judges' drafts share it. Each in one transaction: nothing waits holding a second
+    connection."""
+    from sqlalchemy.exc import OperationalError
+    from sqlmodel import Session
+
+    et, sscs = _add_jurisdiction(pg, "ET"), _add_jurisdiction(pg, "SSCS")
+    content_loader.save_document_content(et, {"hearing_types": [], "legal_frameworks": [], "anonymity": {}})
+    content_loader.save_document_content(sscs, {"hearing_types": [], "legal_frameworks": [], "anonymity": {}})
+
+    def blocked(jurisdiction_id: UUID, take) -> bool:
+        """Whether ``take`` would have to wait now."""
+        with Session(pg) as session:
+            session.execute(text("SET LOCAL lock_timeout = '100ms'"))
+            try:
+                take(session, jurisdiction_id)
+            except OperationalError:
+                return True
+            return False
+
+    def change(session, jurisdiction_id):
+        content_loader.document_content_in(session, jurisdiction_id, lock="update")
+
+    def template_save(session, jurisdiction_id):
+        content_loader.document_content_in(session, jurisdiction_id, lock="share")
+
+    draft = content_loader.share_document_content
+
+    with Session(pg) as session:
+        wording = content_loader.document_content_in(session, et, lock="update")
+        assert wording["hearing_types"] == []
+        assert blocked(et, change)
+        assert blocked(et, template_save)
+        assert blocked(et, draft)
+        assert not blocked(sscs, change)  # another jurisdiction's
+        wording["hearing_types"] = [{"id": "cvp", "title": "Video"}]
+        content_loader.save_document_content_in(session, et, wording)  # commits: the lock ends
+        assert not blocked(et, change)
+    with Session(pg) as saving, Session(pg) as drafting:
+        template_save(saving, et)
+        draft(drafting, et)  # shares it with the template save
+        assert blocked(et, change)
+        saving.commit()
+        drafting.commit()
+    assert not blocked(et, change)
+    assert content_loader.get_document_content(et)["hearing_types"] == [{"id": "cvp", "title": "Video"}]
+
+
+def test_wording_never_saved_is_locked_all_the_same(pg):
+    """Without a row there would be nothing to lock, though the IAC has its bundled
+    wording: whoever locks it first adds the row, and the others wait for them."""
+    from sqlalchemy.exc import OperationalError
+    from sqlmodel import Session
+
+    _add_jurisdiction(pg, "ET")
+
+    def waits(take) -> bool:
+        with Session(pg) as session:
+            session.execute(text("SET LOCAL lock_timeout = '100ms'"))
+            try:
+                take(session)
+            except OperationalError:
+                return True
+            return False
+
+    def change(session):
+        content_loader.document_content_in(session, IAC_ID, lock="update")
+
+    def draft(session):
+        content_loader.share_document_content(session, IAC_ID)
+
+    assert _rows(pg) == []
+    with Session(pg) as drafting:
+        draft(drafting)  # adds the row, not yet committed
+        assert waits(change)
+        drafting.commit()
+    assert [r[1] for r in _rows(pg)] == [IAC_ID]
+    assert not waits(change)
+
+
+def test_a_settings_change_lets_rows_pointing_at_the_jurisdiction_be_added_meanwhile(pg):
+    """A settings change locks the jurisdiction, then waits for the legal wording's lock;
+    an upload or a draft holds that lock while adding a row pointing at the jurisdiction.
+    Were the jurisdiction locked against that row's key check, each would wait for the
+    other (a deadlock): it is locked only against other changes to it."""
+    from sqlalchemy.exc import OperationalError
+    from sqlmodel import Session
+
+    from transcribe_api import jurisdictions_admin
+
+    et = _add_jurisdiction(pg, "ET")
+    with Session(pg) as settings_change:
+        jurisdictions_admin._jurisdiction(settings_change, "ET", lock=True)
+        with Session(pg) as draft:
+            draft.execute(text("SET LOCAL lock_timeout = '100ms'"))
+            content_loader.share_document_content(draft, et)  # adds ET's row, pointing at it
+            draft.commit()
+        with Session(pg) as other_change, pytest.raises(OperationalError):
+            other_change.execute(text("SET LOCAL lock_timeout = '100ms'"))
+            jurisdictions_admin._jurisdiction(other_change, "ET", lock=True)
+    assert [r[1] for r in _rows(pg)] == [et]
+
+
+def test_a_change_to_wording_never_saved_adds_its_row_to_lock(pg):
+    from sqlmodel import Session
+
+    et = _add_jurisdiction(pg, "ET")
+    with Session(pg) as session:
+        wording = content_loader.document_content_in(session, et, lock="update")
+        wording["legal_frameworks"] = [{"id": "own", "title": "Own", "rank": 1, "content": "c"}]
+        content_loader.save_document_content_in(session, et, wording)
+    assert [f["id"] for f in content_loader.get_document_content(et)["legal_frameworks"]] == ["own"]

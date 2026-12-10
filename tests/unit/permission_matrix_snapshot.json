@@ -10,6 +10,12 @@
   "DELETE /api/admin/document-content/legal-frameworks/{item_id}": [
     "legal_text.manage"
   ],
+  "DELETE /api/admin/document-content/lists/{list_id}": [
+    "legal_text.manage"
+  ],
+  "DELETE /api/admin/document-content/lists/{list_id}/items/{item_id}": [
+    "legal_text.manage"
+  ],
   "DELETE /api/admin/jurisdictions/{code}/templates/{template_id}": [
     "templates.manage"
   ],
@@ -40,6 +46,9 @@
   "GET /api/admin/document-content": [
     "legal_text.manage"
   ],
+  "GET /api/admin/document-content/lists": [
+    "legal_text.manage"
+  ],
   "GET /api/admin/feature-flags": [
     "feature_flags.manage"
   ],
@@ -50,6 +59,9 @@
     "jurisdictions.manage"
   ],
   "GET /api/admin/jurisdictions/{code}/base-templates": [
+    "templates.manage"
+  ],
+  "GET /api/admin/jurisdictions/{code}/content-lists": [
     "templates.manage"
   ],
   "GET /api/admin/jurisdictions/{code}/history": [
@@ -240,6 +252,12 @@
   "POST /api/admin/document-content/legal-frameworks": [
     "legal_text.manage"
   ],
+  "POST /api/admin/document-content/lists": [
+    "legal_text.manage"
+  ],
+  "POST /api/admin/document-content/lists/{list_id}/items": [
+    "legal_text.manage"
+  ],
   "POST /api/admin/jurisdictions/{code}/history/{number}/restore": [
     "jurisdictions.manage"
   ],
@@ -339,6 +357,15 @@
     "legal_text.manage"
   ],
   "PUT /api/admin/document-content/legal-frameworks/{item_id}": [
+    "legal_text.manage"
+  ],
+  "PUT /api/admin/document-content/lists/{list_id}": [
+    "legal_text.manage"
+  ],
+  "PUT /api/admin/document-content/lists/{list_id}/items/{item_id}": [
+    "legal_text.manage"
+  ],
+  "PUT /api/admin/document-content/lists/{list_id}/order": [
     "legal_text.manage"
   ],
   "PUT /api/admin/feature-flags/{name}": [
