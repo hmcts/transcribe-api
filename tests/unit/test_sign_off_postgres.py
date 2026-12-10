@@ -86,7 +86,14 @@ def test_this_release_puts_a_jurisdiction_live_with_the_sign_off(fresh_postgres)
     assert state(fresh_postgres, "jurisdiction", et.id) == ("live", "A Lead", True)
 
 
-def test_a_template_switched_off_by_the_previous_release_needs_a_fresh_sign_off(fresh_postgres):
+def test_a_template_switched_off_by_the_previous_release_needs_a_fresh_sign_off(fresh_postgres, monkeypatch):
+    from transcribe_api.documents import content_loader
+    from transcribe_api.runtime import db_connection
+
+    # The jurisdiction's content lists, which a template's boxes are proposed from, are
+    # read from the same database.
+    monkeypatch.setattr(db_connection, "get_engine", lambda: fresh_postgres)
+    content_loader.clear_cache()
     """Its pods switch a template off by ``enabled`` alone: it becomes a draft, its
     sign-off cleared, so switching it on again there is refused. This release puts it
     live again with a new sign-off."""

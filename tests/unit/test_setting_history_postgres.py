@@ -33,7 +33,14 @@ def test_a_jurisdiction_is_kept_and_put_back(fresh_postgres):
     assert (newest["number"], newest["restored_from"], newest["content_as_now"]) == (3, 1, True)
 
 
-def test_a_template_and_its_file_are_kept_once_and_put_back(fresh_postgres):
+def test_a_template_and_its_file_are_kept_once_and_put_back(fresh_postgres, monkeypatch):
+    from transcribe_api.documents import content_loader
+    from transcribe_api.runtime import db_connection
+
+    # The jurisdiction's content lists, which a template's boxes are proposed from, are
+    # read from the same database.
+    monkeypatch.setattr(db_connection, "get_engine", lambda: fresh_postgres)
+    content_loader.clear_cache()
     first, second = make_template(JUDGMENT), make_template([*JUDGMENT, ["Signed"]])
     with Session(fresh_postgres) as session:
         jurisdictions_admin.put_jurisdiction(session, "ET", "Employment Tribunal", {})

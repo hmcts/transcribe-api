@@ -309,3 +309,34 @@ def test_0006_after_rows_were_inserted_with_ids_keeps_numbering_from_2():
         assert new_id == 2
     finally:
         engine.dispose()
+
+
+# ---------------------------------------------------------------------------
+# Template saves and list changes take turns
+# ---------------------------------------------------------------------------
+
+
+def test_template_saves_and_list_changes_of_a_jurisdiction_take_turns(pg):
+    from sqlmodel import Session
+
+    from transcribe_api import jurisdiction_templates
+
+    et, sscs = _add_jurisdiction(pg, "ET"), _add_jurisdiction(pg, "SSCS")
+    try_lock = text("SELECT pg_try_advisory_xact_lock(hashtextextended(:key, 0))")
+
+    def free(jurisdiction_id: UUID) -> bool:
+        with Session(pg) as session:
+            return session.execute(try_lock, {"key": f"jurisdiction_lists:{jurisdiction_id}"}).scalar_one()
+
+    # A list change holds off template saves until it is written; other jurisdictions'
+    # are not held.
+    with jurisdiction_templates.lists_held(et):
+        assert not free(et)
+        assert free(sscs)
+    assert free(et)
+    # A template save holds off list changes until its transaction ends.
+    with Session(pg) as session:
+        jurisdiction_templates.lock_lists_in(session, et)
+        assert not free(et)
+        session.commit()
+    assert free(et)

@@ -28,12 +28,15 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 from uuid import UUID
 
+from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import defer
 from sqlmodel import Session, select
@@ -287,6 +290,7 @@ def update_template(
     as it is."""
     row = _template(session, code, template_id, lock=True)
     _check_version(row, expected_version)
+    lock_lists_in(session, row.jurisdiction_id)
     setting_history.catch_up(session, row)
     fields = normalise_fields(fields)
     lists = lists_of(_jurisdiction(session, code))
@@ -325,6 +329,7 @@ def restore_template(
     every box linked (TemplateProblemsError)."""
     row = _template(session, code, template_id, lock=True)
     _check_version(row, expected_version)
+    lock_lists_in(session, row.jurisdiction_id)
     earlier = setting_history.version_of(session, setting_history.KIND_TEMPLATE, row.id, number)
     if earlier is None:
         msg = f"The template has no version {number}"
@@ -657,6 +662,42 @@ def uses_decision_template(jurisdiction: Jurisdiction) -> bool:
     return parse_settings(jurisdiction.settings, jurisdiction.code).template == TEMPLATE_IAC_DECISION
 
 
+# Template saves and changes to the lists they use take turns, by jurisdiction: a list
+# change checks no template needs what it takes away, and a template save checks the
+# lists have what it needs; one must not slip in between the other's check and write.
+# PostgreSQL advisory locks; other databases (the SQLite of the unit tests) go without.
+_LISTS_LOCK = "jurisdiction_lists:{}"
+_LOCK_SQL = "SELECT pg_advisory{}lock(hashtextextended(:key, 0))"
+
+
+def lock_lists_in(session: Session, jurisdiction_id: UUID) -> None:
+    """Wait for any change to the jurisdiction's lists, and hold others off until
+    ``session``'s transaction ends: for a template save, before it checks the lists."""
+    if session.get_bind().dialect.name == "postgresql":
+        session.execute(text(_LOCK_SQL.format("_xact_")), {"key": _LISTS_LOCK.format(jurisdiction_id)})
+
+
+@contextmanager
+def lists_held(jurisdiction_id: UUID) -> Iterator[None]:
+    """Hold template saves (and other list changes) of the jurisdiction off while a list
+    change is checked and written, which takes several transactions."""
+    from transcribe_api.runtime.db_connection import get_engine
+
+    engine = get_engine()
+    if engine.dialect.name != "postgresql":
+        yield
+        return
+    key = {"key": _LISTS_LOCK.format(jurisdiction_id)}
+    with engine.connect() as connection:
+        connection.execute(text(_LOCK_SQL.format("_")), key)
+        connection.commit()
+        try:
+            yield
+        finally:
+            connection.execute(text(_LOCK_SQL.format("_un")), key)
+            connection.commit()
+
+
 def jurisdiction_lists(jurisdiction_id: UUID, *, decision_template: bool) -> list[ContentList]:
     """The jurisdiction's content lists, as its Legal Text Manager keeps them now."""
     return content_lists(get_document_content(jurisdiction_id), decision_template=decision_template)
@@ -829,8 +870,19 @@ def list_usage(session: Session, jurisdiction_id: UUID) -> ListUsage:
     )
 
 
-# The decision template's form fields that choose from a built-in list.
+# The decision template's form fields that choose from a built-in list, and where its
+# items are kept in the legal wording.
 _DECISION_FORM_LISTS = {"hearingType": HEARING_TYPES, "nextHearingType": HEARING_TYPES, "legalIssues": LEGAL_FRAMEWORKS}
+_DECISION_LIST_ITEMS = {HEARING_TYPES: "hearing_types", LEGAL_FRAMEWORKS: "legal_frameworks"}
+
+
+def _decision_choices(value: Any, items: Any) -> set[str]:
+    """The ids of the items a decision form's choice names, as its document finds them:
+    by id, else by title (case and spaces aside). A choice naming none is kept as it is."""
+    entries = [i for i in items if isinstance(i, dict)] if isinstance(items, list) else []
+    ids = {str(i.get("id")) for i in entries}
+    by_title = {str(i.get("title", "")).lower().strip(): str(i.get("id")) for i in entries}
+    return {v if v in ids else by_title.get(v.lower().strip(), v) for v in _strings(value)}
 
 
 def _strings(value: Any) -> set[str]:
@@ -852,10 +904,14 @@ def items_chosen_in_drafts(session: Session, jurisdiction_id: UUID, list_id: str
     current = {row.id: fields_of(row) for row in rows}
     versions = _started_versions(session, jurisdiction_id, rows, drafts)
     chosen: set[str] = set()
+    wording: dict[str, Any] | None = None
     for form in forms:
         for key, chosen_from in _DECISION_FORM_LISTS.items():
-            if list_id in (None, chosen_from):
-                chosen |= _strings(form.get(key))
+            if list_id not in (None, chosen_from) or not _strings(form.get(key)):
+                continue
+            if wording is None:
+                wording = get_document_content(jurisdiction_id)
+            chosen |= _decision_choices(form.get(key), wording.get(_DECISION_LIST_ITEMS[chosen_from]))
     for template in drafts:
         values = template.get("values")
         if not isinstance(values, dict):

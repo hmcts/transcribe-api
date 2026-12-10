@@ -525,10 +525,15 @@ def _list_named(key: str, lists: list[ContentList]) -> ContentList | None:
     return None
 
 
+# Other tags templates have used for a built-in part: the legal frameworks' text was
+# also tagged LegalFrameworkContent or Legal_Framework_Text.
+_PART_ALIASES = {(LEGAL_FRAMEWORKS, "content"): ("legalframeworkcontent", "legalframeworktext")}
+
+
 def _part_tagged(key: str, lists: list[ContentList]) -> tuple[ContentList, Part] | None:
     for lst in lists:
         for part in lst.parts:
-            if tag_key(part.tag) == key:
+            if key == tag_key(part.tag) or key in _PART_ALIASES.get((lst.id, part.id), ()):
                 return lst, part
     return None
 

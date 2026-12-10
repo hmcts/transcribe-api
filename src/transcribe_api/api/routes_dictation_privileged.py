@@ -14,6 +14,7 @@ import logging
 import shutil
 import tempfile
 import urllib.parse
+from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -284,9 +285,23 @@ def _uses_decision_template(jurisdiction: ActiveJurisdiction) -> bool:
     return jurisdiction.settings.template == TEMPLATE_IAC_DECISION
 
 
+def _wording_change(scope: LegalWordingScope = Depends(_legal_wording_scope)) -> Iterator[LegalWordingScope]:
+    """A change to the legal wording: template saves wait until it is written, so neither
+    takes away what the other has just checked is there."""
+    with jurisdiction_templates.lists_held(scope.jurisdiction.id):
+        yield scope
+
+
+def _decision_wording_change(
+    scope: LegalWordingScope = Depends(_decision_wording_scope),
+) -> Iterator[LegalWordingScope]:
+    with jurisdiction_templates.lists_held(scope.jurisdiction.id):
+        yield scope
+
+
 _LEGAL_WORDING_READ = _legal_wording_scope
-_FRAMEWORKS_WRITE = _legal_wording_scope
-_DECISION_WORDING_WRITE = _decision_wording_scope
+_FRAMEWORKS_WRITE = _wording_change
+_DECISION_WORDING_WRITE = _decision_wording_change
 
 
 # ---------------------------------------------------------------------------

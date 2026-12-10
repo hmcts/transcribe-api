@@ -579,6 +579,14 @@ def test_boxes_named_for_a_list_and_its_part_ask_for_its_items_and_print_the_par
     assert [t.propose_field(b).type for b in boxes] == ["text", "text"]
 
 
+@pytest.mark.parametrize("tag", ["LegalFrameworkContent", "Legal_Framework_Text"])
+def test_the_legal_frameworks_text_is_found_by_its_older_tags_too(tag):
+    boxes = t.find_boxes(make_template([[Sdt("LegalIssues")], [Sdt(tag)]]))
+    lists = list(_frameworks(FRAMEWORK_TITLES).values())
+    _, framework = t.link_lists([t.propose_field(b, lists) for b in boxes])
+    assert (framework.type, framework.question, framework.part) == ("from_list", "LegalIssues", "content")
+
+
 def test_a_box_named_only_for_a_part_asks_for_the_items_itself():
     """As the IAC's HearingTitle box asks for the hearing type and prints its title."""
     (box,) = t.find_boxes(make_template([[Sdt("LegalFramework")]]))

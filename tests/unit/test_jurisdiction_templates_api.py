@@ -2094,12 +2094,23 @@ def test_a_legal_framework_the_decision_form_chose_stays(jurisdiction_db, admin_
                 user_id=judge.id,
                 jurisdiction_id=et.id,
                 transcript={},
+                # By id, or (as older decisions do) by title.
                 form_data={"hearingType": "cmr", "legalIssues": ["wages"]},
+            )
+        )
+        session.add(
+            LiveTranscriptDraft(
+                user_id=add_user(jurisdiction_db, "judge2@et.test").id,
+                jurisdiction_id=et.id,
+                transcript={},
+                form_data={"legalIssues": [" unfair DISMISSAL"]},
             )
         )
         session.commit()
     assert as_ltm().delete(f"{FRAMEWORKS}/wages").status_code == 409
-    assert as_ltm().delete(f"{FRAMEWORKS}/unfair").status_code == 204
+    assert as_ltm().delete(f"{FRAMEWORKS}/unfair").status_code == 409
+    assert as_ltm().post(FRAMEWORKS, json={"id": "other", "title": "Other", "rank": 3, "content": "Other."}).status_code == 201
+    assert as_ltm().delete(f"{FRAMEWORKS}/other").status_code == 204
 
 
 def test_a_change_saved_meanwhile_is_never_lost(jurisdiction_db, admin_app, et, monkeypatch):

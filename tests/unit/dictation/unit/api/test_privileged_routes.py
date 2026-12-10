@@ -4,6 +4,7 @@ Auth is mocked via dependency_overrides. File I/O (_read_content / _write_conten
 is mocked so tests don't touch the filesystem.
 """
 
+import contextlib
 import uuid
 from datetime import UTC, datetime
 
@@ -120,6 +121,11 @@ def mock_content(mocker):
         return_value=FrameworksNeeded(templates=[], drafts=[]),
     )
     mocker.patch("transcribe_api.api.routes_dictation_privileged._items_chosen", return_value=set())
+    # No database to take turns with template saves in.
+    mocker.patch(
+        "transcribe_api.api.routes_dictation_privileged.jurisdiction_templates.lists_held",
+        return_value=contextlib.nullcontext(),
+    )
     return data
 
 
