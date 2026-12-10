@@ -215,7 +215,8 @@ async def send_feedback(
     idea may bring a screen recording. 404 for a hearing the sender cannot read, 409 (``context_changed``)
     for one named from a tab still showing another context, 422 for anything else the body may not hold."""
     response.headers["Cache-Control"] = "no-store"
-    with SpooledTemporaryFile(max_size=_RECORDING_IN_MEMORY_BYTES) as recording:
+    recording = await asyncio.to_thread(SpooledTemporaryFile, max_size=_RECORDING_IN_MEMORY_BYTES)
+    with recording:
         sent, recorded = await _report_in(request, recording)
         hearing = None
         if sent.hearing is not None:

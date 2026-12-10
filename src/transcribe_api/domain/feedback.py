@@ -307,6 +307,8 @@ def audit_detail(report: FeedbackReport) -> dict[str, object]:
         detail["impact"] = report.impact.value
     if report.recording is not None:
         detail["recording"] = True
+        detail["duration_seconds"] = report.recording.duration_seconds
+        detail["with_voice"] = report.recording.with_voice
     if report.hearing is not None:
         detail["hearing_id"] = str(report.hearing.hearing_id)
         if report.hearing.day_id is not None:

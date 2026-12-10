@@ -750,7 +750,30 @@ def test_a_recording_follows_the_report_and_is_handed_on_with_it(
     assert recorded == data
     assert sent.recording == feedback.RecordingIn(mime_type=mime_type, duration_seconds=48.2, with_voice=True)
     (row,) = world.audit("feedback.submit")
-    assert row.detail == {"kind": "problem", "recording": True, "failed_calls": 1}
+    assert row.detail == {
+        "kind": "problem",
+        "recording": True,
+        "duration_seconds": 48.2,
+        "with_voice": True,
+        "failed_calls": 1,
+    }
+
+
+def test_a_recording_too_big_to_keep_in_memory_is_handed_on_whole_from_disk(world, cast, switched_on, monkeypatch):
+    monkeypatch.setattr(routes_feedback, "_RECORDING_IN_MEMORY_BYTES", 16)
+    handed_on: list[tuple[bool, bytes]] = []
+
+    def keep(report, recording):
+        handed_on.append((recording._rolled, recording.read()))
+        return feedback.HandedOn()
+
+    monkeypatch.setattr(feedback, "hand_on", keep)
+    data = WEBM + bytes(range(256)) * 4
+
+    response = as_judge(cast.judge, with_recording(report(recording=recording()), data))
+
+    assert response.status_code == 201, response.text
+    assert handed_on == [(True, data)]
 
 
 @pytest.mark.parametrize("kind", ["problem", "idea"])
