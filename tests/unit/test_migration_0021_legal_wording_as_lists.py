@@ -154,3 +154,30 @@ def test_the_downgrade_puts_the_wording_back_where_the_previous_release_reads_it
     assert iac["anonymity"]["statuses"][0]["content"] == "[DELETE]"
     assert iac["lists"] == []
     assert [lst["id"] for lst in content["et"]["lists"]] == ["docs"]
+
+
+def _add_part(connection, *, text_in_it: str) -> None:
+    """As a Legal Text Manager can after the upgrade: a part of their own on Legal frameworks."""
+    content = _content(connection)["iac"]
+    frameworks = next(lst for lst in content["lists"] if lst["id"] == "legal_frameworks")
+    frameworks["parts"].append({"id": "notes", "name": "Notes", "tag": "Notes", "kind": "long_text"})
+    frameworks["items"][0]["values"]["notes"] = text_in_it
+    connection.execute(text("UPDATE document_content SET content = :c WHERE id = 1"), {"c": json.dumps(content)})
+
+
+def test_the_downgrade_refuses_to_drop_wording_in_a_part_added_since(connection):
+    _run(connection, "upgrade")
+    _add_part(connection, text_in_it="Only here.")
+    before = _content(connection)
+
+    with pytest.raises(RuntimeError, match=r"row 1: .*Legal frameworks: Notes\. Move it"):
+        _run(connection, "downgrade")
+    assert _content(connection) == before  # nothing written
+
+
+def test_the_downgrade_goes_ahead_over_a_part_added_since_left_empty(connection):
+    _run(connection, "upgrade")
+    _add_part(connection, text_in_it="  ")
+
+    _run(connection, "downgrade")
+    assert [f["id"] for f in _content(connection)["iac"]["legal_frameworks"]] == ["a", "b"]

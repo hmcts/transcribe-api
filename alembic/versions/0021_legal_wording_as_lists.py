@@ -14,7 +14,12 @@ wording into its ``lists``, with the parts the decision read, so nothing typed i
 Each becomes the jurisdiction's own list: renamed, changed or deleted as any other. The three
 keys are removed. Content only, no schema change: pods of the previous release read the
 jurisdiction's lists as before, and find no legal wording kept apart. The downgrade puts the
-three lists back where that release reads them.
+three lists back where that release reads them, and refuses to (naming what) where a list has
+wording that release has no place for: a part added since, with text in it.
+
+The table is locked against changes while its rows are rewritten (as 0011 and 0013 do: retried
+until free), so a pod of the previous release saving wording meanwhile waits rather than being
+overwritten. Plain reads go on.
 
 It reads each row to rewrite it, so it runs against a database only: offline (``--sql``) it
 writes nothing, as there is no schema to change. The service migrates online at startup.
@@ -27,6 +32,8 @@ Create Date: 2026-12-10
 from __future__ import annotations
 
 import json
+import logging
+import time
 from typing import Any
 
 import sqlalchemy as sa
@@ -38,6 +45,15 @@ revision = "0021"
 down_revision = "0020"
 branch_labels = None
 depends_on = None
+
+logger = logging.getLogger("alembic.runtime.migration")
+
+# EXCLUSIVE: no writes and no row locks (a wording change takes FOR UPDATE, a template save
+# FOR SHARE) while the rows are rewritten; plain reads go on. Taken only once those finish.
+LOCK = "LOCK TABLE document_content IN EXCLUSIVE MODE"
+LOCK_TIMEOUT = "500ms"
+LOCK_ATTEMPTS = 120
+LOCK_NOT_AVAILABLE = "55P03"
 
 LEGAL_FRAMEWORKS = "legal_frameworks"
 HEARING_TYPES = "hearing_types"
@@ -123,10 +139,45 @@ def as_lists(content: dict[str, Any], *, decision_template: bool) -> dict[str, A
     return moved
 
 
+class LossyDowngradeError(RuntimeError):
+    """The previous release has no place for some of the wording: refused, not dropped."""
+
+
+def _not_kept(raw: dict[str, Any], list_id: str) -> list[str]:
+    """The parts of the list, added since, that the previous release would drop with text in them."""
+    kept = {part_id for part_id, _, _, _ in LISTS[list_id][1]}
+    names = {part.get("id"): part.get("name") or part.get("id") for part in raw.get("parts") or []}
+    return [
+        str(names[part_id])
+        for part_id in names
+        if part_id not in kept
+        and any(_has_text((item.get("values") or {}).get(part_id)) for item in raw.get("items") or [])
+    ]
+
+
+def _has_text(value: Any) -> bool:
+    if isinstance(value, list):
+        return any(str(line).strip() for line in value)
+    return bool(str(value or "").strip())
+
+
 def kept_apart(content: dict[str, Any]) -> dict[str, Any]:
-    """``content`` as the previous release keeps it: the three lists back as its legal wording."""
+    """``content`` as the previous release keeps it: the three lists back as its legal wording.
+
+    Raises LossyDowngradeError where one of them has wording in a part added since."""
     lists = [raw for raw in content.get("lists") or [] if isinstance(raw, dict)]
     by_id = {raw.get("id"): raw for raw in lists}
+    lost = [
+        f"{by_id[list_id].get('name') or list_id}: {', '.join(parts)}"
+        for list_id in KEPT_APART
+        if list_id in by_id and (parts := _not_kept(by_id[list_id], list_id))
+    ]
+    if lost:
+        raise LossyDowngradeError(
+            "The previous release has no place for the wording in these parts, added since: "
+            + "; ".join(lost)
+            + ". Move it into the list's original parts, or remove it, before downgrading."
+        )
 
     def rows(list_id: str) -> list[dict[str, Any]]:
         raw = by_id.get(list_id) or {}
@@ -155,10 +206,30 @@ def _json(value: Any) -> dict[str, Any]:
     return value if isinstance(value, dict) else {}
 
 
+def _lock(bind) -> None:
+    """Take LOCK, retrying in a savepoint until it is free (0013's ``_lock``)."""
+    bind.execute(sa.text(f"SET LOCAL lock_timeout = '{LOCK_TIMEOUT}'"))
+    for attempt in range(1, LOCK_ATTEMPTS + 1):
+        savepoint = bind.begin_nested()
+        try:
+            bind.execute(sa.text(LOCK))
+        except sa.exc.OperationalError as exc:
+            savepoint.rollback()
+            if getattr(exc.orig, "pgcode", None) != LOCK_NOT_AVAILABLE or attempt == LOCK_ATTEMPTS:
+                raise
+            logger.info("0021: document_content busy, trying again (attempt %d)", attempt)
+            time.sleep(0.25)
+        else:
+            savepoint.commit()
+            return
+
+
 def _each_row(change) -> None:
     if op.get_context().as_sql:
         return  # offline: the rows are only there online (see the module's docstring)
     bind = op.get_bind()
+    if bind.dialect.name == "postgresql":
+        _lock(bind)
     rows = bind.execute(
         sa.text(
             "SELECT d.id, d.content, j.settings FROM document_content d"
@@ -168,7 +239,10 @@ def _each_row(change) -> None:
     cast = "CAST(:content AS jsonb)" if bind.dialect.name == "postgresql" else ":content"
     for row_id, content, settings in rows:
         decision_template = _json(settings).get("template") == "iac_decision"
-        changed = change(_json(content), decision_template=decision_template)
+        try:
+            changed = change(_json(content), decision_template=decision_template)
+        except LossyDowngradeError as exc:
+            raise LossyDowngradeError(f"document_content row {row_id}: {exc}") from exc
         bind.execute(
             sa.text(f"UPDATE document_content SET content = {cast} WHERE id = :id"),
             {"content": json.dumps(changed), "id": row_id},

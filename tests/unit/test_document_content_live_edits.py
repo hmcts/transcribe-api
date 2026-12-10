@@ -237,6 +237,55 @@ def test_migrations_move_wording_kept_apart_into_lists_keeping_every_word(engine
 
 
 @needs_postgres
+def test_0021_waits_for_a_wording_change_under_way_and_keeps_it(engine):
+    """During a rolling deployment, a pod of the previous release may be changing the wording
+    as 0021 runs: 0021 waits for it, then moves what it saved, not what was there before."""
+    import threading
+
+    from sqlalchemy import text
+
+    from alembic import command
+
+    def upgrade(revision: str) -> None:
+        with engine.begin() as connection:
+            config = migrations.alembic_config()
+            config.attributes["connection"] = connection
+            command.upgrade(config, revision)
+
+    upgrade("0020")
+    framework = {"id": "a", "title": "First", "rank": 1, "content": "One.", "issues": []}
+    _insert_edited_row(engine, {"legal_frameworks": [framework]})
+
+    errors: list[BaseException] = []
+
+    def migrate() -> None:
+        try:
+            upgrade("0021")
+        except BaseException as exc:  # reported below
+            errors.append(exc)
+
+    with engine.connect() as pod:
+        change = pod.begin()  # the previous release's wording change: the row locked FOR UPDATE
+        pod.execute(text("SELECT content FROM document_content WHERE id = 1 FOR UPDATE"))
+        migration = threading.Thread(target=migrate)
+        migration.start()
+        migration.join(timeout=2)
+        assert migration.is_alive()  # waiting for the change
+        added = {"id": "c", "title": "Added meanwhile", "rank": 2, "content": "Three.", "issues": []}
+        pod.execute(
+            text("UPDATE document_content SET content = CAST(:c AS jsonb) WHERE id = 1"),
+            {"c": json.dumps({"legal_frameworks": [framework, added]})},
+        )
+        change.commit()
+    migration.join(timeout=30)
+
+    assert errors == []
+    [(_, content, _)] = _stored_rows(engine)
+    [frameworks] = [lst for lst in content["lists"] if lst["id"] == "legal_frameworks"]
+    assert [item["id"] for item in frameworks["items"]] == ["a", "c"]
+
+
+@needs_postgres
 def test_startup_keeps_an_edited_row(engine, monkeypatch):
     """The real startup path: migrate, check the settings, serve a request that reads the content."""
     migrations.run_migrations(engine)
