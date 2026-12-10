@@ -589,6 +589,30 @@ def document_year() -> int:
     return datetime.now(UTC).year
 
 
+def test_a_box_set_same_as_another_prints_its_answer_and_is_not_asked(as_admin, as_et_judge, stored):
+    """A value the Word template has under two tags (Party1, and Party1Again further down):
+    the admin sets the second Same as the first; the judge answers once, and both print it."""
+    data = make_template([*JUDGMENT, ["Signed for ", Sdt("Party1Again")]])
+    template = upload(as_admin, data=data, name="Same as.docx").json()
+    body = complete(template)
+    body["fields"] = [
+        {**f, "type": "same_as", "same_as": "Party1", "required": False} if f["tag"] == "Party1Again" else f
+        for f in body["fields"]
+    ]
+    saved = as_admin.put(f"/api/admin/jurisdictions/ET/templates/{template['id']}", json=body)
+    assert saved.status_code == 200, saved.text
+    assert {f["tag"]: f.get("same_as") for f in saved.json()["fields"]}["Party1Again"] == "Party1"
+
+    (available,) = as_et_judge.get("/api/jurisdictions/templates").json()
+    assert "Party1Again" not in {f["tag"] for f in available["fields"]}
+
+    response = as_et_judge.post("/api/live-transcription/submission", json=_submission(template["id"], VALUES))
+    assert response.status_code == 200, response.text
+    text = document_text(stored[response.json()["document_blob_path"]])
+    assert "A Smith (Claimant)" in text
+    assert text[-1] == "Signed for A Smith"
+
+
 def test_values_that_do_not_fit_the_template_are_refused(as_admin, as_et_judge, stored):
     template = _enabled_template(as_admin)
     response = as_et_judge.post(

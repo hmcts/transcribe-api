@@ -61,6 +61,7 @@ hyperlinks, whether a relationship or a field that fetches content (INCLUDEPICTU
 
 from __future__ import annotations
 
+import copy
 import io
 import re
 import zipfile
@@ -320,6 +321,9 @@ FieldType = Literal[
     "written",
     "from_list",
     "dictated",
+    # Same as another box: prints what that box prints, wherever else the template needs
+    # it under another tag (a name appearing in several places).
+    "same_as",
     # Before content lists: read, and saved as the types above (modernise).
     "legal_issues",
     "benchnotes",
@@ -329,7 +333,7 @@ FIELD_TYPES: tuple[str, ...] = FieldType.__args__  # type: ignore[attr-defined]
 # template, or the items of one of the jurisdiction's content lists.
 LIST_TYPES = ("dropdown", "multi_select")
 # Not asked of the judge: BenchNotes fills them.
-NOT_ASKED = ("written", "from_list", "dictated", "benchnotes")
+NOT_ASKED = ("written", "from_list", "dictated", "same_as", "benchnotes")
 BenchNotesSource = Literal["jurisdiction", "year", "legal_framework", "answer_text"]
 # The questions text can depend on (DIAAT-411): those with set answers.
 ANSWER_TYPES = ("dropdown", "multi_select", "yes_no")
@@ -400,6 +404,8 @@ class TemplateField(BaseModel):
     # in its own question only. What a legal framework box from before content lists
     # printed: the frameworks chosen in each of the template's Legal issues questions.
     every_question: bool = False
+    # A Same as another box box: the tag of the box whose printed content it repeats.
+    same_as: str | None = Field(default=None, max_length=200)
 
     def stored(self) -> dict[str, Any]:
         """As kept with the template: the settings added since the first release only when
@@ -415,6 +421,7 @@ class TemplateField(BaseModel):
             "print_as",
             "heading",
             "text_before",
+            "same_as",
         )
         unset = {name for name in optional if getattr(self, name) is None}
         unset |= {name for name in ("hide_label", "every_question") if not getattr(self, name)}
@@ -616,6 +623,8 @@ def field_problems(boxes: list[Box], fields: list[TemplateField]) -> list[str]:
                 problems.append(f"Choose the question whose answers “{f.label}” prints: one that chooses from a list.")
         if f.type == "written":
             problems.extend(_rule_problems(f, fields))
+        if f.type == "same_as":
+            problems.extend(_same_as_problems(f, by_tag))
     dictated = [f.label for f in fields if f.type == "dictated"]
     if not dictated:
         problems.append("Link at least one box to the dictated text.")
@@ -697,10 +706,27 @@ def normalise_fields(fields: list[TemplateField]) -> list[TemplateField]:
                     "print_as": f.print_as if choice or f.type == "from_list" else None,
                     "heading": f.heading if printing else None,
                     "text_before": ((f.text_before or "").strip() or None) if choice or printing else None,
+                    "same_as": f.same_as if f.type == "same_as" else None,
                 }
             )
         )
     return normalised
+
+
+def _same_as_problems(f: TemplateField, by_tag: dict[str, TemplateField]) -> list[str]:
+    """What stops a Same as another box box being saved: it must repeat another box of the
+    template, one that prints something of its own (not another Same as box)."""
+    if not f.same_as:
+        return [f"Choose the box whose content “{f.label}” prints."]
+    source = by_tag.get(f.same_as)
+    if f.same_as == f.tag:
+        return [f"“{f.label}” cannot print the same as itself: choose another box."]
+    if source is None:
+        return [f"“{f.label}” prints the same as {f.same_as}, which is not a box of this template: choose another."]
+    if source.type == "same_as":
+        copied = f"“{f.label}” prints the same as “{source.label}”, which is itself a copy"
+        return [f"{copied}: choose the box “{source.label}” prints the same as."]
+    return []
 
 
 def _rule_problems(f: TemplateField, fields: list[TemplateField]) -> list[str]:
@@ -852,10 +878,15 @@ def box_text(fields: list[TemplateField], values: dict[str, Value], context: Fil
             content = _list_print(f, f, values.get(f.tag), context)
         elif f.type == "long_text":
             content = _long_text_paragraphs(values.get(f.tag))
+        elif f.type == "same_as":
+            continue  # below, once the box it repeats has its content
         else:
             content = _printed_answer(f, values.get(f.tag), context)
         if content and (not isinstance(content, str) or content.strip()):
             texts[f.tag] = content
+    for f in fields:
+        if f.type == "same_as" and f.same_as in texts:
+            texts[f.tag] = copy.deepcopy(texts[f.same_as])
     return texts
 
 
