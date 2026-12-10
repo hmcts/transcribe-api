@@ -28,12 +28,15 @@ import argparse
 import json
 import sys
 from datetime import UTC, datetime
-from typing import NamedTuple
+from typing import TYPE_CHECKING, NamedTuple
 from uuid import UUID
 
 from sqlalchemy import func
 from sqlalchemy.exc import IntegrityError
 from sqlmodel import Session, select
+
+if TYPE_CHECKING:
+    from sqlmodel.sql.expression import SelectOfScalar
 
 from transcribe_api import setting_history
 from transcribe_api.domain.auth.permissions import ROLE_JURISDICTION_ADMIN as ASSIGNED_ADMIN
@@ -139,13 +142,22 @@ def _optional_text(value: str | None) -> str | None:
     return value or None
 
 
+def _locked(query: SelectOfScalar[Jurisdiction]) -> SelectOfScalar[Jurisdiction]:
+    """A jurisdiction read to change, locked until the commit against other changes to
+    it, but not against rows added that point at it (FOR NO KEY UPDATE: its key never
+    changes). A template uploaded or a draft saved meanwhile, which can hold the legal
+    wording's lock that a change to its settings waits for, is not then held up by the
+    change in turn (a deadlock)."""
+    return query.with_for_update(key_share=True).execution_options(populate_existing=True)
+
+
 def _jurisdiction(session: Session, code: str, *, lock: bool = False) -> Jurisdiction:
-    """``lock``: locked until the commit, and read afresh once the lock is held, not
-    taken from what this session read before (which may predate a change)."""
+    """``lock``: locked until the commit (_locked), and read afresh once the lock is
+    held, not taken from what this session read before (which may predate a change)."""
     code = code.strip().upper()
     query = select(Jurisdiction).where(Jurisdiction.code == code)
     if lock:
-        query = query.with_for_update().execution_options(populate_existing=True)
+        query = _locked(query)
     row = session.exec(query).first()
     if row is None:
         msg = f"No jurisdiction {code}"
@@ -209,12 +221,7 @@ def put_jurisdiction(
         msg = f"Invalid settings: {exc}"
         raise AdminError(msg) from None
     # Locked until the commit, so two saves of the same version cannot both pass.
-    row = session.exec(
-        select(Jurisdiction)
-        .where(Jurisdiction.code == code)
-        .with_for_update()
-        .execution_options(populate_existing=True)
-    ).first()
+    row = session.exec(_locked(select(Jurisdiction).where(Jurisdiction.code == code))).first()
     created = row is None
     if expected_version is not None and (version(row) if row is not None else "") != expected_version:
         msg = (

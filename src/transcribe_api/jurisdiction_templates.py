@@ -674,10 +674,13 @@ def lists_of(jurisdiction: Jurisdiction) -> list[ContentList]:
 def lists_in(session: Session, jurisdiction: Jurisdiction, *, lock: WordingLock | None = "share") -> list[ContentList]:
     """The jurisdiction's content lists, read in ``session``'s transaction: for a template
     save, which checks or proposes its fields from them, shared until it commits, so no
-    list change takes away what it found (content_loader.document_content_in)."""
-    return content_lists(
-        document_content_in(session, jurisdiction.id, lock=lock), decision_template=uses_decision_template(jurisdiction)
-    )
+    list change takes away what it found (content_loader.document_content_in). Which
+    lists it has follows its settings as they are once locked: switching the decision
+    template off (and its lists with it) waits for the lock, so may have just ended."""
+    wording = document_content_in(session, jurisdiction.id, lock=lock)
+    if lock is not None:
+        session.refresh(jurisdiction, ["settings"])
+    return content_lists(wording, decision_template=uses_decision_template(jurisdiction))
 
 
 def _requires_from(fields: list[TemplateField], list_id: str) -> list[TemplateField]:

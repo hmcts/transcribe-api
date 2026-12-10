@@ -587,6 +587,27 @@ def test_the_legal_frameworks_text_is_found_by_its_older_tags_too(tag):
     assert (framework.type, framework.question, framework.part) == ("from_list", "LegalIssues", "content")
 
 
+def test_a_word_dropdown_named_for_a_list_asks_for_its_items():
+    hearings = cl.ContentList(
+        id="hearings", name="Hearing types", parts=(cl.Part("text", "Hearing text", "HearingText", "long_text"),), items=()
+    )
+    boxes = t.find_boxes(
+        make_template(
+            [
+                [Sdt("HearingType", kind="dropdown", options=["Video", "In person"])],
+                [Sdt("HearingText")],
+                [Sdt("Outcome", kind="dropdown", options=["Allowed", "Dismissed"])],
+            ]
+        )
+    )
+    question, printed, outcome = t.link_lists([t.propose_field(b, [hearings]) for b in boxes])
+    # One question, on the list: the box printing its wording prints what was chosen there.
+    assert (question.type, question.content_list, question.options) == ("dropdown", "hearings", [])
+    assert (printed.type, printed.question, printed.part) == ("from_list", "HearingType", "text")
+    # A dropdown named for no list keeps the options typed into it.
+    assert (outcome.type, outcome.content_list, outcome.options) == ("dropdown", None, ["Allowed", "Dismissed"])
+
+
 def test_a_box_named_only_for_a_part_asks_for_the_items_itself():
     """As the IAC's HearingTitle box asks for the hearing type and prints its title."""
     (box,) = t.find_boxes(make_template([[Sdt("LegalFramework")]]))

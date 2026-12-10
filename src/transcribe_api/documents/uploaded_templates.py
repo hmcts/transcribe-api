@@ -479,8 +479,9 @@ _FIRST_JUDGE = re.compile(r"(nameof)?judge(s|1|one)?(name)?")
 def propose_field(box: Box, lists: list[ContentList] | None = None) -> TemplateField:
     """A box's starting field: its title as the label, a type from what Word says it is
     (or its tag), its options; a box for the judge's name starts with the signed-in
-    judge's; one named for a content list asks for its items, and one named for a part
-    of a list prints it (link_lists). The admin changes any of it."""
+    judge's; one named for a content list asks for its items (a Word dropdown too, its
+    own options kept only when no list matches), and a text box named for a part of a
+    list prints it (link_lists). The admin changes any of it."""
     kind = _proposed_type(box)
     key = tag_key(box.key)
     base = {"tag": box.key, "label": box.label[:200]}
@@ -503,6 +504,9 @@ def propose_field(box: Box, lists: list[ContentList] | None = None) -> TemplateF
                 # The list it prints from, until it is linked to its question (link_lists).
                 content_list=lst.id,
             )
+    if kind in ("text", "dropdown"):
+        # A Word dropdown named for a list asks for its items too, not the options typed
+        # into it: a box printing their wording then prints what the judge chose there.
         found = _list_named(key, lists or [])
         if found is not None:
             several = found.id == LEGAL_FRAMEWORKS

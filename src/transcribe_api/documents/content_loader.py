@@ -263,37 +263,48 @@ def _default_content(jurisdiction_id: UUID) -> dict[str, Any]:
     return _load_from_file() if jurisdiction_id == IAC_JURISDICTION_ID else _new_jurisdiction_default()
 
 
-def document_content_in(session: Session, jurisdiction_id: UUID, *, lock: WordingLock | None = None) -> dict[str, Any]:
-    """A copy of a jurisdiction's legal wording, read in ``session``'s transaction.
-
-    ``lock="share"``: nobody changes it until the transaction ends, though others may
-    share it. ``lock="update"``: nobody else changes or shares it until then; its row is
-    added first if it has none, so there is one to lock (and to write with
-    save_document_content_in)."""
+def _locked_row(session: Session, jurisdiction_id: UUID, lock: WordingLock, *, wording: bool) -> Any:
+    """The jurisdiction's row (or its id alone, without ``wording``), locked as ``lock``
+    says, added first if it has none: without a row there is nothing to lock, though the
+    IAC has its bundled wording to take away. Added once only, by whoever finds none."""
     from sqlmodel import select
 
     from transcribe_api.domain.models_dictation import DocumentContent
 
-    if lock == "update":
+    query = (
+        select(DocumentContent if wording else DocumentContent.id)
+        .where(DocumentContent.jurisdiction_id == jurisdiction_id)
+        .with_for_update(read=lock == "share")
+        .execution_options(populate_existing=True)
+    )
+    row = session.exec(query).first()
+    if row is None:
         _insert_if_absent(session, jurisdiction_id, _default_content(jurisdiction_id), datetime.now(UTC))
-    query = select(DocumentContent).where(DocumentContent.jurisdiction_id == jurisdiction_id)
+        row = session.exec(query).one()
+    return row
+
+
+def document_content_in(session: Session, jurisdiction_id: UUID, *, lock: WordingLock | None = None) -> dict[str, Any]:
+    """A copy of a jurisdiction's legal wording, read in ``session``'s transaction.
+
+    ``lock="share"``: nobody changes it until the transaction ends, though others may
+    share it. ``lock="update"``: nobody else changes or shares it until then (and it can
+    be written with save_document_content_in). Locked, a jurisdiction without a row of its
+    own gets one, with the wording it had: there is then always a row to lock."""
+    from sqlmodel import select
+
+    from transcribe_api.domain.models_dictation import DocumentContent
+
     if lock is not None:
-        query = query.with_for_update(read=lock == "share")
-    row = session.exec(query.execution_options(populate_existing=True)).first()
+        return copy.deepcopy(_locked_row(session, jurisdiction_id, lock, wording=True).content)
+    row = session.exec(select(DocumentContent).where(DocumentContent.jurisdiction_id == jurisdiction_id)).first()
     return copy.deepcopy(row.content) if row is not None else _default_content(jurisdiction_id)
 
 
 def share_document_content(session: Session, jurisdiction_id: UUID) -> None:
     """document_content_in's ``lock="share"`` without reading the wording: for a judge's
-    draft, which records items chosen from the lists but does not read them. Nothing to
-    lock without a row, and nothing then for a change to take away."""
-    from sqlmodel import select
-
-    from transcribe_api.domain.models_dictation import DocumentContent
-
-    session.exec(
-        select(DocumentContent.id).where(DocumentContent.jurisdiction_id == jurisdiction_id).with_for_update(read=True)
-    ).first()
+    draft, which records items chosen from the lists but does not read them."""
+    _locked_row(session, jurisdiction_id, "share", wording=False)
 
 
 def save_document_content_in(session: Session, jurisdiction_id: UUID, content: dict[str, Any]) -> None:

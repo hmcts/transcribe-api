@@ -2112,6 +2112,22 @@ def test_a_legal_framework_the_decision_form_chose_stays(jurisdiction_db, admin_
     assert as_ltm().delete(f"{FRAMEWORKS}/other").status_code == 204
 
 
+def test_a_template_save_checks_the_lists_its_jurisdiction_has_once_locked(jurisdiction_db):
+    """The decision template switched off while a save waited for the lock: its hearing
+    types and anonymity lists are gone by the time the save checks against them."""
+    from transcribe_api import jurisdiction_templates
+    from transcribe_api.domain.models_dictation import Jurisdiction
+
+    add_jurisdiction(jurisdiction_db, "DT", settings={"template": "iac_decision"})
+    with Session(jurisdiction_db) as saving:
+        dt = saving.exec(select(Jurisdiction).where(Jurisdiction.code == "DT")).one()
+        with Session(jurisdiction_db) as switching:
+            switching.get(Jurisdiction, dt.id).settings = {}
+            switching.commit()
+        listed = [lst.id for lst in jurisdiction_templates.lists_in(saving, dt)]
+    assert listed == ["legal_frameworks"]
+
+
 def test_the_decision_template_stays_while_templates_use_its_lists(jurisdiction_db):
     """Its hearing types and anonymity text go with it: a template asking for a hearing
     type could no longer be answered."""

@@ -365,6 +365,61 @@ def test_changes_to_a_jurisdictions_wording_take_turns_with_what_reads_its_lists
     assert content_loader.get_document_content(et)["hearing_types"] == [{"id": "cvp", "title": "Video"}]
 
 
+def test_wording_never_saved_is_locked_all_the_same(pg):
+    """Without a row there would be nothing to lock, though the IAC has its bundled
+    wording: whoever locks it first adds the row, and the others wait for them."""
+    from sqlalchemy.exc import OperationalError
+    from sqlmodel import Session
+
+    _add_jurisdiction(pg, "ET")
+
+    def waits(take) -> bool:
+        with Session(pg) as session:
+            session.execute(text("SET LOCAL lock_timeout = '100ms'"))
+            try:
+                take(session)
+            except OperationalError:
+                return True
+            return False
+
+    def change(session):
+        content_loader.document_content_in(session, IAC_ID, lock="update")
+
+    def draft(session):
+        content_loader.share_document_content(session, IAC_ID)
+
+    assert _rows(pg) == []
+    with Session(pg) as drafting:
+        draft(drafting)  # adds the row, not yet committed
+        assert waits(change)
+        drafting.commit()
+    assert [r[1] for r in _rows(pg)] == [IAC_ID]
+    assert not waits(change)
+
+
+def test_a_settings_change_lets_rows_pointing_at_the_jurisdiction_be_added_meanwhile(pg):
+    """A settings change locks the jurisdiction, then waits for the legal wording's lock;
+    an upload or a draft holds that lock while adding a row pointing at the jurisdiction.
+    Were the jurisdiction locked against that row's key check, each would wait for the
+    other (a deadlock): it is locked only against other changes to it."""
+    from sqlalchemy.exc import OperationalError
+    from sqlmodel import Session
+
+    from transcribe_api import jurisdictions_admin
+
+    et = _add_jurisdiction(pg, "ET")
+    with Session(pg) as settings_change:
+        jurisdictions_admin._jurisdiction(settings_change, "ET", lock=True)
+        with Session(pg) as draft:
+            draft.execute(text("SET LOCAL lock_timeout = '100ms'"))
+            content_loader.share_document_content(draft, et)  # adds ET's row, pointing at it
+            draft.commit()
+        with Session(pg) as other_change, pytest.raises(OperationalError):
+            other_change.execute(text("SET LOCAL lock_timeout = '100ms'"))
+            jurisdictions_admin._jurisdiction(other_change, "ET", lock=True)
+    assert [r[1] for r in _rows(pg)] == [et]
+
+
 def test_a_change_to_wording_never_saved_adds_its_row_to_lock(pg):
     from sqlmodel import Session
 
