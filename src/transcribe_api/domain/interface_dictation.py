@@ -11,6 +11,7 @@ from sqlalchemy.orm import selectinload
 from sqlmodel import Session, select
 
 from transcribe_api.documents.minutes.types import TranscriptionMetadata
+from transcribe_api.domain.content_list_locks import DRAFT_WAIT_SECONDS, share_lists
 from transcribe_api.domain.exceptions import (
     JurisdictionConflictError,
     OwnershipConflictError,
@@ -713,6 +714,10 @@ def upsert_live_draft(user_id: UUID, jurisdiction_id: UUID, transcript: dict, fo
                 LiveTranscriptDraft.user_id == user_id, LiveTranscriptDraft.jurisdiction_id.is_(None)
             )
         )
+        # Not while a Legal Text Manager deletes a list item: the deletion checks no
+        # draft chose it, so this one is saved before that check or after the deletion.
+        if not share_lists(session, jurisdiction_id, wait_seconds=DRAFT_WAIT_SECONDS):
+            logger.warning("Saved a draft without waiting longer for a content list change")
         session.execute(stmt)
         session.commit()
 

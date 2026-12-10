@@ -123,7 +123,7 @@ def mock_content(mocker):
     mocker.patch("transcribe_api.api.routes_dictation_privileged._items_chosen", return_value=set())
     # No database to take turns with template saves in.
     mocker.patch(
-        "transcribe_api.api.routes_dictation_privileged.jurisdiction_templates.lists_held",
+        "transcribe_api.domain.content_list_locks.lists_held",
         return_value=contextlib.nullcontext(),
     )
     return data

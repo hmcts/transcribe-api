@@ -53,6 +53,7 @@ from transcribe_api.documents.content_loader import (
     save_document_content_if_unchanged,
 )
 from transcribe_api.documents.uploaded_templates import MAX_TEMPLATE_BYTES, TemplateField
+from transcribe_api.domain import content_list_locks
 from transcribe_api.domain.audit import record_audit
 from transcribe_api.domain.auth import context as auth_context
 from transcribe_api.domain.auth.authorisation import (
@@ -288,14 +289,14 @@ def _uses_decision_template(jurisdiction: ActiveJurisdiction) -> bool:
 def _wording_change(scope: LegalWordingScope = Depends(_legal_wording_scope)) -> Iterator[LegalWordingScope]:
     """A change to the legal wording: template saves wait until it is written, so neither
     takes away what the other has just checked is there."""
-    with jurisdiction_templates.lists_held(scope.jurisdiction.id):
+    with content_list_locks.lists_held(scope.jurisdiction.id):
         yield scope
 
 
 def _decision_wording_change(
     scope: LegalWordingScope = Depends(_decision_wording_scope),
 ) -> Iterator[LegalWordingScope]:
-    with jurisdiction_templates.lists_held(scope.jurisdiction.id):
+    with content_list_locks.lists_held(scope.jurisdiction.id):
         yield scope
 
 

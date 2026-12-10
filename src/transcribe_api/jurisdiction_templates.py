@@ -28,15 +28,12 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Iterator
-from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import defer
 from sqlmodel import Session, select
@@ -74,6 +71,7 @@ from transcribe_api.documents.uploaded_templates import (
     propose_field,
 )
 from transcribe_api.domain.auth.permissions import ROLE_JURISDICTION_ADMIN
+from transcribe_api.domain.content_list_locks import share_lists
 from transcribe_api.domain.jurisdiction_stages import STAGE_DRAFT, STAGE_LIVE, STAGE_TEST, STAGES, sees_template
 from transcribe_api.domain.jurisdictions import TEMPLATE_IAC_DECISION, parse_settings
 from transcribe_api.domain.models_dictation import (
@@ -200,6 +198,7 @@ def add_template(
     jurisdiction = _jurisdiction(session, code)
     boxes = _read_file(data)
     unique = _unique_name(session, jurisdiction.id, _default_name(file_name))
+    share_lists(session, jurisdiction.id)  # the lists its boxes are proposed from stay
     lists = lists_of(jurisdiction)
     row = JurisdictionTemplate(
         jurisdiction_id=jurisdiction.id,
@@ -290,7 +289,7 @@ def update_template(
     as it is."""
     row = _template(session, code, template_id, lock=True)
     _check_version(row, expected_version)
-    lock_lists_in(session, row.jurisdiction_id)
+    share_lists(session, row.jurisdiction_id)
     setting_history.catch_up(session, row)
     fields = normalise_fields(fields)
     lists = lists_of(_jurisdiction(session, code))
@@ -329,7 +328,7 @@ def restore_template(
     every box linked (TemplateProblemsError)."""
     row = _template(session, code, template_id, lock=True)
     _check_version(row, expected_version)
-    lock_lists_in(session, row.jurisdiction_id)
+    share_lists(session, row.jurisdiction_id)
     earlier = setting_history.version_of(session, setting_history.KIND_TEMPLATE, row.id, number)
     if earlier is None:
         msg = f"The template has no version {number}"
@@ -410,6 +409,7 @@ def add_from_base(session: Session, code: str, base_id: UUID, *, saved_by: UUID 
     if problems:
         raise TemplateProblemsError(problems, action="copied")
     unique = _unique_name(session, jurisdiction.id, base.name)
+    share_lists(session, jurisdiction.id)  # the lists its fields are given stay
     row = JurisdictionTemplate(
         jurisdiction_id=jurisdiction.id,
         name=unique,
@@ -660,42 +660,6 @@ def uses_decision_template(jurisdiction: Jurisdiction) -> bool:
     """Whether the jurisdiction uses the IAC's decision template: only then are its
     hearing types and anonymity text its own (content_lists)."""
     return parse_settings(jurisdiction.settings, jurisdiction.code).template == TEMPLATE_IAC_DECISION
-
-
-# Template saves and changes to the lists they use take turns, by jurisdiction: a list
-# change checks no template needs what it takes away, and a template save checks the
-# lists have what it needs; one must not slip in between the other's check and write.
-# PostgreSQL advisory locks; other databases (the SQLite of the unit tests) go without.
-_LISTS_LOCK = "jurisdiction_lists:{}"
-_LOCK_SQL = "SELECT pg_advisory{}lock(hashtextextended(:key, 0))"
-
-
-def lock_lists_in(session: Session, jurisdiction_id: UUID) -> None:
-    """Wait for any change to the jurisdiction's lists, and hold others off until
-    ``session``'s transaction ends: for a template save, before it checks the lists."""
-    if session.get_bind().dialect.name == "postgresql":
-        session.execute(text(_LOCK_SQL.format("_xact_")), {"key": _LISTS_LOCK.format(jurisdiction_id)})
-
-
-@contextmanager
-def lists_held(jurisdiction_id: UUID) -> Iterator[None]:
-    """Hold template saves (and other list changes) of the jurisdiction off while a list
-    change is checked and written, which takes several transactions."""
-    from transcribe_api.runtime.db_connection import get_engine
-
-    engine = get_engine()
-    if engine.dialect.name != "postgresql":
-        yield
-        return
-    key = {"key": _LISTS_LOCK.format(jurisdiction_id)}
-    with engine.connect() as connection:
-        connection.execute(text(_LOCK_SQL.format("_")), key)
-        connection.commit()
-        try:
-            yield
-        finally:
-            connection.execute(text(_LOCK_SQL.format("_un")), key)
-            connection.commit()
 
 
 def jurisdiction_lists(jurisdiction_id: UUID, *, decision_template: bool) -> list[ContentList]:

@@ -136,6 +136,21 @@ def test_a_retired_item_is_no_longer_offered_but_can_still_be_printed():
     assert own.item(gone["id"]).retired
 
 
+def test_what_a_change_to_an_item_leaves_out_stays_as_saved():
+    content: dict = {}
+    lst = cl.add_list(content, _hearing_list())
+    _, text, _ = (p["id"] for p in lst["parts"])
+    item = cl.add_item(content, lst["id"], cl.ItemWrite(title="Video", values={text: "By video."}))
+    # Retired by its title alone: its wording stays, for the decisions that print it.
+    retired = cl.update_item(content, lst["id"], item["id"], cl.ItemWrite(title="Video", retired=True))
+    assert (retired["values"], retired["retired"]) == ({text: "By video."}, True)
+    renamed = cl.update_item(content, lst["id"], item["id"], cl.ItemWrite(title="Video (CVP)"))
+    assert (renamed["values"], renamed["retired"]) == ({text: "By video."}, True)
+    # Values sent, even none, are what it holds.
+    cleared = cl.update_item(content, lst["id"], item["id"], cl.ItemWrite(title="Video", values={}, retired=False))
+    assert (cleared["values"], cleared["retired"]) == ({}, False)
+
+
 def test_items_are_ordered_only_as_a_whole():
     content: dict = {}
     lst = cl.add_list(content, _hearing_list())

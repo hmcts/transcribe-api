@@ -428,7 +428,15 @@ def update_item(content: dict[str, Any], list_id: str, item_id: str, written: It
     items = raw.get("items") or []
     for index, item in enumerate(items):
         if item.get("id") == item_id:
-            items[index] = _item_record(raw, written, item_id)
+            # What the change leaves out stays as saved: retiring an item by its title
+            # and ``retired`` alone keeps its wording, which decisions still print.
+            kept: dict[str, Any] = {}
+            if "values" not in written.model_fields_set:
+                parts = {p["id"] for p in raw.get("parts") or []}
+                kept["values"] = {k: v for k, v in (item.get("values") or {}).items() if k in parts}
+            if "retired" not in written.model_fields_set:
+                kept["retired"] = bool(item.get("retired"))
+            items[index] = _item_record(raw, written.model_copy(update=kept), item_id)
             return items[index]
     msg = "No such item in this list."
     raise ListNotFoundError(msg)

@@ -316,27 +316,36 @@ def test_0006_after_rows_were_inserted_with_ids_keeps_numbering_from_2():
 # ---------------------------------------------------------------------------
 
 
-def test_template_saves_and_list_changes_of_a_jurisdiction_take_turns(pg):
+def test_template_saves_drafts_and_list_changes_of_a_jurisdiction_take_turns(pg, monkeypatch):
     from sqlmodel import Session
 
-    from transcribe_api import jurisdiction_templates
+    from transcribe_api.domain import content_list_locks as locks
 
     et, sscs = _add_jurisdiction(pg, "ET"), _add_jurisdiction(pg, "SSCS")
-    try_lock = text("SELECT pg_try_advisory_xact_lock(hashtextextended(:key, 0))")
+    try_alone = text("SELECT pg_try_advisory_xact_lock(hashtextextended(:key, 0))")
 
     def free(jurisdiction_id: UUID) -> bool:
+        """Whether a list change could start now."""
         with Session(pg) as session:
-            return session.execute(try_lock, {"key": f"jurisdiction_lists:{jurisdiction_id}"}).scalar_one()
+            return session.execute(try_alone, {"key": f"jurisdiction_lists:{jurisdiction_id}"}).scalar_one()
 
-    # A list change holds off template saves until it is written; other jurisdictions'
-    # are not held.
-    with jurisdiction_templates.lists_held(et):
+    # A list change holds off template saves and drafts until it is written; other
+    # jurisdictions' are not held.
+    with locks.lists_held(et):
         assert not free(et)
         assert free(sscs)
+        with Session(pg) as session:
+            # A draft waits only so long, then is saved anyway.
+            monkeypatch.setattr(locks, "_RETRY_SECONDS", 0.01)
+            assert locks.share_lists(session, et, wait_seconds=0.05) is False
+            assert locks.share_lists(session, sscs, wait_seconds=0.05) is True
     assert free(et)
-    # A template save holds off list changes until its transaction ends.
-    with Session(pg) as session:
-        jurisdiction_templates.lock_lists_in(session, et)
+    # Template saves and drafts share it: they hold off list changes, not each other,
+    # until their transaction ends.
+    with Session(pg) as template_save, Session(pg) as draft:
+        locks.share_lists(template_save, et)
+        assert locks.share_lists(draft, et, wait_seconds=0) is True
         assert not free(et)
-        session.commit()
+        template_save.commit()
+        draft.commit()
     assert free(et)
