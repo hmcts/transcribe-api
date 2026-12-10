@@ -180,6 +180,13 @@ reference is exactly that for one of its recordings, and that name is a recorder
 `GET /hearings/{id}`, `GET /jobs` and `GET /jobs/{id}` show the case number in the name instead, digits and a year
 (19xx or 20xx) written `1234567/2024`; nothing stored changes.
 
+Idempotency keys (DIAAT-460): `POST /jobs` takes an `idempotency_key` of 1 to 256 characters with no NUL character (422
+otherwise), and answers a second submit with the same key from the same user with the job the first made.
+`GET /jobs?idempotency_key=<key>` lists only the caller's job with that key, as transcribe-web asks when an upload's
+answer never reached the browser; a job whose key was released when it failed is not found. Every job (`GET /jobs`,
+`GET /jobs/{id}`) and every day of `GET /hearings/{id}` carries its `idempotency_key`, null if it has none, so a client
+can tell the filter was applied: an API from before DIAAT-460 ignores it and lists every job.
+
 ## Database migrations
 
 One Alembic history in `alembic/`. Its first revision, `0001_baseline`, replaced

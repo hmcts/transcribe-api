@@ -761,6 +761,13 @@ class TestGetJobAudioClosesBlobClients:
         assert fake_blob_storage.all_closed
 
 
+_KEYS_NO_JOB_CAN_HAVE = [
+    pytest.param("", id="empty"),
+    pytest.param("k" * 257, id="too long"),
+    pytest.param("upload\x00reference", id="with a NUL"),
+]
+
+
 class TestSubmitJob:
     def test_returns_201_on_success(self, client, as_current_user, mocker):
         job = _make_job()
@@ -808,16 +815,33 @@ class TestSubmitJob:
         )
         assert response.status_code in (401, 422)
 
-    def test_refuses_an_idempotency_key_with_a_nul_character(self, client, as_current_user, mocker):
-        """Postgres cannot store one: refused as 422, not failed as 500 at the insert."""
+    def test_takes_an_idempotency_key_as_long_as_a_job_can_have(self, client, as_current_user, mocker):
+        mocker.patch("transcribe_api.api.routes_recording.get_job_by_idempotency_key_for_user", return_value=None)
+        submit = mocker.patch(
+            "transcribe_api.api.routes_recording.submit_and_queue_batch_job", return_value=_make_job()
+        )
+
+        response = client.post(
+            "/api/v1/jobs",
+            json={"audio_url": "https://storage.example.com/audio.wav", "idempotency_key": "k" * 256},
+        )
+
+        assert response.status_code == 201
+        assert submit.call_args.kwargs["idempotency_key"] == "k" * 256
+
+    @pytest.mark.parametrize("key", _KEYS_NO_JOB_CAN_HAVE)
+    def test_refuses_an_idempotency_key_no_job_can_have(self, client, as_current_user, mocker, key):
+        """As GET /jobs does, so no job has a key that cannot find it; and Postgres cannot store a NUL (a 500 at the
+        insert)."""
         submit = mocker.patch("transcribe_api.api.routes_recording.submit_and_queue_batch_job")
 
         response = client.post(
             "/api/v1/jobs",
-            json={"audio_url": "https://storage.example.com/audio.wav", "idempotency_key": "upload\u0000reference"},
+            json={"audio_url": "https://storage.example.com/audio.wav", "idempotency_key": key},
         )
 
         assert response.status_code == 422
+        assert [error["loc"] for error in response.json()["detail"]] == [["body", "idempotency_key"]]
         submit.assert_not_called()
 
     @pytest.mark.parametrize(
@@ -3089,14 +3113,25 @@ class TestListJobs:
         assert response.status_code == 200
         assert mock.call_args.kwargs["idempotency_key"] == "k" * 256
 
-    @pytest.mark.parametrize("key", ["", "k" * 257, "upload\x00reference"], ids=["empty", "too long", "with a NUL"])
+    @pytest.mark.parametrize("key", _KEYS_NO_JOB_CAN_HAVE)
     def test_refuses_an_idempotency_key_no_job_can_have(self, client, as_current_user, mocker, key):
         mock = mocker.patch("transcribe_api.api.routes_recording.list_jobs_paginated", return_value=([], 0))
 
         response = client.get("/api/v1/jobs", params={"idempotency_key": key})
 
         assert response.status_code == 422
+        assert [error["loc"] for error in response.json()["detail"]] == [["query", "idempotency_key"]]
         mock.assert_not_called()
+
+    def test_lists_each_job_with_its_idempotency_key(self, client, as_current_user, mocker):
+        """DIAAT-460: an API that ignored the filter would list a job with another key, or none."""
+        job = _make_job()
+        job.idempotency_key = str(uuid.uuid4())
+        mocker.patch("transcribe_api.api.routes_recording.list_jobs_paginated", return_value=([job], 1))
+
+        response = client.get("/api/v1/jobs", params={"idempotency_key": job.idempotency_key})
+
+        assert [listed["idempotency_key"] for listed in response.json()["jobs"]] == [job.idempotency_key]
 
     def test_returns_empty_list_when_no_jobs(self, client, as_current_user, mocker):
         mocker.patch(

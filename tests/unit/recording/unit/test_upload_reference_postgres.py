@@ -104,7 +104,8 @@ def test_a_retry_with_the_same_reference_makes_one_job_which_the_reference_finds
 
     assert retried == first != another_upload
     found = client.get("/api/v1/jobs", params={"idempotency_key": reference}).json()
-    assert (found["total"], [job["job_id"] for job in found["jobs"]]) == (1, [first])
+    listed = [(job["job_id"], job["idempotency_key"]) for job in found["jobs"]]
+    assert (found["total"], listed) == (1, [(first, reference)])
     with Session(engine) as session:
         assert len(session.exec(select(SpeechBatchJob)).all()) == 2
 

@@ -34,7 +34,7 @@ from fastapi import (
 from fastapi.exceptions import RequestValidationError
 from hmcts_otel import Journey, StageHandle, journey, record_event, stage
 from hmcts_otel import conventions as c
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, StringConstraints, field_validator
 from slowapi import Limiter
 from slowapi.util import get_remote_address
 from sqlalchemy.exc import IntegrityError, OperationalError
@@ -165,6 +165,11 @@ _LOCALE_RE = re.compile(r"^[a-z]{2}-[A-Z]{2}$")
 _RANGE_RE = re.compile(r"^bytes=(\d*)-(\d*)$")
 _METADATA_MAX_BYTES = 4096
 _IDEMPOTENCY_KEY_MAX_CHARACTERS = 256
+# What POST /jobs and GET /jobs both take, so a job can be found by any key it was given (DIAAT-460).
+# Postgres cannot store a NUL.
+IdempotencyKey = Annotated[
+    str, StringConstraints(min_length=1, max_length=_IDEMPOTENCY_KEY_MAX_CHARACTERS, pattern=r"^[^\x00]+$")
+]
 # DIAAT-408: the backstop on the size of what is uploaded is the MAX_UPLOAD_BYTES setting (1 GiB
 # by default), not the limit on how long a recording may be (stt/recording_limits.py, checked
 # once the upload is probed or decoded). transcribe-web's app/api/upload/route.ts reads the
@@ -315,7 +320,7 @@ class SubmitJobRequest(BaseModel):
     blob_name: str | None = None
     locale: str = "en-GB"
     enable_diarization: bool = True
-    idempotency_key: str | None = None
+    idempotency_key: IdempotencyKey | None = None
     # Total duration of the source audio, in seconds — supplied by the caller
     # (the frontend reads it client-side from the file before upload) since
     # Azure only reports it back once the batch job has already succeeded,
@@ -357,15 +362,6 @@ class SubmitJobRequest(BaseModel):
             raise ValueError(
                 f"metadata must not exceed {_METADATA_MAX_BYTES} bytes when serialised"
             )
-        return v
-
-    @field_validator("idempotency_key")
-    @classmethod
-    def validate_idempotency_key(cls, v: str | None) -> str | None:
-        if v is not None and len(v) > _IDEMPOTENCY_KEY_MAX_CHARACTERS:
-            raise ValueError(f"idempotency_key must not exceed {_IDEMPOTENCY_KEY_MAX_CHARACTERS} characters")
-        if v is not None and "\x00" in v:
-            raise ValueError("idempotency_key must not contain a NUL character")
         return v
 
 
@@ -495,6 +491,8 @@ class JobSummaryResponse(BaseModel):
     # DIAAT-459: null unless the file is named as HMCTS's recorders name one; UTC, and the file index from 0.
     recording_started_at: str | None = None
     recording_file_index: int | None = None
+    # DIAAT-460: lets a client that listed by its key see that the filter was applied.
+    idempotency_key: str | None = None
 
 
 class JobResponse(JobSummaryResponse):
@@ -800,6 +798,7 @@ def _to_summary(job: SpeechBatchJob, *, parts: dict[UUID, PartCounts] | None = N
         hearing_id=hearing_of(job),
         hearing_date=day_date(job),
         progress=_progress(job, parts),
+        idempotency_key=job.idempotency_key,
         **_name_fields(job),
     )
 
@@ -1486,11 +1485,8 @@ async def list_jobs(
     status: str | None = Query(default=None, description="Filter by job status"),
     limit: int = Query(default=20, ge=1, le=100),
     offset: int = Query(default=0, ge=0),
-    idempotency_key: str | None = Query(
+    idempotency_key: IdempotencyKey | None = Query(
         default=None,
-        min_length=1,
-        max_length=_IDEMPOTENCY_KEY_MAX_CHARACTERS,
-        pattern=r"^[^\x00]+$",
         description=(
             "Only the job submitted with this idempotency key. A job not stored yet, or one whose key was"
             " released when it failed, is not found: submit it again with the same key."
