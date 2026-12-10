@@ -31,7 +31,7 @@ import logging
 from contextvars import ContextVar
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 from uuid import UUID
 
 from transcribe_api.documents.lib.markdown_to_blocks import markdown_to_blocks, markdown_to_plain_text
@@ -41,6 +41,8 @@ logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
+
+    from sqlmodel import Session
 
     from transcribe_api.documents.lib.models import ContentBlock
 
@@ -245,67 +247,69 @@ def save_document_content(jurisdiction_id: UUID, content: dict[str, Any]) -> Non
     clear_cache(jurisdiction_id)
 
 
-def read_document_content_versioned(jurisdiction_id: UUID) -> tuple[dict[str, Any], datetime | None]:
-    """A copy of a jurisdiction's legal wording to change, and when its row was last
-    saved (None before its first save), for save_document_content_if_unchanged."""
-    from sqlmodel import Session, select
+# Who reads a jurisdiction's wording to check something against its lists, and who
+# changes the wording (or what its lists depend on), take turns on its row, in their own
+# transaction: a change locks it alone ("update"), from its checks to its write; a
+# template save or a judge's draft shares it ("share"), so they never wait for each
+# other, only for a change. Each does all of it on its one session, so nobody holding
+# the lock ever needs another connection to finish. PostgreSQL row locks; SQLite (the
+# unit tests' database) takes none.
+WordingLock = Literal["share", "update"]
+
+
+def _default_content(jurisdiction_id: UUID) -> dict[str, Any]:
+    """What a jurisdiction without a row of its own has: the IAC its bundled wording,
+    another none yet."""
+    return _load_from_file() if jurisdiction_id == IAC_JURISDICTION_ID else _new_jurisdiction_default()
+
+
+def document_content_in(session: Session, jurisdiction_id: UUID, *, lock: WordingLock | None = None) -> dict[str, Any]:
+    """A copy of a jurisdiction's legal wording, read in ``session``'s transaction.
+
+    ``lock="share"``: nobody changes it until the transaction ends, though others may
+    share it. ``lock="update"``: nobody else changes or shares it until then; its row is
+    added first if it has none, so there is one to lock (and to write with
+    save_document_content_in)."""
+    from sqlmodel import select
 
     from transcribe_api.domain.models_dictation import DocumentContent
-    from transcribe_api.runtime.db_connection import get_engine
 
-    def saved_at() -> datetime | None:
-        with Session(get_engine()) as session:
-            return session.exec(
-                select(DocumentContent.updated_at).where(DocumentContent.jurisdiction_id == jurisdiction_id)
-            ).first()
-
-    # When first, then what: a save in between gives newer wording with the older time,
-    # which the save then refuses, never older wording with the newer time.
-    when = saved_at()
-    content = get_document_content(jurisdiction_id)
-    if when is None and (seeded := saved_at()) is not None:
-        # The IAC's first read stores its bundled wording.
-        when, content = seeded, get_document_content(jurisdiction_id)
-    return copy.deepcopy(content), when
+    if lock == "update":
+        _insert_if_absent(session, jurisdiction_id, _default_content(jurisdiction_id), datetime.now(UTC))
+    query = select(DocumentContent).where(DocumentContent.jurisdiction_id == jurisdiction_id)
+    if lock is not None:
+        query = query.with_for_update(read=lock == "share")
+    row = session.exec(query.execution_options(populate_existing=True)).first()
+    return copy.deepcopy(row.content) if row is not None else _default_content(jurisdiction_id)
 
 
-def _same_instant(a: datetime, b: datetime) -> bool:
-    # SQLite (the unit tests') gives back naive UTC; PostgreSQL, aware.
-    return a.replace(tzinfo=a.tzinfo or UTC) == b.replace(tzinfo=b.tzinfo or UTC)
+def share_document_content(session: Session, jurisdiction_id: UUID) -> None:
+    """document_content_in's ``lock="share"`` without reading the wording: for a judge's
+    draft, which records items chosen from the lists but does not read them. Nothing to
+    lock without a row, and nothing then for a change to take away."""
+    from sqlmodel import select
+
+    from transcribe_api.domain.models_dictation import DocumentContent
+
+    session.exec(
+        select(DocumentContent.id).where(DocumentContent.jurisdiction_id == jurisdiction_id).with_for_update(read=True)
+    ).first()
 
 
-def save_document_content_if_unchanged(
-    jurisdiction_id: UUID, content: dict[str, Any], saved_at: datetime | None
-) -> bool:
-    """Replace a jurisdiction's legal wording only if nobody has saved it since
-    ``saved_at`` (as read_document_content_versioned gave it): False, and nothing
-    written, when someone has, so two changes at once never lose one."""
+def save_document_content_in(session: Session, jurisdiction_id: UUID, content: dict[str, Any]) -> None:
+    """Replace the wording read with ``lock="update"`` in ``session``, and commit (which
+    ends the lock)."""
     from sqlalchemy import update
-    from sqlmodel import Session, select
 
     from transcribe_api.domain.models_dictation import DocumentContent
-    from transcribe_api.runtime.db_connection import get_engine
 
-    now = datetime.now(UTC)
-    with Session(get_engine()) as session:
-        if saved_at is None:
-            _insert_if_absent(session, jurisdiction_id, content, now)
-            session.commit()
-            stored = session.exec(
-                select(DocumentContent.updated_at).where(DocumentContent.jurisdiction_id == jurisdiction_id)
-            ).first()
-            written = stored is not None and _same_instant(stored, now)
-        else:
-            result = session.execute(
-                update(DocumentContent)
-                .where(DocumentContent.jurisdiction_id == jurisdiction_id)
-                .where(DocumentContent.updated_at == saved_at)
-                .values(content=content, updated_at=now)
-            )
-            session.commit()
-            written = result.rowcount == 1
+    session.execute(
+        update(DocumentContent)
+        .where(DocumentContent.jurisdiction_id == jurisdiction_id)
+        .values(content=content, updated_at=datetime.now(UTC))
+    )
+    session.commit()
     clear_cache(jurisdiction_id)
-    return written
 
 
 def get_document_content(jurisdiction_id: UUID | None = None) -> dict[str, Any]:

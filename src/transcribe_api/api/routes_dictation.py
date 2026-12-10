@@ -2105,7 +2105,8 @@ async def upsert_live_draft_route(
     jurisdiction: ActiveJurisdiction = Depends(get_active_jurisdiction),
 ) -> None:
     """Create or overwrite the current user's in-progress draft in this jurisdiction."""
-    upsert_live_draft(current_user.id, jurisdiction.id, payload.transcript, payload.form_data)
+    # Off the event loop: the save waits while a Legal Text Manager's list change is written.
+    await asyncio.to_thread(upsert_live_draft, current_user.id, jurisdiction.id, payload.transcript, payload.form_data)
 
 
 @router.delete("/live-draft", status_code=204)

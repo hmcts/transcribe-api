@@ -41,6 +41,7 @@ from transcribe_api.domain.jurisdictions import (
     STAGE_DRAFT,
     STAGE_LIVE,
     STAGES,
+    TEMPLATE_IAC_DECISION,
     WORDING_KEYS,
     JurisdictionSettings,
     parse_settings,
@@ -59,6 +60,10 @@ class NotFoundError(AdminError):
 
 class ConflictError(AdminError):
     """Changed by someone else meanwhile: load it again and retry."""
+
+
+class InUseError(AdminError):
+    """What the change would take away is still used."""
 
 
 class NotReadyError(AdminError):
@@ -221,6 +226,7 @@ def put_jurisdiction(
     if created:
         row = Jurisdiction(code=code, name=name, settings=validated, enabled=True, stage=STAGE_DRAFT)
     else:
+        _keep_decision_lists(session, row, validated.get("template"))
         setting_history.catch_up(session, row)
     if stage is not None and stage != STAGE_DRAFT and row.stage == STAGE_DRAFT:
         admins = 0 if created else _admin_count(session, row.id)
@@ -324,6 +330,7 @@ def restore_jurisdiction(
     except ValueError as exc:
         msg = f"Version {number} cannot be put back: {exc}"
         raise AdminError(msg) from None
+    _keep_decision_lists(session, row, validated.template)
     setting_history.catch_up(session, row)
     row.name = snapshot.get("name") or row.name
     row.display_name = snapshot.get("display_name")
@@ -335,6 +342,31 @@ def restore_jurisdiction(
     session.commit()
     session.refresh(row)
     return row
+
+
+def _keep_decision_lists(session: Session, row: Jurisdiction, template: str | None) -> None:
+    """Refuse (InUseError) to stop using the decision template while a template of the
+    jurisdiction, or a version its unfinished decisions started with, uses the hearing
+    types or anonymity lists that go with it: its judges could no longer answer it.
+    Checked under the legal wording's lock, so no template save comes between."""
+    if parse_settings(row.settings, row.code).template != TEMPLATE_IAC_DECISION or template == TEMPLATE_IAC_DECISION:
+        return
+    # Imported here: jurisdiction_templates imports this module.
+    from transcribe_api import jurisdiction_templates
+    from transcribe_api.documents.content_lists import ANONYMITY, HEARING_TYPES
+    from transcribe_api.documents.content_loader import document_content_in
+
+    document_content_in(session, row.id, lock="update")
+    usage = jurisdiction_templates.list_usage(session, row.id).lists
+    names = sorted({name for list_id in (HEARING_TYPES, ANONYMITY) for name in usage.get(list_id, [])})
+    if names:
+        session.rollback()  # the locks
+        quoted = ", ".join(f"“{name}”" for name in names)
+        msg = (
+            f"{row.code} cannot stop using the decision template while {quoted} use its hearing types "
+            "or anonymity text: change them to stop using these lists first."
+        )
+        raise InUseError(msg)
 
 
 def _member_counts(session: Session) -> dict:

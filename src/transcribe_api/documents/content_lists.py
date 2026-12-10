@@ -348,7 +348,8 @@ def update_list(
 ) -> dict[str, Any]:
     """Rename a list and change its parts. A part a template prints cannot be removed,
     nor have its kind changed (ListInUseError). Items keep their values of the parts
-    kept; a removed part's values go."""
+    kept, as each part's kind holds them; a removed part's values go. A kind that cannot
+    hold an item's value (too long, too many lines) is refused (ListError)."""
     raw = _stored_list(content, list_id)
     _check_name(content, written.name, decision_template=decision_template, other_than=list_id)
     before = {p["id"]: p for p in raw.get("parts") or []}
@@ -361,14 +362,42 @@ def update_list(
         if kept[part_id]["kind"] != before[part_id]["kind"]:
             msg = f"The part “{before[part_id]['name']}” is printed by a template: its kind cannot change until no template prints it."
             raise ListInUseError(msg)
+    fitted = []
     for item in raw.get("items") or []:
-        values = item.get("values") or {}
-        item["values"] = {
-            part_id: _fitted(value, kept[part_id]["kind"]) for part_id, value in values.items() if part_id in kept
+        values = {
+            part_id: _fitted(value, kept[part_id]["kind"])
+            for part_id, value in (item.get("values") or {}).items()
+            if part_id in kept
         }
+        for part_id, value in values.items():
+            problem = _value_problem(kept[part_id], value)
+            if problem:
+                msg = (
+                    f"“{item.get('title')}” cannot keep its wording as the part's new kind: {problem} Shorten it first."
+                )
+                raise ListError(msg)
+        fitted.append(values)
+    # Only once every item fits: a refused change leaves them as they were.
+    for item, values in zip(raw.get("items") or [], fitted, strict=True):
+        item["values"] = values
     raw["name"] = written.name
     raw["parts"] = parts
     return raw
+
+
+def _value_problem(part: dict[str, Any], value: Any) -> str | None:
+    """Why a part cannot hold ``value``, if it cannot: its kind's form and limits."""
+    name = part["name"]
+    if part["kind"] == "lines":
+        if not isinstance(value, list) or len(value) > MAX_LINES:
+            return f"“{name}” takes up to {MAX_LINES} lines."
+        if any(not isinstance(line, str) or len(line) > MAX_SHORT_TEXT for line in value):
+            return f"A line of “{name}” is too long."
+        return None
+    limit = MAX_SHORT_TEXT if part["kind"] == "short_text" else MAX_LONG_TEXT
+    if not isinstance(value, str) or len(value) > limit:
+        return f"“{name}” is too long."
+    return None
 
 
 def _fitted(value: Any, kind: PartKind) -> str | list[str]:
@@ -391,19 +420,9 @@ def _item_record(raw: dict[str, Any], written: ItemWrite, item_id: str) -> dict[
         raise ListError(msg)
     values: dict[str, str | list[str]] = {}
     for part_id, value in written.values.items():
-        kind = parts[part_id]["kind"]
-        if kind == "lines":
-            if not isinstance(value, list) or len(value) > MAX_LINES:
-                msg = f"“{parts[part_id]['name']}” takes up to {MAX_LINES} lines."
-                raise ListError(msg)
-            if any(len(line) > MAX_SHORT_TEXT for line in value):
-                msg = f"A line of “{parts[part_id]['name']}” is too long."
-                raise ListError(msg)
-        else:
-            limit = MAX_SHORT_TEXT if kind == "short_text" else MAX_LONG_TEXT
-            if not isinstance(value, str) or len(value) > limit:
-                msg = f"“{parts[part_id]['name']}” is too long."
-                raise ListError(msg)
+        problem = _value_problem(parts[part_id], value)
+        if problem:
+            raise ListError(problem)
         values[part_id] = value
     titles = {str(i.get("title", "")).casefold() for i in raw.get("items") or [] if i.get("id") != item_id}
     if written.title.casefold() in titles:

@@ -151,6 +151,30 @@ def test_what_a_change_to_an_item_leaves_out_stays_as_saved():
     assert (cleared["values"], cleared["retired"]) == ({}, False)
 
 
+def test_a_part_changes_kind_only_when_every_item_fits_it():
+    content: dict = {}
+    lst = cl.add_list(content, _hearing_list())
+    _, text, pages = (p["id"] for p in lst["parts"])
+    long = "x" * (cl.MAX_SHORT_TEXT + 1)
+    item = cl.add_item(content, lst["id"], cl.ItemWrite(title="Bundle", values={text: long, pages: ["1", "2"]}))
+    parts = [cl.PartWrite(id=p["id"], name=p["name"], kind=p["kind"]) for p in lst["parts"]]
+
+    def kinds(**changes):
+        return cl.ListWrite(
+            name=lst["name"], parts=[p.model_copy(update={"kind": changes.get(p.id, p.kind)}) for p in parts]
+        )
+
+    # Its text is too long for short text: refused, and nothing changes.
+    with pytest.raises(cl.ListError, match="“Bundle” cannot keep its wording .* too long"):
+        cl.update_list(content, lst["id"], kinds(**{text: "short_text"}), parts_in_use=set())
+    assert cl.content_lists(content, decision_template=False)[1].item(item["id"]).values[text] == long
+    # Lines become text, one per line, which fits.
+    cl.update_list(content, lst["id"], kinds(**{pages: "long_text"}), parts_in_use=set())
+    assert cl.content_lists(content, decision_template=False)[1].item(item["id"]).values[pages] == "1\n2"
+    # So the item can still be changed by its title alone.
+    assert cl.update_item(content, lst["id"], item["id"], cl.ItemWrite(title="Bundle", retired=True))["retired"]
+
+
 def test_items_are_ordered_only_as_a_whole():
     content: dict = {}
     lst = cl.add_list(content, _hearing_list())

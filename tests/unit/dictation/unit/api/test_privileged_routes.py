@@ -1,10 +1,9 @@
 """Route-level tests for api/privileged_routes.py.
 
-Auth is mocked via dependency_overrides. File I/O (_read_content / _write_content)
+Auth is mocked via dependency_overrides. File I/O (_read_content, _editable_content / _write_content)
 is mocked so tests don't touch the filesystem.
 """
 
-import contextlib
 import uuid
 from datetime import UTC, datetime
 
@@ -115,17 +114,14 @@ def mock_content(mocker):
 
     data = copy.deepcopy(SAMPLE_CONTENT)
     mocker.patch("transcribe_api.api.routes_dictation_privileged._read_content", return_value=data)
+    # A change's locked read: its session is never used, so no database is reached.
+    mocker.patch("transcribe_api.api.routes_dictation_privileged._editable_content", return_value=data)
     mocker.patch("transcribe_api.api.routes_dictation_privileged._write_content")
     mocker.patch(
         "transcribe_api.api.routes_dictation_privileged._frameworks_needed",
         return_value=FrameworksNeeded(templates=[], drafts=[]),
     )
     mocker.patch("transcribe_api.api.routes_dictation_privileged._items_chosen", return_value=set())
-    # No database to take turns with template saves in.
-    mocker.patch(
-        "transcribe_api.domain.content_list_locks.lists_held",
-        return_value=contextlib.nullcontext(),
-    )
     return data
 
 

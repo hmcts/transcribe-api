@@ -16,7 +16,6 @@ DIAAT-339: changes to a template do not disrupt a judge's drafts or finished doc
 
 from __future__ import annotations
 
-import copy
 import hashlib
 import json
 import tempfile
@@ -2113,29 +2112,21 @@ def test_a_legal_framework_the_decision_form_chose_stays(jurisdiction_db, admin_
     assert as_ltm().delete(f"{FRAMEWORKS}/other").status_code == 204
 
 
-def test_a_change_saved_meanwhile_is_never_lost(jurisdiction_db, admin_app, et, monkeypatch):
-    """Two Legal Text Managers editing at once: the second write, made from wording read
-    before the first was saved, is refused rather than undoing it."""
-    from transcribe_api.api import routes_dictation_privileged as routes
-    from transcribe_api.documents import content_loader
+def test_the_decision_template_stays_while_templates_use_its_lists(jurisdiction_db):
+    """Its hearing types and anonymity text go with it: a template asking for a hearing
+    type could no longer be answered."""
+    from transcribe_api import jurisdiction_templates, jurisdictions_admin
 
-    as_ltm, lst, items = _hearing_list_setup(jurisdiction_db, admin_app, et)
-    read = content_loader.read_document_content_versioned
+    add_jurisdiction(jurisdiction_db, "DT", settings={"template": "iac_decision"})
+    with Session(jurisdiction_db) as session:
+        row = jurisdiction_templates.add_template(session, "DT", "DT decision.docx", HEARING_TEMPLATE)
+        template_id = row.id
+        assert {f["tag"]: f.get("content_list") for f in row.fields}["HearingType"] == "hearing_types"
+    with Session(jurisdiction_db) as session, pytest.raises(jurisdictions_admin.InUseError, match="“DT decision”"):
+        jurisdictions_admin.put_jurisdiction(session, "DT", "DT name", {})
+    with Session(jurisdiction_db) as session:
+        # Saving it with the decision template still on is not refused.
+        assert jurisdictions_admin.put_jurisdiction(session, "DT", "DT name", {"template": "iac_decision"})
+        jurisdiction_templates.delete_template(session, "DT", template_id)
+        assert jurisdictions_admin.put_jurisdiction(session, "DT", "DT name", {}) == "Updated DT"
 
-    def read_then_someone_saves(jurisdiction_id):
-        data, saved_at = read(jurisdiction_id)
-        other = copy.deepcopy(data)
-        other["lists"][0]["name"] = "Hearing kinds"
-        content_loader.save_document_content(jurisdiction_id, other)
-        return data, saved_at
-
-    monkeypatch.setattr(routes, "read_document_content_versioned", read_then_someone_saves)
-    late = as_ltm().delete(f"{LISTS}/{lst['id']}/items/{items['In person']}")
-    assert late.status_code == 409, late.text
-    assert "Reload" in late.json()["detail"]
-
-    monkeypatch.setattr(routes, "read_document_content_versioned", read)
-    (kept,) = [x for x in as_ltm().get(LISTS).json()["lists"] if x["id"] == lst["id"]]
-    assert kept["name"] == "Hearing kinds"
-    assert [i["title"] for i in kept["items"]] == ["Video (CVP)", "In person"]
-    assert as_ltm().delete(f"{LISTS}/{lst['id']}/items/{items['In person']}").status_code == 204

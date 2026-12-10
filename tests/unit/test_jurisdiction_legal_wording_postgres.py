@@ -316,36 +316,61 @@ def test_0006_after_rows_were_inserted_with_ids_keeps_numbering_from_2():
 # ---------------------------------------------------------------------------
 
 
-def test_template_saves_drafts_and_list_changes_of_a_jurisdiction_take_turns(pg, monkeypatch):
+def test_changes_to_a_jurisdictions_wording_take_turns_with_what_reads_its_lists(pg):
+    """A change locks the wording alone, from its checks to its write; template saves and
+    judges' drafts share it. Each in one transaction: nothing waits holding a second
+    connection."""
+    from sqlalchemy.exc import OperationalError
     from sqlmodel import Session
 
-    from transcribe_api.domain import content_list_locks as locks
-
     et, sscs = _add_jurisdiction(pg, "ET"), _add_jurisdiction(pg, "SSCS")
-    try_alone = text("SELECT pg_try_advisory_xact_lock(hashtextextended(:key, 0))")
+    content_loader.save_document_content(et, {"hearing_types": [], "legal_frameworks": [], "anonymity": {}})
+    content_loader.save_document_content(sscs, {"hearing_types": [], "legal_frameworks": [], "anonymity": {}})
 
-    def free(jurisdiction_id: UUID) -> bool:
-        """Whether a list change could start now."""
+    def blocked(jurisdiction_id: UUID, take) -> bool:
+        """Whether ``take`` would have to wait now."""
         with Session(pg) as session:
-            return session.execute(try_alone, {"key": f"jurisdiction_lists:{jurisdiction_id}"}).scalar_one()
+            session.execute(text("SET LOCAL lock_timeout = '100ms'"))
+            try:
+                take(session, jurisdiction_id)
+            except OperationalError:
+                return True
+            return False
 
-    # A list change holds off template saves and drafts until it is written; other
-    # jurisdictions' are not held.
-    with locks.lists_held(et):
-        assert not free(et)
-        assert free(sscs)
-        with Session(pg) as session:
-            # A draft waits only so long, then is saved anyway.
-            monkeypatch.setattr(locks, "_RETRY_SECONDS", 0.01)
-            assert locks.share_lists(session, et, wait_seconds=0.05) is False
-            assert locks.share_lists(session, sscs, wait_seconds=0.05) is True
-    assert free(et)
-    # Template saves and drafts share it: they hold off list changes, not each other,
-    # until their transaction ends.
-    with Session(pg) as template_save, Session(pg) as draft:
-        locks.share_lists(template_save, et)
-        assert locks.share_lists(draft, et, wait_seconds=0) is True
-        assert not free(et)
-        template_save.commit()
-        draft.commit()
-    assert free(et)
+    def change(session, jurisdiction_id):
+        content_loader.document_content_in(session, jurisdiction_id, lock="update")
+
+    def template_save(session, jurisdiction_id):
+        content_loader.document_content_in(session, jurisdiction_id, lock="share")
+
+    draft = content_loader.share_document_content
+
+    with Session(pg) as session:
+        wording = content_loader.document_content_in(session, et, lock="update")
+        assert wording["hearing_types"] == []
+        assert blocked(et, change)
+        assert blocked(et, template_save)
+        assert blocked(et, draft)
+        assert not blocked(sscs, change)  # another jurisdiction's
+        wording["hearing_types"] = [{"id": "cvp", "title": "Video"}]
+        content_loader.save_document_content_in(session, et, wording)  # commits: the lock ends
+        assert not blocked(et, change)
+    with Session(pg) as saving, Session(pg) as drafting:
+        template_save(saving, et)
+        draft(drafting, et)  # shares it with the template save
+        assert blocked(et, change)
+        saving.commit()
+        drafting.commit()
+    assert not blocked(et, change)
+    assert content_loader.get_document_content(et)["hearing_types"] == [{"id": "cvp", "title": "Video"}]
+
+
+def test_a_change_to_wording_never_saved_adds_its_row_to_lock(pg):
+    from sqlmodel import Session
+
+    et = _add_jurisdiction(pg, "ET")
+    with Session(pg) as session:
+        wording = content_loader.document_content_in(session, et, lock="update")
+        wording["legal_frameworks"] = [{"id": "own", "title": "Own", "rank": 1, "content": "c"}]
+        content_loader.save_document_content_in(session, et, wording)
+    assert [f["id"] for f in content_loader.get_document_content(et)["legal_frameworks"]] == ["own"]

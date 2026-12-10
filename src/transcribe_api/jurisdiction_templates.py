@@ -47,7 +47,7 @@ from transcribe_api.documents.content_lists import (
     by_id,
     content_lists,
 )
-from transcribe_api.documents.content_loader import get_document_content
+from transcribe_api.documents.content_loader import WordingLock, document_content_in, get_document_content
 from transcribe_api.documents.uploaded_templates import (
     LIST_TYPES,
     NOT_ASKED,
@@ -71,7 +71,6 @@ from transcribe_api.documents.uploaded_templates import (
     propose_field,
 )
 from transcribe_api.domain.auth.permissions import ROLE_JURISDICTION_ADMIN
-from transcribe_api.domain.content_list_locks import share_lists
 from transcribe_api.domain.jurisdiction_stages import STAGE_DRAFT, STAGE_LIVE, STAGE_TEST, STAGES, sees_template
 from transcribe_api.domain.jurisdictions import TEMPLATE_IAC_DECISION, parse_settings
 from transcribe_api.domain.models_dictation import (
@@ -198,8 +197,7 @@ def add_template(
     jurisdiction = _jurisdiction(session, code)
     boxes = _read_file(data)
     unique = _unique_name(session, jurisdiction.id, _default_name(file_name))
-    share_lists(session, jurisdiction.id)  # the lists its boxes are proposed from stay
-    lists = lists_of(jurisdiction)
+    lists = lists_in(session, jurisdiction)
     row = JurisdictionTemplate(
         jurisdiction_id=jurisdiction.id,
         name=unique,
@@ -289,10 +287,9 @@ def update_template(
     as it is."""
     row = _template(session, code, template_id, lock=True)
     _check_version(row, expected_version)
-    share_lists(session, row.jurisdiction_id)
     setting_history.catch_up(session, row)
     fields = normalise_fields(fields)
-    lists = lists_of(_jurisdiction(session, code))
+    lists = lists_in(session, _jurisdiction(session, code))
     problems = field_problems(boxes_of(row), fields) + list_problems(fields, lists, judges_choose=stage != STAGE_DRAFT)
     if problems:
         raise TemplateProblemsError(problems)
@@ -328,7 +325,6 @@ def restore_template(
     every box linked (TemplateProblemsError)."""
     row = _template(session, code, template_id, lock=True)
     _check_version(row, expected_version)
-    share_lists(session, row.jurisdiction_id)
     earlier = setting_history.version_of(session, setting_history.KIND_TEMPLATE, row.id, number)
     if earlier is None:
         msg = f"The template has no version {number}"
@@ -345,7 +341,7 @@ def restore_template(
         msg = f"Version {number} cannot be put back: {exc}"
         raise AdminError(msg) from None
     problems = field_problems(boxes, fields) + list_problems(
-        fields, lists_of(_jurisdiction(session, code)), judges_choose=row.stage != STAGE_DRAFT
+        fields, lists_in(session, _jurisdiction(session, code)), judges_choose=row.stage != STAGE_DRAFT
     )
     if problems and row.stage != STAGE_DRAFT:
         raise TemplateProblemsError(problems)
@@ -409,7 +405,6 @@ def add_from_base(session: Session, code: str, base_id: UUID, *, saved_by: UUID 
     if problems:
         raise TemplateProblemsError(problems, action="copied")
     unique = _unique_name(session, jurisdiction.id, base.name)
-    share_lists(session, jurisdiction.id)  # the lists its fields are given stay
     row = JurisdictionTemplate(
         jurisdiction_id=jurisdiction.id,
         name=unique,
@@ -417,7 +412,12 @@ def add_from_base(session: Session, code: str, base_id: UUID, *, saved_by: UUID 
         content=base.content,
         sha256=base.sha256,
         boxes=base.boxes,
-        fields=[f.stored() for f in _with_own_lists(fields_of(base), lists_of(home), lists_of(jurisdiction))],
+        fields=[
+            f.stored()
+            for f in _with_own_lists(
+                fields_of(base), lists_in(session, home, lock=None), lists_in(session, jurisdiction)
+            )
+        ],
         stage=STAGE_DRAFT,
         enabled=False,
         started_from={
@@ -671,6 +671,15 @@ def lists_of(jurisdiction: Jurisdiction) -> list[ContentList]:
     return jurisdiction_lists(jurisdiction.id, decision_template=uses_decision_template(jurisdiction))
 
 
+def lists_in(session: Session, jurisdiction: Jurisdiction, *, lock: WordingLock | None = "share") -> list[ContentList]:
+    """The jurisdiction's content lists, read in ``session``'s transaction: for a template
+    save, which checks or proposes its fields from them, shared until it commits, so no
+    list change takes away what it found (content_loader.document_content_in)."""
+    return content_lists(
+        document_content_in(session, jurisdiction.id, lock=lock), decision_template=uses_decision_template(jurisdiction)
+    )
+
+
 def _requires_from(fields: list[TemplateField], list_id: str) -> list[TemplateField]:
     """The required questions choosing from the list ``list_id``."""
     return [f for f in fields if f.type in LIST_TYPES and f.content_list == list_id and f.required]
@@ -857,25 +866,24 @@ def _strings(value: Any) -> set[str]:
     return set()
 
 
-def items_chosen_in_drafts(session: Session, jurisdiction_id: UUID, list_id: str | None = None) -> set[str]:
+def items_chosen_in_drafts(
+    session: Session, jurisdiction_id: UUID, list_id: str | None = None, *, wording: dict[str, Any]
+) -> set[str]:
     """The items the jurisdiction's unfinished decisions chose from ``list_id`` (or from
     any list): each must stay for its decision's document to be made. A template's
     answers are read with the version the decision started with (or the template as it
-    is now); every answer counts when neither can be found."""
+    is now); every answer counts when neither can be found. ``wording``: the
+    jurisdiction's, to find a decision form's choices named by title in."""
     forms = _live_forms(session, jurisdiction_id)
     drafts = [form["template"] for form in forms if isinstance(form.get("template"), dict)]
     rows = _templates_without_files(session, jurisdiction_id)
     current = {row.id: fields_of(row) for row in rows}
     versions = _started_versions(session, jurisdiction_id, rows, drafts)
     chosen: set[str] = set()
-    wording: dict[str, Any] | None = None
     for form in forms:
         for key, chosen_from in _DECISION_FORM_LISTS.items():
-            if list_id not in (None, chosen_from) or not _strings(form.get(key)):
-                continue
-            if wording is None:
-                wording = get_document_content(jurisdiction_id)
-            chosen |= _decision_choices(form.get(key), wording.get(_DECISION_LIST_ITEMS[chosen_from]))
+            if list_id in (None, chosen_from):
+                chosen |= _decision_choices(form.get(key), wording.get(_DECISION_LIST_ITEMS[chosen_from]))
     for template in drafts:
         values = template.get("values")
         if not isinstance(values, dict):
