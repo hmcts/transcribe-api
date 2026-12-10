@@ -393,6 +393,10 @@ class TemplateField(BaseModel):
     print_as: PrintAs | None = None
     heading: str | None = Field(default=None, max_length=64)
     text_before: str | None = Field(default=None, max_length=2000)
+    # A From a list box: the items chosen in every question on its question's list, not
+    # in its own question only. What a legal framework box from before content lists
+    # printed: the frameworks chosen in each of the template's Legal issues questions.
+    every_question: bool = False
 
     def stored(self) -> dict[str, Any]:
         """As kept with the template: the settings added since the first release only when
@@ -410,8 +414,7 @@ class TemplateField(BaseModel):
             "text_before",
         )
         unset = {name for name in optional if getattr(self, name) is None}
-        if not self.hide_label:
-            unset.add("hide_label")
+        unset |= {name for name in ("hide_label", "every_question") if not getattr(self, name)}
         return self.model_dump(exclude=unset)
 
     @field_validator("options")
@@ -439,7 +442,12 @@ def modernise(fields: list[TemplateField]) -> list[TemplateField]:
         elif f.type == "benchnotes":
             update: dict[str, Any] = {"source": None, "required": False}
             if f.source == "legal_framework":
-                update |= {"type": "from_list", "question": first_issues or "", "part": "content"}
+                update |= {
+                    "type": "from_list",
+                    "question": first_issues or "",
+                    "part": "content",
+                    "every_question": True,
+                }
             elif f.source in ("jurisdiction", "year"):
                 value = "Jurisdiction" if f.source == "jurisdiction" else "Year"
                 if value in asked:  # {{Year}} would print that question's answer
@@ -680,6 +688,7 @@ def normalise_fields(fields: list[TemplateField]) -> list[TemplateField]:
                     "hide_label": f.hide_label and f.type not in NOT_ASKED,
                     "content_list": f.content_list if choice else None,
                     "question": f.question if f.type == "from_list" else None,
+                    "every_question": f.every_question and f.type == "from_list",
                     "part": f.part if printing and f.part != TITLE else None,
                     "print_as": f.print_as if choice or f.type == "from_list" else None,
                     "heading": f.heading if printing else None,
@@ -834,7 +843,7 @@ def box_text(fields: list[TemplateField], values: dict[str, Value], context: Fil
             content = context.dictated_texts.get(f.tag)
         elif f.type == "from_list":
             question = by_tag.get(f.question or "")
-            content = _list_print(f, question, values.get(question.tag) if question else None, context)
+            content = _list_print(f, question, _chosen_for(f, question, fields, values), context)
         elif f.type in LIST_TYPES:
             content = _list_print(f, f, values.get(f.tag), context)
         elif f.type == "long_text":
@@ -874,6 +883,23 @@ def _long_text_paragraphs(value: Value) -> list[BoxParagraph] | None:
     if not isinstance(value, str):
         return None
     return [BoxParagraph(text=line.strip()) for line in value.splitlines() if line.strip()] or None
+
+
+def _chosen_for(
+    box: TemplateField, question: TemplateField | None, fields: list[TemplateField], values: dict[str, Value]
+) -> Value:
+    """What a From a list box prints the items of: those chosen in its question, or with
+    ``every_question`` in each question on that question's list."""
+    if question is None:
+        return None
+    if not (box.every_question and question.content_list):
+        return values.get(question.tag)
+    return [
+        item
+        for q in fields
+        if q.type in LIST_TYPES and q.content_list == question.content_list
+        for item in _chosen(q, values.get(q.tag))
+    ]
 
 
 def _chosen(question: TemplateField, value: Value) -> list[str]:

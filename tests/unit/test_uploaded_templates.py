@@ -625,13 +625,38 @@ def test_fields_saved_before_content_lists_read_as_the_types_that_replace_them()
     fields = [*fields, t.TemplateField(tag="Year", label="Year", type="benchnotes", source="year")]
     issues, framework, _, year = t.modernise(fields)
     assert (issues.type, issues.content_list) == ("multi_select", cl.LEGAL_FRAMEWORKS)
-    assert (framework.type, framework.question, framework.part, framework.source) == (
+    assert (framework.type, framework.question, framework.part, framework.source, framework.every_question) == (
         "from_list",
         "Issues",
         "content",
         None,
+        True,
     )
     assert (year.type, [r.text for r in year.rules]) == ("written", ["{{Year}}"])
+
+
+def test_an_old_legal_framework_box_prints_the_frameworks_chosen_in_every_legal_issues_question():
+    """As it did before content lists, in the jurisdiction's order and each once."""
+    _, fields = _framework_template()
+    fields = [*fields, t.TemplateField(tag="MoreIssues", label="More issues", type="legal_issues", required=False)]
+    lists = _frameworks(FRAMEWORK_TITLES, FRAMEWORK_TEXTS)
+    texts = _filled(fields, {"Issues": ["demo_rule"], "MoreIssues": ["protection", "demo_rule"]}, lists)
+    assert [p.text for p in texts["LegalFramework"]][:2] == ["Protection claims", "The appellant must show:"]
+    assert sum(p.text == "The Demo Rule applies." for p in texts["LegalFramework"]) == 1
+    # A box set up since prints its own question's only.
+    own = [f.model_copy(update={"every_question": False}) for f in t.modernise(fields)]
+    texts = _filled(own, {"Issues": ["demo_rule"], "MoreIssues": ["protection"]}, lists)
+    assert next(p.text for p in texts["LegalFramework"]) == "The Demo Rule applies."
+    assert not any(p.text == "Protection claims" for p in texts["LegalFramework"])
+
+
+def test_every_question_is_kept_only_for_a_box_printing_from_a_list_and_stored_only_when_set():
+    _, fields = _framework_template()
+    framework = t.normalise_fields(fields)[1]
+    assert framework.stored()["every_question"] is True
+    as_text = t.normalise_fields([framework.model_copy(update={"type": "written"})])[0]
+    assert not as_text.every_question
+    assert "every_question" not in as_text.stored()
 
 
 def test_an_old_year_box_still_prints_the_year_beside_a_question_tagged_year():
