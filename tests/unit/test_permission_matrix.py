@@ -538,6 +538,7 @@ def test_a_system_administrator_has_only_the_system_routes_and_the_admin_landing
         ("GET", "/api/admin/users"),  # jurisdiction_super_admin.assign: to find who to promote
         ("POST", "/api/admin/assignments"),  # jurisdiction_*_admin.assign: the rules decide which role
         ("DELETE", "/api/admin/assignments/{assignment_id}"),
+        ("PATCH", "/api/admin/assignments/{assignment_id}"),  # the test group, by the same rules
         ("GET", "/api/admin/feature-flags"),  # feature_flags.manage (DIAAT-392)
         ("PUT", "/api/admin/feature-flags/{name}"),
     }
@@ -619,6 +620,11 @@ ADMIN_ROUTE_PERMISSIONS: dict[tuple[str, str], set[str]] = {
     ("GET", "/api/admin/users"): {"users.manage", "jurisdiction_admin.assign", "jurisdiction_super_admin.assign"},
     ("POST", "/api/admin/assignments"): {"users.manage", "jurisdiction_admin.assign", "jurisdiction_super_admin.assign"},
     ("DELETE", "/api/admin/assignments/{assignment_id}"): {
+        "users.manage",
+        "jurisdiction_admin.assign",
+        "jurisdiction_super_admin.assign",
+    },
+    ("PATCH", "/api/admin/assignments/{assignment_id}"): {
         "users.manage",
         "jurisdiction_admin.assign",
         "jurisdiction_super_admin.assign",

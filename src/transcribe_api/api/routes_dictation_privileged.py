@@ -57,7 +57,7 @@ from transcribe_api.domain.auth.dependencies_dictation import (
     get_active_jurisdiction,
     require_permission,
 )
-from transcribe_api.domain.auth.permissions import assignable_roles
+from transcribe_api.domain.auth.permissions import TESTER_ROLES, assignable_roles
 from transcribe_api.domain.jurisdictions import (
     STAGE_DRAFT,
     STAGE_LIVE,
@@ -197,6 +197,8 @@ async def admin_me(
 
 class RolesResponse(BaseModel):
     roles: list[str]
+    # Of those, the ones that can be put in a jurisdiction's test group.
+    tester_roles: list[str] = []
 
 
 @router.get("/roles", response_model=RolesResponse)
@@ -209,9 +211,11 @@ async def get_admin_roles(
     tab reads), by the assignment rules for the role they act in (DIAAT-406): a
     JurisdictionAdministrator Judge and LegalTextManager; a JurisdictionSuperAdministrator
     JurisdictionAdministrator; acting as SystemAdministrator JurisdictionSuperAdministrator. Never
-    SystemAdministrator, which nobody can grant."""
+    SystemAdministrator, which nobody can grant. ``tester_roles``: those of them that can be in a
+    jurisdiction's test group."""
     ctx = auth_context.context_of(admin_user)
-    return RolesResponse(roles=assignable_roles(ctx.role if ctx else None, auth_context.sysadmin_of(admin_user)))
+    roles = assignable_roles(ctx.role if ctx else None, auth_context.sysadmin_of(admin_user))
+    return RolesResponse(roles=roles, tester_roles=[role for role in roles if role in TESTER_ROLES])
 
 
 # ---------------------------------------------------------------------------

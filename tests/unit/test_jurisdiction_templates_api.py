@@ -46,9 +46,11 @@ from transcribe_api.domain.models_dictation import (
     AuditLog,
     JurisdictionTemplate,
     LiveTranscriptDraft,
+    RoleAssignment,
     SettingVersion,
     Transcription,
     TranscriptionJob,
+    User,
 )
 from transcribe_api.jurisdiction_templates import revision_of
 
@@ -665,6 +667,28 @@ def test_a_template_in_test_is_only_for_the_test_group_and_admins(
         f"/api/admin/jurisdictions/ET/templates/{template['id']}", json=complete(template, version=template["version"])
     )
     assert [t["id"] for t in as_et_judge.get("/api/jurisdictions/templates").json()] == [template["id"]]
+
+
+def test_a_judge_put_in_the_test_group_later_sees_a_template_in_test_and_taken_out_does_not(
+    jurisdiction_db, judge_app, et, as_admin
+):
+    """The test group is who the admin area marks as in it now: no new sign-in needed."""
+    template = _enabled_template(as_admin, stage="test")
+    judge = _judge(jurisdiction_db, judge_app, et, "later@example.test")
+    assert judge.get("/api/jurisdictions/templates").json() == []
+
+    def mark(tester: bool) -> None:
+        with Session(jurisdiction_db) as session:
+            user = session.exec(select(User).where(User.email == "later@example.test")).one()
+            row = session.exec(select(RoleAssignment).where(RoleAssignment.user_id == user.id)).one()
+            row.tester = tester
+            session.add(row)
+            session.commit()
+
+    mark(True)
+    assert [t["id"] for t in judge.get("/api/jurisdictions/templates").json()] == [template["id"]]
+    mark(False)
+    assert judge.get("/api/jurisdictions/templates").json() == []
 
 
 def test_a_template_goes_live_only_with_the_service_leads_sign_off(jurisdiction_db, as_admin):

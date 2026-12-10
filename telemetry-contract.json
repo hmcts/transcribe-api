@@ -55,6 +55,8 @@
         "template.add",
         "template.delete",
         "template.edit",
+        "test_group.added",
+        "test_group.removed",
         "transcript.accept",
         "transcript.delete",
         "transcript.edit",
