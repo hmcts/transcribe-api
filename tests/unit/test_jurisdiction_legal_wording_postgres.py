@@ -71,17 +71,14 @@ def _rows(engine) -> list[tuple]:
 def test_a_fresh_database_numbers_other_jurisdictions_from_2_whichever_is_saved_first(pg):
     et, sscs = _add_jurisdiction(pg, "ET"), _add_jurisdiction(pg, "SSCS")
     # Other jurisdictions save before the IAC's row exists (nobody has read it yet).
-    content_loader.save_document_content(et, {"hearing_types": [], "legal_frameworks": [], "anonymity": {}})
-    content_loader.save_document_content(sscs, {"hearing_types": [], "legal_frameworks": [], "anonymity": {}})
-    # Then the IAC's is seeded by the first read, with id 1.
-    content_loader.get_document_content(IAC_ID)
+    content_loader.save_document_content(et, {"lists": []})
+    content_loader.save_document_content(sscs, {"lists": []})
+    # Then the IAC's is saved, and takes id 1.
+    content_loader.save_document_content(IAC_ID, {"lists": []})
 
     rows = _rows(pg)
     assert [(r[0], r[1]) for r in rows] == [(1, IAC_ID), (2, et), (3, sscs)]
-    bundled = json.loads(
-        (content_loader.CONTENT_FILE).read_text(encoding="utf-8")
-    )
-    assert json.loads(rows[0][2]) == bundled  # seeded from the bundled file
+    assert json.loads(rows[0][2]) == {"lists": []}
 
 
 def test_the_database_refuses_id_1_for_any_jurisdiction_but_the_iac(pg):
@@ -138,22 +135,19 @@ def _in_threads(count: int, target) -> list[BaseException]:
     return errors
 
 
-def test_instances_reading_the_iacs_wording_for_the_first_time_seed_it_once(pg, caplog):
-    """The first request after a deployment, on every pod at once: one row, the same
-    content for all, and no failed insert (ON CONFLICT DO NOTHING, not an error caught)."""
+def test_instances_reading_wording_never_saved_all_get_none_and_add_no_row(pg, caplog):
+    """The first request after a deployment, on every pod at once: nothing is seeded any
+    more, so each reads no wording, without an error, and the table stays empty."""
     results: list[dict] = []
     caplog.set_level(logging.WARNING, logger=content_loader.logger.name)
     for _round in range(5):
-        with pg.begin() as connection:
-            connection.execute(text("DELETE FROM document_content"))
         content_loader.clear_cache()
         results.clear()
         errors = _in_threads(8, lambda _n: results.append(content_loader.get_document_content(IAC_ID)))
         assert errors == []
-        assert len(results) == 8
-        assert all(r == results[0] for r in results)
-        assert [(r[0], r[1]) for r in _rows(pg)] == [(1, IAC_ID)]
-    assert "Failed to seed" not in caplog.text
+        assert results == [{}] * 8
+        assert _rows(pg) == []
+    assert caplog.text == ""
 
 
 def test_first_saves_of_a_new_jurisdiction_at_once_make_one_row(pg):
@@ -262,8 +256,9 @@ def test_0006_keeps_the_iacs_row_unchanged_and_reverses():
             ).scalars().all()
         assert sorted(columns) == ["content", "id", "updated_at"]
 
-        # And it can be upgraded again.
-        _migrate(engine, "head")
+        # And it can be upgraded again (to 0020: 0021 reshapes the wording into lists, as
+        # test_document_content_live_edits checks).
+        _migrate(engine, "0020")
         with engine.connect() as connection:
             assert connection.execute(text(snapshot)).all() == before
     finally:

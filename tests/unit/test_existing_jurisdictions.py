@@ -26,7 +26,7 @@ from tests.unit.jurisdiction_fixtures import (
 from transcribe_api import jurisdictions_admin as admin
 from transcribe_api.domain import interface_dictation
 from transcribe_api.domain.assignments import add_assignment, load_assignments
-from transcribe_api.domain.models_dictation import DocumentContent, Jurisdiction, Transcription
+from transcribe_api.domain.models_dictation import Jurisdiction, Transcription
 
 pytestmark = pytest.mark.real_jurisdictions
 
@@ -146,24 +146,6 @@ def test_new_users_get_no_jurisdiction_whatever_exists(jurisdiction_db, iac):
     _add_the_et(jurisdiction_db)
     newcomer = sign_up(jurisdiction_db, "new.iac.judge@example.test")
     assert _assigned(jurisdiction_db, newcomer) == []
-
-
-def test_an_iac_judges_legal_wording_is_served_unchanged(jurisdiction_db, iac, jurisdiction_app):
-    """The real content loader: the database seeds itself from the bundled IAC wording,
-    and the IAC judge gets it all, with another jurisdiction present."""
-    bundled = json.loads((REPO / "src" / "transcribe_api" / "data" / "document_content.json").read_text())
-    _add_the_et(jurisdiction_db)
-    judge = _iac_judge(jurisdiction_db, iac)
-
-    response = client_as(jurisdiction_app, jurisdiction_db, judge).get("/api/document-content")
-
-    assert response.status_code == 200
-    body = response.json()
-    for part in ("hearing_types", "legal_frameworks", "anonymity"):
-        assert body[part] == bundled[part], part
-    # Served from the database (seeded on first read), not the file fallback.
-    with Session(jurisdiction_db) as session:
-        assert session.get(DocumentContent, 1).content == bundled
 
 
 def test_a_tab_open_before_the_release_carries_on(jurisdiction_db, iac, jurisdiction_app, mocker):

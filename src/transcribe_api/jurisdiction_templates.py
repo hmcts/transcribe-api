@@ -40,8 +40,6 @@ from sqlmodel import Session, select
 
 from transcribe_api import setting_history
 from transcribe_api.documents.content_lists import (
-    HEARING_TYPES,
-    LEGAL_FRAMEWORKS,
     TITLE,
     ContentList,
     by_id,
@@ -72,7 +70,6 @@ from transcribe_api.documents.uploaded_templates import (
 )
 from transcribe_api.domain.auth.permissions import ROLE_JURISDICTION_ADMIN
 from transcribe_api.domain.jurisdiction_stages import STAGE_DRAFT, STAGE_LIVE, STAGE_TEST, STAGES, sees_template
-from transcribe_api.domain.jurisdictions import TEMPLATE_IAC_DECISION, parse_settings
 from transcribe_api.domain.models_dictation import (
     LIVE_DRAFT_MAX_AGE,
     Jurisdiction,
@@ -656,31 +653,20 @@ def template_version(
 # Filling a template: a judge's submission and the admin's preview (DIAAT-346) -----------
 
 
-def uses_decision_template(jurisdiction: Jurisdiction) -> bool:
-    """Whether the jurisdiction uses the IAC's decision template: only then are its
-    hearing types and anonymity text its own (content_lists)."""
-    return parse_settings(jurisdiction.settings, jurisdiction.code).template == TEMPLATE_IAC_DECISION
-
-
-def jurisdiction_lists(jurisdiction_id: UUID, *, decision_template: bool) -> list[ContentList]:
+def jurisdiction_lists(jurisdiction_id: UUID) -> list[ContentList]:
     """The jurisdiction's content lists, as its Legal Text Manager keeps them now."""
-    return content_lists(get_document_content(jurisdiction_id), decision_template=decision_template)
+    return content_lists(get_document_content(jurisdiction_id))
 
 
 def lists_of(jurisdiction: Jurisdiction) -> list[ContentList]:
-    return jurisdiction_lists(jurisdiction.id, decision_template=uses_decision_template(jurisdiction))
+    return jurisdiction_lists(jurisdiction.id)
 
 
 def lists_in(session: Session, jurisdiction: Jurisdiction, *, lock: WordingLock | None = "share") -> list[ContentList]:
     """The jurisdiction's content lists, read in ``session``'s transaction: for a template
     save, which checks or proposes its fields from them, shared until it commits, so no
-    list change takes away what it found (content_loader.document_content_in). Which
-    lists it has follows its settings as they are once locked: switching the decision
-    template off (and its lists with it) waits for the lock, so may have just ended."""
-    wording = document_content_in(session, jurisdiction.id, lock=lock)
-    if lock is not None:
-        session.refresh(jurisdiction, ["settings"])
-    return content_lists(wording, decision_template=uses_decision_template(jurisdiction))
+    list change takes away what it found (content_loader.document_content_in)."""
+    return content_lists(document_content_in(session, jurisdiction.id, lock=lock))
 
 
 def _requires_from(fields: list[TemplateField], list_id: str) -> list[TemplateField]:
@@ -702,7 +688,7 @@ class FrameworksNeeded:
         return bool(self.templates or self.drafts)
 
 
-def frameworks_needed(session: Session, jurisdiction_id: UUID, list_id: str = LEGAL_FRAMEWORKS) -> FrameworksNeeded:
+def frameworks_needed(session: Session, jurisdiction_id: UUID, list_id: str) -> FrameworksNeeded:
     rows = _templates_without_files(session, jurisdiction_id)
     templates = [row.name for row in rows if row.stage != STAGE_DRAFT and _requires_from(fields_of(row), list_id)]
     return FrameworksNeeded(templates=templates, drafts=_drafts_needing(session, jurisdiction_id, rows, list_id))
@@ -846,21 +832,6 @@ def list_usage(session: Session, jurisdiction_id: UUID) -> ListUsage:
     )
 
 
-# The decision template's form fields that choose from a built-in list, and where its
-# items are kept in the legal wording.
-_DECISION_FORM_LISTS = {"hearingType": HEARING_TYPES, "nextHearingType": HEARING_TYPES, "legalIssues": LEGAL_FRAMEWORKS}
-_DECISION_LIST_ITEMS = {HEARING_TYPES: "hearing_types", LEGAL_FRAMEWORKS: "legal_frameworks"}
-
-
-def _decision_choices(value: Any, items: Any) -> set[str]:
-    """The ids of the items a decision form's choice names, as its document finds them:
-    by id, else by title (case and spaces aside). A choice naming none is kept as it is."""
-    entries = [i for i in items if isinstance(i, dict)] if isinstance(items, list) else []
-    ids = {str(i.get("id")) for i in entries}
-    by_title = {str(i.get("title", "")).lower().strip(): str(i.get("id")) for i in entries}
-    return {v if v in ids else by_title.get(v.lower().strip(), v) for v in _strings(value)}
-
-
 def _strings(value: Any) -> set[str]:
     if isinstance(value, str):
         return {value} if value else set()
@@ -869,24 +840,16 @@ def _strings(value: Any) -> set[str]:
     return set()
 
 
-def items_chosen_in_drafts(
-    session: Session, jurisdiction_id: UUID, list_id: str | None = None, *, wording: dict[str, Any]
-) -> set[str]:
+def items_chosen_in_drafts(session: Session, jurisdiction_id: UUID, list_id: str | None = None) -> set[str]:
     """The items the jurisdiction's unfinished decisions chose from ``list_id`` (or from
     any list): each must stay for its decision's document to be made. A template's
     answers are read with the version the decision started with (or the template as it
-    is now); every answer counts when neither can be found. ``wording``: the
-    jurisdiction's, to find a decision form's choices named by title in."""
-    forms = _live_forms(session, jurisdiction_id)
-    drafts = [form["template"] for form in forms if isinstance(form.get("template"), dict)]
+    is now); every answer counts when neither can be found."""
+    drafts = _live_drafts(session, jurisdiction_id)
     rows = _templates_without_files(session, jurisdiction_id)
     current = {row.id: fields_of(row) for row in rows}
     versions = _started_versions(session, jurisdiction_id, rows, drafts)
     chosen: set[str] = set()
-    for form in forms:
-        for key, chosen_from in _DECISION_FORM_LISTS.items():
-            if list_id in (None, chosen_from):
-                chosen |= _decision_choices(form.get(key), wording.get(_DECISION_LIST_ITEMS[chosen_from]))
     for template in drafts:
         values = template.get("values")
         if not isinstance(values, dict):
@@ -913,15 +876,12 @@ def template_texts(
     *,
     jurisdiction_id: UUID,
     jurisdiction_name: str,
-    decision_template: bool,
     dictated: dict[str, str],
     judge_name: str = "",
 ) -> tuple[dict[str, Value], dict[str, BoxContent]]:
     """The values kept, and what goes in each box. TemplateValuesError names each value
     that does not fit its field."""
-    lists = (
-        by_id(jurisdiction_lists(jurisdiction_id, decision_template=decision_template)) if _uses_lists(fields) else {}
-    )
+    lists = by_id(jurisdiction_lists(jurisdiction_id)) if _uses_lists(fields) else {}
     kept, problems = check_values(fields, values, lists)
     if problems:
         raise TemplateValuesError(problems)
@@ -993,7 +953,6 @@ def preview_template(
         values,
         jurisdiction_id=jurisdiction.id,
         jurisdiction_name=jurisdiction.display_name or jurisdiction.name,
-        decision_template=uses_decision_template(jurisdiction),
         dictated=preview_dictated_texts(fields_of(row)),
         judge_name=judge_name,
     )

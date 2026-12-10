@@ -1,0 +1,156 @@
+"""Migration 0021: legal wording kept apart becomes content lists like any other.
+
+Runs the migration's own upgrade() and downgrade() through Alembic's operations on SQLite, so it
+is part of every run (the real database's run, from 0001, is in
+test_document_content_live_edits.py, which needs TEST_POSTGRES_URL): each jurisdiction's legal
+frameworks become a list, in rank order, and its hearing types and anonymity text only where it
+used the decision template; every word is kept; nothing else changes; a second run changes
+nothing; and the downgrade puts the wording back where the previous release reads it.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+from pathlib import Path
+
+import pytest
+from alembic.migration import MigrationContext
+from alembic.operations import Operations
+from sqlalchemy import create_engine, text
+
+MIGRATION = Path(__file__).resolve().parents[2] / "alembic" / "versions" / "0021_legal_wording_as_lists.py"
+
+FRAMEWORKS = [
+    {"id": "b", "title": "Second", "rank": 2, "content": "Two **bold**.", "issues": ["Issue b", " "]},
+    {"id": "a", "title": "First", "rank": 1, "content": "One.", "issues": []},
+]
+HEARING_TYPES = [{"id": "cvp", "title": "Video (CVP)", "hearing_title": "Remote", "hearing_description": "By video."}]
+ANONYMITY = {"statuses": [{"id": "none", "title": "No order", "content": "[DELETE]", "header": "", "identifier": ""}]}
+OWN = {"id": "docs", "name": "Documents considered", "parts": [], "items": []}
+
+
+def _load():
+    spec = importlib.util.spec_from_file_location("migration_0021", MIGRATION)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+@pytest.fixture
+def connection():
+    engine = create_engine("sqlite://")
+    with engine.begin() as connection:
+        connection.execute(text("CREATE TABLE jurisdiction (id CHAR(32) PRIMARY KEY, settings JSON)"))
+        connection.execute(
+            text("CREATE TABLE document_content (id INTEGER PRIMARY KEY, jurisdiction_id CHAR(32), content JSON)")
+        )
+        for jurisdiction, settings in (("iac", {"template": "iac_decision"}), ("et", {}), ("sscs", {})):
+            connection.execute(
+                text("INSERT INTO jurisdiction (id, settings) VALUES (:id, :settings)"),
+                {"id": jurisdiction, "settings": json.dumps(settings)},
+            )
+        rows = (
+            (1, "iac", {"legal_frameworks": FRAMEWORKS, "hearing_types": HEARING_TYPES, "anonymity": ANONYMITY}),
+            # Without the decision template: the bundled copy of the IAC's hearing types and anonymity.
+            (
+                2,
+                "et",
+                {
+                    "legal_frameworks": FRAMEWORKS,
+                    "hearing_types": HEARING_TYPES,
+                    "anonymity": ANONYMITY,
+                    "lists": [OWN],
+                },
+            ),
+            (3, "sscs", {"legal_frameworks": [], "hearing_types": HEARING_TYPES, "anonymity": ANONYMITY}),
+        )
+        for row_id, jurisdiction, content in rows:
+            connection.execute(
+                text("INSERT INTO document_content (id, jurisdiction_id, content) VALUES (:id, :j, :c)"),
+                {"id": row_id, "j": jurisdiction, "c": json.dumps(content)},
+            )
+        yield connection
+    engine.dispose()
+
+
+def _run(connection, step: str) -> None:
+    with Operations.context(MigrationContext.configure(connection)):
+        getattr(_load(), step)()
+
+
+def _content(connection) -> dict[str, dict]:
+    rows = connection.execute(
+        text("SELECT j.id, d.content FROM document_content d JOIN jurisdiction j ON j.id = d.jurisdiction_id")
+    ).all()
+    return {jurisdiction: json.loads(content) for jurisdiction, content in rows}
+
+
+def test_the_iacs_wording_becomes_its_three_lists_keeping_every_word(connection):
+    _run(connection, "upgrade")
+    iac = _content(connection)["iac"]
+    assert set(iac) == {"lists"}
+    lists = {lst["id"]: lst for lst in iac["lists"]}
+    assert [(lst["id"], lst["name"]) for lst in iac["lists"]] == [
+        ("legal_frameworks", "Legal frameworks"),
+        ("hearing_types", "Hearing types"),
+        ("anonymity", "Anonymity"),
+    ]
+    frameworks = lists["legal_frameworks"]
+    assert [(p["id"], p["tag"], p["kind"]) for p in frameworks["parts"]] == [
+        ("content", "LegalFramework", "long_text"),
+        ("issues", "Issues", "lines"),
+    ]
+    # In rank order, each word kept (a blank issue line dropped), none retired.
+    assert frameworks["items"] == [
+        {"id": "a", "title": "First", "values": {"content": "One.", "issues": []}, "retired": False},
+        {"id": "b", "title": "Second", "values": {"content": "Two **bold**.", "issues": ["Issue b"]}, "retired": False},
+    ]
+    assert lists["hearing_types"]["items"][0]["values"] == {
+        "hearing_title": "Remote",
+        "hearing_description": "By video.",
+    }
+    assert lists["anonymity"]["items"][0]["values"]["content"] == "[DELETE]"
+
+
+def test_without_the_decision_template_only_the_legal_frameworks_become_a_list(connection):
+    _run(connection, "upgrade")
+    content = _content(connection)
+    # The ET's own list stays first; its frameworks follow; the bundled copies are dropped.
+    assert [lst["id"] for lst in content["et"]["lists"]] == ["docs", "legal_frameworks"]
+    assert set(content["et"]) == {"lists"}
+    # No frameworks: no list at all.
+    assert content["sscs"] == {"lists": []}
+
+
+def test_a_list_of_the_jurisdictions_own_keeps_its_name(connection):
+    own = {"id": "mine", "name": "Legal frameworks", "parts": [], "items": []}
+    connection.execute(
+        text("UPDATE document_content SET content = :c WHERE id = 2"),
+        {"c": json.dumps({"legal_frameworks": FRAMEWORKS, "lists": [own]})},
+    )
+    _run(connection, "upgrade")
+    names = [lst["name"] for lst in _content(connection)["et"]["lists"]]
+    assert names == ["Legal frameworks", "Legal frameworks (kept before content lists)"]
+
+
+def test_a_second_run_changes_nothing(connection):
+    _run(connection, "upgrade")
+    once = _content(connection)
+    _run(connection, "upgrade")
+    assert _content(connection) == once
+
+
+def test_the_downgrade_puts_the_wording_back_where_the_previous_release_reads_it(connection):
+    _run(connection, "upgrade")
+    _run(connection, "downgrade")
+    content = _content(connection)
+    iac = content["iac"]
+    assert [(f["id"], f["rank"], f["content"], f["issues"]) for f in iac["legal_frameworks"]] == [
+        ("a", 1, "One.", []),
+        ("b", 2, "Two **bold**.", ["Issue b"]),
+    ]
+    assert iac["hearing_types"][0]["hearing_description"] == "By video."
+    assert iac["anonymity"]["statuses"][0]["content"] == "[DELETE]"
+    assert iac["lists"] == []
+    assert [lst["id"] for lst in content["et"]["lists"]] == ["docs"]

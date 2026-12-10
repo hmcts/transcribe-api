@@ -60,7 +60,6 @@ def _members(session) -> list[tuple]:
 
 def test_the_et_example_settings_are_valid():
     settings = JurisdictionSettings.model_validate(json.loads(ET_EXAMPLE.read_text()))
-    assert settings.template is None
     assert settings.features.hearing_recordings is False
 
 

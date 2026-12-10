@@ -516,7 +516,6 @@ def test_legal_text_managers_reach_only_document_content_and_the_admin_landing_p
         assert path.startswith("/api/admin/document-content") or path in {
             "/api/admin/me",  # the admin landing page
             "/api/templates",  # the template list
-            "/api/document-content",  # read-only document content
             "/api/user",  # the app's own user routes (app.access)
             "/api/users/me",
             "/api/user/profile",
@@ -585,9 +584,9 @@ def test_each_admin_area_is_reached_by_its_one_role(routes):
             ("PUT", "/api/admin/jurisdictions/{code}/wording"),
         ],
         "LegalTextManager": [
-            ("GET", "/api/admin/document-content"),
-            ("PUT", "/api/admin/document-content/legal-frameworks/{item_id}"),
-            ("POST", "/api/admin/document-content/legal-frameworks"),
+            ("GET", "/api/admin/document-content/lists"),
+            ("PUT", "/api/admin/document-content/lists/{list_id}/items/{item_id}"),
+            ("POST", "/api/admin/document-content/lists"),
         ],
     }
     for owner, keys in areas.items():

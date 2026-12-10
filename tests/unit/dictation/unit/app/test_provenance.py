@@ -5,12 +5,10 @@ identified (``transcriptionjob.provenance``) without storing content in monitori
 """
 
 import asyncio
-import contextvars
 import json
 import threading
 from datetime import datetime
 from importlib import metadata
-from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -127,7 +125,7 @@ async def test_the_recorded_speech_configuration_is_the_one_sent(tmp_path):
     )
 
 
-# Decision document (live dictation submission) -----------------------------------------
+# Document (live dictation submission, an uploaded template) ----------------------------
 
 
 @pytest.fixture
@@ -138,7 +136,7 @@ def submission(mocker):
     return mocker.patch("transcribe_api.api.routes_dictation.save_transcription_job")
 
 
-def test_a_decision_document_records_its_template_version_release_and_time(client, as_user, submission, mocker):
+def test_a_document_records_its_template_version_release_and_time(client, as_user, submission, mocker):
     from tests.unit.dictation.unit.api.test_live_transcription_submission_logging import (
         _MINIMAL_BODY,
         PII_APPELLANT,
@@ -150,28 +148,16 @@ def test_a_decision_document_records_its_template_version_release_and_time(clien
 
     as_user(_make_user(roles=["Judge"]))
     mocker.patch("transcribe_api.runtime.version.APP_VERSION", "9.9.9-release")
-    this_content = {"intro": "the content this render used"}
-
-    def render(**_):
-        content_loader._used(this_content)
-        # Another request loads different content meanwhile (outside this context).
-        contextvars.Context().run(content_loader._used, {"intro": "another request's content"})
-        path = MagicMock(spec=Path)
-        path.exists.return_value = False
-        return path
-
-    mocker.patch("transcribe_api.api.routes_dictation.render_hearing_document", side_effect=render)
     with capture_telemetry() as telemetry:
         assert client.post("/api/live-transcription/submission", json=_MINIMAL_BODY).status_code == 200
         (completed,) = telemetry.events("document_generation.completed")
 
     job = submission.call_args.args[0]
     provenance = Provenance.model_validate(job.provenance)
-    with versioning.track_render() as expected:
-        content_loader._used(this_content)
     assert provenance.output == "decision_document"
-    assert provenance.template == "decision"
-    assert provenance.template_version == expected.version == completed["document.template_version"]
+    assert provenance.template == "uploaded"
+    # The template file's version (its hash), as the submission's plan gives it.
+    assert provenance.template_version == "0123456789ab" == completed["document.template_version"]
     assert provenance.application_release == "9.9.9-release"
     assert isinstance(provenance.generated_at, datetime)
     assert provenance.speech is None  # dictation: the browser's Speech session, not ours

@@ -19,11 +19,10 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
-from typing import Literal
 from uuid import UUID
 
 from fastapi import Depends, HTTPException
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from sqlmodel import Session, select
 
 from transcribe_api.domain.assignments import claim_pending_assignments
@@ -62,10 +61,11 @@ ROLES = (ROLE_JUDGE, ROLE_ADMIN)
 NO_JURISDICTION = "no_jurisdiction"
 NOT_AVAILABLE = "jurisdiction_not_available"
 
-# The IAC decision document (documents/): the hearing form, submission and the
-# document_content it uses. A jurisdiction without a template dictates into the
-# general section and copies its text out (DIAAT-333); templates are DIAAT-323.
-TEMPLATE_IAC_DECISION = "iac_decision"
+# A setting releases before this one stored: the IAC's built-in decision template, now
+# gone (its judges choose an uploaded template, as every jurisdiction's do). Still found
+# in stored settings and their history, and sent by a page from before: accepted and
+# dropped, never an error.
+RETIRED_SETTINGS = ("template",)
 
 # The screen text a jurisdiction sets (DIAAT-330). The web app has a neutral default
 # for each; a jurisdiction's settings override it. Keep in step with the web app's
@@ -118,8 +118,14 @@ class JurisdictionSettings(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     wording: dict[str, str] = Field(default_factory=dict)
-    template: Literal["iac_decision"] | None = None
     features: JurisdictionFeatures = Field(default_factory=JurisdictionFeatures)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _without_retired(cls, data: object) -> object:
+        if isinstance(data, dict):
+            return {key: value for key, value in data.items() if key not in RETIRED_SETTINGS}
+        return data
 
     @field_validator("wording")
     @classmethod
@@ -140,25 +146,21 @@ _warned_about: set[str] = set()
 
 def parse_settings(raw: dict | None, code: str = "") -> JurisdictionSettings:
     """A stored row's settings, read leniently: what this release does not know (a key
-    a newer release or a hand edit added, a template it lacks) is dropped and logged,
-    and everything else is kept, so one bad value cannot take a jurisdiction's whole
-    setup (its template, its wording) away."""
+    a newer release or a hand edit added) is dropped and logged, and everything else is
+    kept, so one bad value cannot take a jurisdiction's whole setup (its wording) away.
+    A retired setting (RETIRED_SETTINGS) is dropped quietly."""
     raw = raw if isinstance(raw, dict) else {}
     wording = raw.get("wording") if isinstance(raw.get("wording"), dict) else {}
     kept = {key: value for key, value in wording.items() if key in WORDING_KEYS and isinstance(value, str)}
-    template = raw.get("template")
     features = raw.get("features") if isinstance(raw.get("features"), dict) else {}
     hearing_recordings = features.get("hearing_recordings", False)
     if (
-        len(kept) != len(wording)
-        or template not in (None, TEMPLATE_IAC_DECISION)
-        or not isinstance(hearing_recordings, bool)
+        len(kept) != len(wording) or not isinstance(hearing_recordings, bool)
     ) and code not in _warned_about:  # once per jurisdiction: this runs on every request
         _warned_about.add(code)
         logger.warning("Jurisdiction %s settings have values this release does not know; ignored", code)
     return JurisdictionSettings.model_construct(
         wording=kept,
-        template=template if template == TEMPLATE_IAC_DECISION else None,
         features=JurisdictionFeatures(hearing_recordings=hearing_recordings is True),
     )
 

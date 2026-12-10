@@ -16,6 +16,7 @@ DIAAT-339: changes to a template do not disrupt a judge's drafts or finished doc
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import tempfile
@@ -39,7 +40,7 @@ from tests.unit.jurisdiction_fixtures import (
     jurisdiction_route_app,
 )
 from tests.unit.template_docx import JUDGMENT, Sdt, content_controls, document_text, make_template
-from transcribe_api.documents.content_loader import save_document_content
+from transcribe_api.documents.content_loader import get_document_content, save_document_content
 from transcribe_api.domain.assignments import add_assignment
 from transcribe_api.domain.models_dictation import (
     AuditLog,
@@ -52,6 +53,32 @@ from transcribe_api.domain.models_dictation import (
 from transcribe_api.jurisdiction_templates import revision_of
 
 pytestmark = pytest.mark.real_jurisdictions
+
+
+def _legal_frameworks(jurisdiction_id, *frameworks: dict) -> None:
+    """The jurisdiction's legal frameworks, in this order, as migration 0021 made them a list:
+    the list (id legal_frameworks) that templates saved before content lists choose from.
+    With none, the list is there but empty, as when every framework has been deleted."""
+    content = copy.deepcopy(get_document_content(jurisdiction_id))
+    frameworks_list = {
+        "id": "legal_frameworks",
+        "name": "Legal frameworks",
+        "parts": [
+            {"id": "content", "name": "Content", "tag": "LegalFramework", "kind": "long_text"},
+            {"id": "issues", "name": "Issues", "tag": "Issues", "kind": "lines"},
+        ],
+        "items": [
+            {
+                "id": f["id"],
+                "title": f["title"],
+                "values": {"content": f.get("content", ""), "issues": f.get("issues", [])},
+                "retired": False,
+            }
+            for f in frameworks
+        ],
+    }
+    others = [lst for lst in content.get("lists", []) if lst.get("id") != "legal_frameworks"]
+    save_document_content(jurisdiction_id, {**content, "lists": [frameworks_list, *others]})
 
 TEMPLATE = make_template(JUDGMENT)
 OPTIONAL = ("Party2", "Party2Title", "Party2Rep")
@@ -396,15 +423,7 @@ def _enabled_template(as_admin, **changes) -> dict:
 
 
 def test_judges_see_an_enabled_template_with_the_fields_they_fill(jurisdiction_db, as_admin, as_et_judge, et):
-    save_document_content(
-        et.id,
-        {
-            "legal_frameworks": [
-                {"id": "wages", "title": "Unlawful deductions", "rank": 2},
-                {"id": "unfair", "title": "Unfair dismissal", "rank": 1},
-            ]
-        },
-    )
+    _legal_frameworks(et.id, {"id": "unfair", "title": "Unfair dismissal"}, {"id": "wages", "title": "Unlawful deductions"})
     draft = upload(as_admin).json()
     assert as_et_judge.get("/api/jurisdictions/templates").json() == []  # not enabled
 
@@ -690,12 +709,12 @@ def test_the_previous_release_cannot_switch_on_a_template_that_is_not_live(juris
     assert (listed["stage"], listed["enabled"], listed["version"]) == (stage, False, template["version"])
 
 
-def test_a_submission_is_either_the_decision_form_or_a_template(as_admin, as_et_judge, stored):
+def test_a_submission_names_a_template_with_its_values(as_admin, as_et_judge, stored):
     template = _enabled_template(as_admin)
-    body = {**_submission(template["id"], VALUES), "form_data": {"location": "x"}}
-    assert as_et_judge.post("/api/live-transcription/submission", json=body).status_code == 422
+    # No template: the retired decision form's, from a page from before. Told to reload.
     neither = {"messages": {"background": [], "evidence": [], "facts": []}}
-    assert as_et_judge.post("/api/live-transcription/submission", json=neither).status_code == 422
+    refused = as_et_judge.post("/api/live-transcription/submission", json=neither)
+    assert (refused.status_code, refused.json()["detail"]["code"]) == (400, "submission_without_template")
     no_values = {k: v for k, v in _submission(template["id"], VALUES).items() if k != "values"}
     assert as_et_judge.post("/api/live-transcription/submission", json=no_values).status_code == 422
 
@@ -744,7 +763,7 @@ def test_a_template_is_previewed_as_a_judge_would_get_it_before_judges_see_it(as
 
 
 def test_the_sample_details_form_is_the_judges_before_judges_can_choose_it(as_admin, et):
-    save_document_content(et.id, {"legal_frameworks": [{"id": "unfair", "title": "Unfair dismissal", "rank": 1}]})
+    _legal_frameworks(et.id, {"id": "unfair", "title": "Unfair dismissal"})
     template = upload(as_admin).json()
     body = complete(template, stage="draft")
     body["fields"] = [{**f, "type": "legal_issues"} if f["tag"] == "Party2Rep" else f for f in body["fields"]]
@@ -966,17 +985,12 @@ FRAMEWORK_TEMPLATE = make_template(
 
 
 def _framework_setup(jurisdiction_db, admin_app, judge_app, code: str, frameworks: list[dict], **framework):
-    """In jurisdiction ``code`` (no decision template): the frameworks its Legal Text Manager
-    adds in the admin area, a live template whose Issues box asks for legal issues and whose
-    LegalFramework box prints their text, and a judge. Both are proposed, from the boxes'
-    tags; the admin changes only the Issues box, to print the titles chosen."""
+    """In jurisdiction ``code``: its legal frameworks (a list, as migration 0021 made it), a
+    live template whose Issues box asks for legal issues and whose LegalFramework box prints
+    their text, and a judge. Both are proposed, from the boxes' tags; the admin changes only
+    the Issues box, to print the titles chosen."""
     jurisdiction = add_jurisdiction(jurisdiction_db, code)
-    legal_text_manager = add_user(jurisdiction_db, f"ltm@{code.lower()}.test")
-    add_member(jurisdiction_db, legal_text_manager, jurisdiction, role="LegalTextManager")
-    as_ltm = client_as(admin_app, jurisdiction_db, legal_text_manager, ctx=(code, "LegalTextManager"))
-    for framework_item in frameworks:
-        added = as_ltm.post("/api/admin/document-content/legal-frameworks", json=framework_item)
-        assert added.status_code == 201, added.text
+    _legal_frameworks(jurisdiction.id, *frameworks)
     admin = add_user(jurisdiction_db, f"admin@{code.lower()}.test")
     add_member(jurisdiction_db, admin, jurisdiction, role="admin")
     as_admin = client_as(admin_app, jurisdiction_db, admin, ctx=(code, "JurisdictionAdministrator"))
@@ -1032,13 +1046,8 @@ def test_the_chosen_legal_frameworks_text_is_in_each_jurisdictions_document(
         judge_app,
         "ET",
         [
-            {"id": "wages", "title": "Unlawful deductions", "rank": 2, "content": "Section 13 **ERA 1996**."},
-            {
-                "id": "unfair",
-                "title": "Unfair dismissal",
-                "rank": 1,
-                "content": "**Section 98**\n\n1. reason\n2. fairness",
-            },
+            {"id": "unfair", "title": "Unfair dismissal", "content": "**Section 98**\n\n1. reason\n2. fairness"},
+            {"id": "wages", "title": "Unlawful deductions", "content": "Section 13 **ERA 1996**."},
         ],
     )
     sscs, sscs_judge = _framework_setup(
@@ -1046,7 +1055,7 @@ def test_the_chosen_legal_frameworks_text_is_in_each_jurisdictions_document(
         admin_app,
         judge_app,
         "SSCS",
-        [{"id": "demo_rule", "title": "Demo Rule", "rank": 1, "content": "The Demo Rule applies.\n\n- a point"}],
+        [{"id": "demo_rule", "title": "Demo Rule", "content": "The Demo Rule applies.\n\n- a point"}],
         empty_text="No legal framework applies.",
     )
 
@@ -1079,7 +1088,8 @@ def test_the_chosen_legal_frameworks_text_is_in_each_jurisdictions_document(
     assert refused.status_code == 400
 
 
-def test_a_legal_framework_box_cannot_be_saved_without_a_question_on_the_list(as_admin):
+def test_a_legal_framework_box_cannot_be_saved_without_a_question_on_the_list(as_admin, et):
+    _legal_frameworks(et.id, {"id": "unfair", "title": "Unfair dismissal"})
     template = upload(as_admin, data=FRAMEWORK_TEMPLATE).json()
     body = complete(template)
     body["fields"] = [
@@ -1093,7 +1103,7 @@ def test_a_legal_framework_box_cannot_be_saved_without_a_question_on_the_list(as
     )
 
 
-FRAMEWORKS = "/api/admin/document-content/legal-frameworks"
+FRAMEWORKS = "/api/admin/document-content/lists/legal_frameworks/items"
 
 
 def _issues_asked(template: dict, *, required: bool, stage: str) -> dict:
@@ -1119,6 +1129,7 @@ def test_judges_are_never_asked_a_required_legal_issues_question_with_nothing_to
     def as_ltm():
         return client_as(admin_app, jurisdiction_db, ltm, ctx=("ET", "LegalTextManager"))
 
+    _legal_frameworks(et.id)  # the list, with nothing in it yet
     template = upload(as_admin(), data=FRAMEWORK_TEMPLATE).json()
     url = f"/api/admin/jurisdictions/ET/templates/{template['id']}"
 
@@ -1136,12 +1147,12 @@ def test_judges_are_never_asked_a_required_legal_issues_question_with_nothing_to
     optional = as_admin().put(url, json=_issues_asked(draft.json(), required=False, stage="test"))
     assert optional.status_code == 200, optional.text
 
-    # Once its Legal Text Manager adds frameworks, the required question can go to judges.
-    for framework_item in (
-        {"id": "unfair", "title": "Unfair dismissal", "rank": 1, "content": "Section 98."},
-        {"id": "wages", "title": "Unlawful deductions", "rank": 2, "content": "Section 13."},
-    ):
-        assert as_ltm().post(FRAMEWORKS, json=framework_item).status_code == 201
+    # Once there are frameworks, the required question can go to judges.
+    _legal_frameworks(
+        et.id,
+        {"id": "unfair", "title": "Unfair dismissal", "content": "Section 98."},
+        {"id": "wages", "title": "Unlawful deductions", "content": "Section 13."},
+    )
     required = as_admin().put(url, json=_issues_asked(optional.json(), required=True, stage="test"))
     assert required.status_code == 200, required.text
 
@@ -1150,7 +1161,8 @@ def test_judges_are_never_asked_a_required_legal_issues_question_with_nothing_to
     last = as_ltm().delete(f"{FRAMEWORKS}/unfair")
     assert last.status_code == 409
     assert "Judges must choose one in “ET judgment”" in last.json()["detail"]
-    assert [f["id"] for f in as_ltm().get("/api/admin/document-content").json()["legal_frameworks"]] == ["unfair"]
+    listed = {lst["id"]: lst for lst in as_ltm().get("/api/admin/document-content/lists").json()["lists"]}
+    assert [i["id"] for i in listed["legal_frameworks"]["items"]] == ["unfair"]
 
     # Back to draft, a judge's unfinished decision made from the required version still
     # needs it (DIAAT-339: a draft keeps the version it started with), for a day.
@@ -1162,7 +1174,8 @@ def test_judges_are_never_asked_a_required_legal_issues_question_with_nothing_to
             user_id=judge.id,
             jurisdiction_id=et.id,
             transcript={},
-            form_data={"template": {"id": template["id"], "values": {"Issues": ["unfair"]}, "revision": started_with}},
+            # Not answered yet: its version must have one chosen (a chosen item is kept anyway).
+            form_data={"template": {"id": template["id"], "values": {"Issues": []}, "revision": started_with}},
         )
         session.add(draft)
         session.commit()
@@ -1897,10 +1910,10 @@ def test_a_jurisdictions_own_list_is_chosen_from_and_printed_with_no_release(
 ):
     as_ltm, lst, items = _hearing_list_setup(jurisdiction_db, admin_app, et)
     as_admin = _admin_of(jurisdiction_db, admin_app, "ET", et)
-    # Built in first, then the jurisdiction's own.
-    assert [x["name"] for x in as_ltm().get(LISTS).json()["lists"]] == ["Legal frameworks", "Hearing types"]
+    # Only the jurisdiction's own: nothing is built in.
+    assert [x["name"] for x in as_ltm().get(LISTS).json()["lists"]] == ["Hearing types"]
     # The template's administrator sees the lists' parts and item titles, not their wording.
-    (_, offered) = as_admin().get("/api/admin/jurisdictions/ET/content-lists").json()
+    (offered,) = as_admin().get("/api/admin/jurisdictions/ET/content-lists").json()
     assert [i["title"] for i in offered["items"]] == ["Video (CVP)", "In person"]
     assert "values" not in offered["items"][0]
 
@@ -1928,7 +1941,7 @@ def test_a_jurisdictions_own_list_is_chosen_from_and_printed_with_no_release(
     ]
 
     # Used by the template: the list and the part it prints stay.
-    (_, listed) = as_ltm().get(LISTS).json()["lists"]
+    (listed,) = as_ltm().get(LISTS).json()["lists"]
     assert listed["used_by"] == ["ET judgment"]
     assert list(listed["parts_used_by"]) == [lst["parts"][0]["id"]]
     assert as_ltm().delete(f"{LISTS}/{lst['id']}").status_code == 409
@@ -1975,10 +1988,15 @@ def test_an_item_a_draft_chose_is_retired_not_deleted_and_the_last_one_stays(jur
     assert as_ltm().put(f"{LISTS}/{lst['id']}/order", json={"item_ids": []}).status_code == 400
 
 
-def test_built_in_lists_are_edited_in_their_own_sections(jurisdiction_db, admin_app, et):
+def test_legal_frameworks_are_a_list_like_any_other(jurisdiction_db, admin_app, et):
+    """As migration 0021 left them: items added, the list renamed and deleted as any list's."""
     as_ltm, _, _ = _hearing_list_setup(jurisdiction_db, admin_app, et)
-    assert as_ltm().delete(f"{LISTS}/legal_frameworks").status_code == 400
-    assert as_ltm().post(f"{LISTS}/legal_frameworks/items", json={"title": "X"}).status_code == 400
+    _legal_frameworks(et.id, {"id": "unfair", "title": "Unfair dismissal"})
+    added = as_ltm().post(f"{LISTS}/legal_frameworks/items", json={"title": "Unlawful deductions"})
+    assert added.status_code == 201, added.text
+    renamed = as_ltm().put(f"{LISTS}/legal_frameworks", json={"name": "Statutes", "parts": []})
+    assert (renamed.status_code, renamed.json()["name"]) == (200, "Statutes")
+    assert as_ltm().delete(f"{LISTS}/legal_frameworks").status_code == 204
     assert as_ltm().delete(f"{LISTS}/missing").status_code == 404
 
 
@@ -2018,7 +2036,7 @@ def test_a_list_and_its_part_stay_while_a_draft_started_with_a_version_using_the
         for f in body["fields"]
     ]
     assert as_admin().put(url, json=body).status_code == 200
-    (_, listed) = as_ltm().get(LISTS).json()["lists"]
+    (listed,) = as_ltm().get(LISTS).json()["lists"]
     assert listed["used_by"] == ["ET judgment"]
     assert as_ltm().delete(f"{LISTS}/{lst['id']}").status_code == 409
     without_text = {"name": "Hearing types", "parts": [lst["parts"][1]]}
@@ -2027,11 +2045,11 @@ def test_a_list_and_its_part_stay_while_a_draft_started_with_a_version_using_the
 
 def test_a_legal_framework_a_draft_chose_stays(jurisdiction_db, admin_app, et):
     as_ltm, _, _ = _hearing_list_setup(jurisdiction_db, admin_app, et)
-    for framework_item in (
-        {"id": "unfair", "title": "Unfair dismissal", "rank": 1, "content": "Section 98."},
-        {"id": "wages", "title": "Unlawful deductions", "rank": 2, "content": "Section 13."},
-    ):
-        assert as_ltm().post(FRAMEWORKS, json=framework_item).status_code == 201
+    _legal_frameworks(
+        et.id,
+        {"id": "unfair", "title": "Unfair dismissal", "content": "Section 98."},
+        {"id": "wages", "title": "Unlawful deductions", "content": "Section 13."},
+    )
     with Session(jurisdiction_db) as session:
         judge = add_user(jurisdiction_db, "judge@et.test")
         session.add(
@@ -2075,74 +2093,3 @@ def test_only_a_drafts_answers_from_the_list_keep_its_items(jurisdiction_db, adm
     url = f"{LISTS}/{lst['id']}/items"
     assert as_ltm().delete(f"{url}/{items['In person']}").status_code == 409
     assert as_ltm().delete(f"{url}/{items['Video (CVP)']}").status_code == 204
-
-
-def test_a_legal_framework_the_decision_form_chose_stays(jurisdiction_db, admin_app, et):
-    """A draft of the decision template keeps its legal issues in its form, not in a
-    template's answers."""
-    as_ltm, _, _ = _hearing_list_setup(jurisdiction_db, admin_app, et)
-    for framework_item in (
-        {"id": "unfair", "title": "Unfair dismissal", "rank": 1, "content": "Section 98."},
-        {"id": "wages", "title": "Unlawful deductions", "rank": 2, "content": "Section 13."},
-    ):
-        assert as_ltm().post(FRAMEWORKS, json=framework_item).status_code == 201
-    with Session(jurisdiction_db) as session:
-        judge = add_user(jurisdiction_db, "judge@et.test")
-        session.add(
-            LiveTranscriptDraft(
-                user_id=judge.id,
-                jurisdiction_id=et.id,
-                transcript={},
-                # By id, or (as older decisions do) by title.
-                form_data={"hearingType": "cmr", "legalIssues": ["wages"]},
-            )
-        )
-        session.add(
-            LiveTranscriptDraft(
-                user_id=add_user(jurisdiction_db, "judge2@et.test").id,
-                jurisdiction_id=et.id,
-                transcript={},
-                form_data={"legalIssues": [" unfair DISMISSAL"]},
-            )
-        )
-        session.commit()
-    assert as_ltm().delete(f"{FRAMEWORKS}/wages").status_code == 409
-    assert as_ltm().delete(f"{FRAMEWORKS}/unfair").status_code == 409
-    assert as_ltm().post(FRAMEWORKS, json={"id": "other", "title": "Other", "rank": 3, "content": "Other."}).status_code == 201
-    assert as_ltm().delete(f"{FRAMEWORKS}/other").status_code == 204
-
-
-def test_a_template_save_checks_the_lists_its_jurisdiction_has_once_locked(jurisdiction_db):
-    """The decision template switched off while a save waited for the lock: its hearing
-    types and anonymity lists are gone by the time the save checks against them."""
-    from transcribe_api import jurisdiction_templates
-    from transcribe_api.domain.models_dictation import Jurisdiction
-
-    add_jurisdiction(jurisdiction_db, "DT", settings={"template": "iac_decision"})
-    with Session(jurisdiction_db) as saving:
-        dt = saving.exec(select(Jurisdiction).where(Jurisdiction.code == "DT")).one()
-        with Session(jurisdiction_db) as switching:
-            switching.get(Jurisdiction, dt.id).settings = {}
-            switching.commit()
-        listed = [lst.id for lst in jurisdiction_templates.lists_in(saving, dt)]
-    assert listed == ["legal_frameworks"]
-
-
-def test_the_decision_template_stays_while_templates_use_its_lists(jurisdiction_db):
-    """Its hearing types and anonymity text go with it: a template asking for a hearing
-    type could no longer be answered."""
-    from transcribe_api import jurisdiction_templates, jurisdictions_admin
-
-    add_jurisdiction(jurisdiction_db, "DT", settings={"template": "iac_decision"})
-    with Session(jurisdiction_db) as session:
-        row = jurisdiction_templates.add_template(session, "DT", "DT decision.docx", HEARING_TEMPLATE)
-        template_id = row.id
-        assert {f["tag"]: f.get("content_list") for f in row.fields}["HearingType"] == "hearing_types"
-    with Session(jurisdiction_db) as session, pytest.raises(jurisdictions_admin.InUseError, match="“DT decision”"):
-        jurisdictions_admin.put_jurisdiction(session, "DT", "DT name", {})
-    with Session(jurisdiction_db) as session:
-        # Saving it with the decision template still on is not refused.
-        assert jurisdictions_admin.put_jurisdiction(session, "DT", "DT name", {"template": "iac_decision"})
-        jurisdiction_templates.delete_template(session, "DT", template_id)
-        assert jurisdictions_admin.put_jurisdiction(session, "DT", "DT name", {}) == "Updated DT"
-

@@ -4,12 +4,6 @@
     "JurisdictionSuperAdministrator",
     "SystemAdministrator"
   ],
-  "DELETE /api/admin/document-content/hearing-types/{item_id}": [
-    "LegalTextManager"
-  ],
-  "DELETE /api/admin/document-content/legal-frameworks/{item_id}": [
-    "LegalTextManager"
-  ],
   "DELETE /api/admin/document-content/lists/{list_id}": [
     "LegalTextManager"
   ],
@@ -36,9 +30,6 @@
   ],
   "GET /api/admin/access-requests": [
     "JurisdictionAdministrator"
-  ],
-  "GET /api/admin/document-content": [
-    "LegalTextManager"
   ],
   "GET /api/admin/document-content/lists": [
     "LegalTextManager"
@@ -92,10 +83,6 @@
     "JurisdictionAdministrator",
     "JurisdictionSuperAdministrator",
     "SystemAdministrator"
-  ],
-  "GET /api/document-content": [
-    "Judge",
-    "LegalTextManager"
   ],
   "GET /api/download": [
     "Judge"
@@ -226,12 +213,6 @@
     "JurisdictionSuperAdministrator",
     "SystemAdministrator"
   ],
-  "POST /api/admin/document-content/hearing-types": [
-    "LegalTextManager"
-  ],
-  "POST /api/admin/document-content/legal-frameworks": [
-    "LegalTextManager"
-  ],
   "POST /api/admin/document-content/lists": [
     "LegalTextManager"
   ],
@@ -338,15 +319,6 @@
   ],
   "POST /api/v1/uploads": [
     "Judge"
-  ],
-  "PUT /api/admin/document-content/anonymity-statuses/{item_id}": [
-    "LegalTextManager"
-  ],
-  "PUT /api/admin/document-content/hearing-types/{item_id}": [
-    "LegalTextManager"
-  ],
-  "PUT /api/admin/document-content/legal-frameworks/{item_id}": [
-    "LegalTextManager"
   ],
   "PUT /api/admin/document-content/lists/{list_id}": [
     "LegalTextManager"

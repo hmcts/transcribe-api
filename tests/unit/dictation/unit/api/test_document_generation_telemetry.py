@@ -1,4 +1,4 @@
-"""DIAAT-279: decision document generation telemetry.
+"""DIAAT-279: document generation telemetry (an uploaded template's document).
 
 Acceptance criteria covered:
 * successful and failed generation attempts are visible and traceable to the
@@ -25,6 +25,7 @@ from tests.unit.dictation.unit.api.test_live_transcription_submission_logging im
     PII_TRANSCRIPT,
     _make_user,
     _patch_submission_deps,
+    _template_plan,
 )
 from transcribe_api.documents import content_loader, versioning
 
@@ -68,25 +69,15 @@ def test_template_version_tracks_the_renderer_and_the_content_used(monkeypatch):
     assert _version_of({"intro": "one"}) != first
 
 
-def test_the_renderer_fingerprint_covers_the_structured_renderer():
-    """What actually produces the document: this package's code and the crests,
-    not the legacy decision-template.docx."""
-    import sys
-
-    import transcribe_api.documents.template_renderer  # noqa: F401 - loads what the renderer uses
-
+def test_the_renderer_fingerprint_covers_the_documents_package_and_its_lib():
+    """What produces the document: this package's code and its lib modules."""
     names = {path.name for path in sorted(versioning._PACKAGE_DIR.glob("*.py"))}
-    assert {"template_renderer.py", "hearing_document_router.py", "styles.py"} <= names
-    lib_files = {path.stem for path in versioning._LIB_DIR.glob("*.py")}
-    prefix = "transcribe_api.documents.lib."
-    used_lib_modules = {name.removeprefix(prefix) for name in sys.modules if name.startswith(prefix)}
-    assert used_lib_modules  # the renderer builds documents with lib modules
-    assert used_lib_modules <= lib_files  # and every one of them is fingerprinted
-    assert all(asset.exists() for asset in versioning._ASSETS)
+    assert {"uploaded_templates.py", "word_document.py"} <= names
+    assert {path.name for path in versioning._LIB_DIR.glob("*.py")} >= {"markdown_to_blocks.py"}
 
 
 def test_no_source_files_means_an_unknown_version(monkeypatch, tmp_path):
-    """A bytecode-only install: the crests alone would give a version that never changes."""
+    """A bytecode-only install: a digest of nothing would give a version that never changes."""
     monkeypatch.setattr(versioning, "_PACKAGE_DIR", tmp_path)
     monkeypatch.setattr(versioning, "_LIB_DIR", tmp_path)
     assert versioning._compute_renderer_digest() is None
@@ -123,8 +114,8 @@ def test_a_generated_document_is_traceable_and_reported_available(client, as_use
         (completed,) = telemetry.events("document_generation.completed")
         (available,) = telemetry.events("document.available")
         for event in (completed, available):
-            assert event["document.template"] == "decision"
-            assert re.fullmatch(r"[0-9a-f]{12}|unknown", event["document.template_version"])
+            assert event["document.template"] == "uploaded"
+            assert event["document.template_version"] == "0123456789ab"  # the template file's
         assert completed[c.OUTCOME] == "success"
         assert completed[c.DURATION_MS] >= 0  # generation duration
         # Every event of the submission is traceable to the dictation session.
@@ -138,7 +129,10 @@ def test_a_generated_document_is_traceable_and_reported_available(client, as_use
 def test_a_rendering_failure_says_where_and_is_traceable(client, as_user, mocker):
     as_user(_make_user(roles=["Judge"]))
     _patch_submission_deps(mocker)
-    mocker.patch("transcribe_api.api.routes_dictation.render_hearing_document", side_effect=RuntimeError(PII_APPELLANT))
+    mocker.patch(
+        "transcribe_api.api.routes_dictation._uploaded_template_plan",
+        return_value=_template_plan(MagicMock(side_effect=RuntimeError(PII_APPELLANT))),
+    )
     with capture_telemetry() as telemetry:
         assert _submit(client).status_code == 500
         (failed,) = telemetry.events("document_generation.failed")
@@ -162,7 +156,7 @@ def test_a_document_that_cannot_be_stored_is_a_failed_generation(client, as_user
         (failed,) = telemetry.events("document_generation.failed")
         assert failed[c.OUTCOME] == "error"
         assert failed[c.ERROR_CODE] == "document.store_failed"
-        assert failed["document.template"] == "decision"
+        assert failed["document.template"] == "uploaded"
         assert failed[c.JOURNEY_PARENT_ID] == SESSION
         assert telemetry.events("submission.failed")[0][c.ERROR_CODE] == "document.store_failed"
         assert telemetry.events("document.available") == []
@@ -179,13 +173,11 @@ def test_a_malformed_session_header_is_ignored(client, as_user, mocker):
 def test_a_change_to_a_lib_module_changes_the_renderer_fingerprint(monkeypatch, tmp_path):
     app_dir = tmp_path  # transcribe_api
     (app_dir / "documents" / "lib").mkdir(parents=True)
-    (app_dir / "data").mkdir()
-    module = app_dir / "documents" / "lib" / "typography.py"
+    module = app_dir / "documents" / "lib" / "markdown_to_blocks.py"
     module.write_text("SIZE = 11\n")
     monkeypatch.setattr(versioning, "_APP_DIR", app_dir)
     monkeypatch.setattr(versioning, "_LIB_DIR", app_dir / "documents" / "lib")
     monkeypatch.setattr(versioning, "_PACKAGE_DIR", app_dir / "documents")
-    monkeypatch.setattr(versioning, "_ASSETS", ())
     before = versioning._compute_renderer_digest()
     module.write_text("SIZE = 12\n")
     assert versioning._compute_renderer_digest() != before
