@@ -199,7 +199,14 @@ def kept_apart(content: dict[str, Any]) -> dict[str, Any]:
         raw = by_id.get(list_id) or {}
         parts = LISTS[list_id][1]
         out = []
-        for rank, item in enumerate(raw.get("items") or [], start=1):
+        items = list(raw.get("items") or [])
+        ids = {str(item.get("id")) for item in items}
+        items.extend(
+            item
+            for item in _as_list(list_id, _rows(content, list_id), "")["items"]
+            if item["id"] not in ids
+        )
+        for rank, item in enumerate(items, start=1):
             values = item.get("values") or {}
             row = {
                 "id": item.get("id"),
