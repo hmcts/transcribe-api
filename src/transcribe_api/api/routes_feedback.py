@@ -14,7 +14,8 @@ ends the report. One request, so a report is never handed on without the recordi
 the report in headers beside a recording, because the firewall reads headers too. Plain JSON is accepted
 for tests and tools, without a recording. Any other type is 415; a report over 16 KiB, or a recording over
 64 MiB, 413. A sender may send 10 reports an hour and 30 a day (429); a refused report counts too. What a
-report may hold, and which hearing it may name, is domain/feedback.py.
+report may hold, and which hearing it may name, is domain/feedback.py. An accepted report is kept with its
+recording (domain/feedback_store.py), or refused with 503 if it cannot be.
 """
 
 from __future__ import annotations
@@ -34,8 +35,8 @@ from starlette.requests import ClientDisconnect
 
 from transcribe_api.api.routes_dictation_privileged import _inlined_schema
 from transcribe_api.api.routes_recording import limiter
-from transcribe_api.domain import feature_flags, feedback
-from transcribe_api.domain.audit import DENIED, SUCCESS, deferred_audit, record_audit
+from transcribe_api.domain import feature_flags, feedback, feedback_store
+from transcribe_api.domain.audit import DENIED, FAILED, SUCCESS, deferred_audit, record_audit
 from transcribe_api.domain.auth.auth_models_dictation import AuthenticatedUser
 from transcribe_api.domain.auth.context import check_advisory_headers, context_of
 from transcribe_api.domain.auth.dependencies_dictation import signed_in_endpoint
@@ -213,7 +214,8 @@ async def send_feedback(
     contacted, for a problem whether they can carry on, and unless they chose not to send them the page's
     details (the browser's technical details, and a hearing of the sender's by its ids). A problem or an
     idea may bring a screen recording. 404 for a hearing the sender cannot read, 409 (``context_changed``)
-    for one named from a tab still showing another context, 422 for anything else the body may not hold."""
+    for one named from a tab still showing another context, 422 for anything else the body may not hold,
+    503 if the report could not be kept."""
     response.headers["Cache-Control"] = "no-store"
     recording = await asyncio.to_thread(SpooledTemporaryFile, max_size=_RECORDING_IN_MEMORY_BYTES)
     with recording:
@@ -244,8 +246,21 @@ async def send_feedback(
             api_version=APP_VERSION,
             request_id=get_request_id(),
         )
+        try:
+            await feedback_store.keep(report, recording if recorded else None)
+        except feedback_store.NotKeptError:
+            async with deferred_audit():
+                record_audit(
+                    "feedback.submit",
+                    actor_id=sender.id,
+                    outcome=FAILED,
+                    object_type="feedback",
+                    object_id=report.id,
+                    detail={**feedback.audit_detail(report), "reason": "not_kept"},
+                )
+            raise HTTPException(status_code=503, detail="The report could not be sent. Try again.") from None
         handed = await asyncio.to_thread(feedback.hand_on, report, recording if recorded else None)
-    # Awaited, so the row is written before the 201: it is the only record a report was sent.
+    # Awaited, so the row is written before the 201.
     async with deferred_audit():
         record_audit(
             "feedback.submit",

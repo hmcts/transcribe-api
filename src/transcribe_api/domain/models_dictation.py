@@ -1,4 +1,4 @@
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from enum import StrEnum
 from typing import Literal
 from uuid import UUID, uuid4
@@ -286,6 +286,42 @@ class SystemFeatureFlag(SQLModel, table=True):
     value: bool
     updated_at: datetime = Field(default_factory=lambda: datetime.now(UTC), sa_type=DateTime(timezone=True))
     updated_by: UUID | None = Field(default=None, foreign_key="user.id")
+
+
+class StoredFeedbackReport(SQLModel, table=True):
+    """A report of a problem, or feedback, sent from inside BenchNotes (DIAAT-461, 0023): what
+    domain/feedback.FeedbackReport holds, read in Admin by a SystemAdministrator. Its screen recording
+    is the blob ``recording_blob`` in the audio container. Both are deleted FEEDBACK_RETENTION_DAYS
+    after the report was received (domain/feedback_store.py)."""
+
+    __tablename__ = "feedback_report"
+    __table_args__ = (
+        CheckConstraint("kind IN ('problem', 'idea', 'praise')", name="ck_feedback_report_kind"),
+        CheckConstraint("impact IN ('stuck', 'slowed_down', 'minor')", name="ck_feedback_report_impact"),
+    )
+
+    id: UUID = Field(primary_key=True, nullable=False)
+    received_at: datetime = Field(index=True, sa_type=DateTime(timezone=True))
+    sender_id: UUID = Field(foreign_key="user.id")
+    may_contact: bool
+    # The context it was sent in: only when the sender sent the page's details.
+    jurisdiction: str | None = Field(default=None, max_length=16)
+    role: str | None = Field(default=None, max_length=32)
+    kind: str = Field(max_length=16)
+    impact: str | None = Field(default=None, max_length=16)
+    description: str
+    hearing_id: UUID | None = Field(default=None)
+    day_id: UUID | None = Field(default=None)
+    day_date: date | None = Field(default=None)
+    day_status: str | None = Field(default=None, max_length=32)
+    technical: dict | None = Field(default=None, sa_column=Column(JSONB(none_as_null=True), nullable=True))
+    recording_blob: str | None = Field(default=None, max_length=128)
+    recording_mime_type: str | None = Field(default=None, max_length=32)
+    recording_seconds: float | None = Field(default=None)
+    recording_with_voice: bool | None = Field(default=None)
+    recording_bytes: int | None = Field(default=None)
+    api_version: str
+    request_id: str | None = Field(default=None)
 
 
 # Association table for many-to-many relationship between Transcription and Tag

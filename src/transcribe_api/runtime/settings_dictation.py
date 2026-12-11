@@ -1,7 +1,7 @@
 import os
 from functools import cache
 
-from pydantic import field_validator, model_validator
+from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -56,8 +56,10 @@ class Settings(BaseSettings):
     # hearing transcript are recognised when it is read). Off: transcripts are returned as before.
     TRANSCRIPT_ANNOUNCEMENTS: bool = False
     # DIAAT-461: the default of the flag `feedback_reports` (reports of a problem or feedback from
-    # inside BenchNotes). Off until a report has somewhere agreed to go.
+    # inside BenchNotes).
     FEEDBACK_REPORTS: bool = False
+    # DIAAT-461: how many days a feedback report and its screen recording are kept.
+    FEEDBACK_RETENTION_DAYS: int = Field(default=30, ge=1, le=365)
     # DIAAT-373: signs the BenchNotes access token (domain/auth/app_token.py). Required
     # outside local and test (the API refuses to start without it): at least 32 characters.
     # Generate: python -c "import secrets; print(secrets.token_urlsafe(48))"

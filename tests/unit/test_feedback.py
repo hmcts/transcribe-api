@@ -3,7 +3,8 @@
 Who may send one (anyone signed in, with or without a context), the flag that switches it off, the body's
 type and size, what each field may hold, the hearing a report may name (the sender's own, in the
 jurisdiction they act in, with ``recording.own`` there), the limits, and what is audited. The description is
-the only free text: it never comes back in an error and never reaches a log or an audit row.
+the only free text: it never comes back in an error and never reaches a log or an audit row. An accepted
+report is kept, with its recording, or refused.
 """
 
 from __future__ import annotations
@@ -22,17 +23,19 @@ import pytest
 from fastapi import HTTPException
 from hmcts_otel.testing import capture_telemetry
 from pydantic import ValidationError
-from sqlmodel import Session, SQLModel
+from sqlalchemy.exc import IntegrityError
+from sqlmodel import Session, SQLModel, select
 from starlette.requests import ClientDisconnect
 
 from tests.unit import auth_fixtures as af
 from tests.unit.admin_fixtures import JUDGE, LTM, SYSTEM, make_world
+from tests.unit.feedback_fixtures import fake_recordings
 from tests.unit.recording.unit import async_upload_helpers  # noqa: F401 -- stores JSONB as JSON on SQLite
 from transcribe_api.api import routes_feedback
 from transcribe_api.api.routes_feedback import MAX_REPORT_BYTES
 from transcribe_api.api.routes_recording import limiter
-from transcribe_api.domain import audit, feedback, hearings
-from transcribe_api.domain.models_dictation import Jurisdiction
+from transcribe_api.domain import audit, feedback, feedback_store, hearings
+from transcribe_api.domain.models_dictation import Jurisdiction, StoredFeedbackReport
 from transcribe_api.domain.models_recording import Hearing, JobStatus, SpeechBatchJob
 from transcribe_api.runtime import settings_dictation
 from transcribe_api.runtime.security_events import (
@@ -43,6 +46,7 @@ from transcribe_api.runtime.security_events import (
     EVENT_OWNERSHIP_VIOLATION,
 )
 from transcribe_api.runtime.telemetry import configure_telemetry
+from transcribe_api.runtime.version import APP_VERSION
 
 pytestmark = pytest.mark.real_jurisdictions
 
@@ -52,8 +56,15 @@ REQUEST_ID = "3f2a9c1b-0d4e-4f6a-9b8c-7d6e5f4a3b2c"
 
 
 @pytest.fixture
-def world(jurisdiction_db, monkeypatch):
-    SQLModel.metadata.create_all(jurisdiction_db, tables=[Hearing.__table__, SpeechBatchJob.__table__])
+def recordings(monkeypatch):
+    return fake_recordings(monkeypatch)
+
+
+@pytest.fixture
+def world(jurisdiction_db, monkeypatch, recordings):
+    SQLModel.metadata.create_all(
+        jurisdiction_db, tables=[Hearing.__table__, SpeechBatchJob.__table__, StoredFeedbackReport.__table__]
+    )
     limiter.reset()
     yield make_world(jurisdiction_db, monkeypatch)
     af.unstub_entra()
@@ -865,3 +876,149 @@ def test_plain_json_is_read_whole_new_lines_and_all(world, cast, switched_on):
     response = as_judge(cast.judge, json.dumps(report(), indent=2), content_type="application/json")
 
     assert response.status_code == 201, response.text
+
+
+# --- kept in BenchNotes -------------------------------------------------------------------------------
+
+
+def kept(world) -> list[StoredFeedbackReport]:
+    with Session(world.engine) as session:
+        return list(session.exec(select(StoredFeedbackReport)))
+
+
+def test_a_report_is_kept_as_the_api_knows_it(world, cast, switched_on, recordings):
+    hearing_id, day_id = hearing_of(world, cast.judge)
+    body = report(impact="stuck", hearing={"hearing_id": str(hearing_id), "day_id": str(day_id)})
+
+    response = as_judge(cast.judge, body)
+
+    assert response.status_code == 201, response.text
+    (row,) = kept(world)
+    assert row.id == UUID(response.json()["id"])
+    assert (row.sender_id, row.may_contact, row.jurisdiction, row.role) == (cast.judge.user_id, True, "IAC", JUDGE)
+    assert (row.kind, row.impact, row.description) == ("problem", "stuck", TEXT)
+    assert (row.hearing_id, row.day_id, row.day_date, row.day_status) == (
+        hearing_id,
+        day_id,
+        date(2026, 12, 3),
+        "failed",
+    )
+    assert row.technical == technical()
+    assert row.api_version == APP_VERSION
+    assert row.recording_blob is None and row.recording_bytes is None and row.recording_seconds is None
+    assert recordings.blobs == {}
+
+
+def test_without_the_pages_details_a_report_is_kept_without_a_context(world, cast, switched_on):
+    assert as_judge(cast.judge, report(kind="idea", technical=None, may_contact=False)).status_code == 201
+
+    (row,) = kept(world)
+    assert (row.kind, row.impact, row.may_contact) == ("idea", None, False)
+    assert (row.jurisdiction, row.role, row.technical, row.hearing_id) == (None, None, None, None)
+
+
+@pytest.mark.parametrize(("mime_type", "data", "extension"), [("video/webm", WEBM, "webm"), ("video/mp4", MP4, "mp4")])
+def test_a_recording_is_kept_beside_its_report(world, cast, switched_on, recordings, mime_type, data, extension):
+    body = report(recording=recording(mime_type=mime_type, with_voice=False))
+
+    response = as_judge(cast.judge, with_recording(body, data))
+
+    assert response.status_code == 201, response.text
+    name = f"feedback/{response.json()['id']}.{extension}"
+    (row,) = kept(world)
+    assert (row.recording_blob, row.recording_mime_type, row.recording_seconds, row.recording_with_voice) == (
+        name,
+        mime_type,
+        48.2,
+        False,
+    )
+    assert row.recording_bytes == len(data)
+    assert (recordings.blobs[name].data, recordings.blobs[name].content_type) == (data, mime_type)
+
+
+def test_a_recording_on_disk_is_kept_whole_and_handed_on_whole_after(world, cast, switched_on, recordings, monkeypatch):
+    monkeypatch.setattr(routes_feedback, "_RECORDING_IN_MEMORY_BYTES", 16)
+    monkeypatch.setattr(feedback_store, "_READ_BYTES", 100)
+    handed_on = keep_what_is_handed_on(monkeypatch)
+    data = WEBM + bytes(range(256)) * 4
+
+    response = as_judge(cast.judge, with_recording(report(recording=recording()), data))
+
+    assert response.status_code == 201, response.text
+    (stored,) = recordings.blobs.values()
+    assert stored.data == data
+    ((_, recorded),) = handed_on
+    assert recorded == data
+
+
+def test_a_report_whose_recording_cannot_be_kept_is_refused_and_nothing_of_it_is_kept(
+    world, cast, switched_on, recordings, monkeypatch
+):
+    handed_on = keep_what_is_handed_on(monkeypatch)
+    recordings.refuse_writes = True
+
+    response = as_judge(cast.judge, with_recording(report(recording=recording()), WEBM))
+
+    assert response.status_code == 503, response.text
+    assert response.json()["detail"] == "The report could not be sent. Try again."
+    assert (kept(world), recordings.blobs, handed_on) == ([], {}, [])
+    (row,) = world.audit("feedback.submit")
+    assert (row.outcome, row.object_type, row.detail["reason"]) == ("failed", "feedback", "not_kept")
+
+
+def test_a_recording_stored_though_storing_it_seemed_to_fail_is_deleted_again(
+    world, cast, switched_on, recordings, monkeypatch
+):
+    handed_on = keep_what_is_handed_on(monkeypatch)
+    recordings.fail_after_writing = True
+
+    response = as_judge(cast.judge, with_recording(report(recording=recording()), WEBM))
+
+    assert response.status_code == 503, response.text
+    assert (kept(world), recordings.blobs, handed_on) == ([], {}, [])
+
+
+def test_a_report_that_cannot_be_kept_takes_its_recording_with_it_and_logs_none_of_its_text(
+    world, cast, switched_on, recordings, monkeypatch, caplog
+):
+    caplog.set_level(logging.DEBUG)
+
+    def refuse(row):
+        raise IntegrityError(f"INSERT INTO feedback_report VALUES ({row.description!r})", None, Exception())
+
+    monkeypatch.setattr(feedback_store, "_insert", refuse)
+
+    response = as_judge(cast.judge, with_recording(report(recording=recording()), WEBM))
+
+    assert response.status_code == 503, response.text
+    assert recordings.blobs == {}
+    assert "select the reason" not in caplog.text
+    (row,) = world.audit("feedback.submit")
+    assert row.outcome == "failed"
+    assert row.detail == {
+        "kind": "problem",
+        "recording": True,
+        "duration_seconds": 48.2,
+        "with_voice": True,
+        "failed_calls": 1,
+        "reason": "not_kept",
+    }
+
+
+def test_a_recording_left_behind_by_a_report_that_was_not_kept_is_logged_without_its_text(
+    world, cast, switched_on, recordings, monkeypatch, caplog
+):
+    caplog.set_level(logging.DEBUG)
+
+    def refuse(row):
+        raise OSError(row.description)
+
+    monkeypatch.setattr(feedback_store, "_insert", refuse)
+    recordings.refuse_deletes = True
+
+    response = as_judge(cast.judge, with_recording(report(recording=recording()), WEBM))
+
+    assert response.status_code == 503, response.text
+    assert len(recordings.blobs) == 1
+    assert "A feedback recording was left behind" in caplog.text
+    assert "select the reason" not in caplog.text

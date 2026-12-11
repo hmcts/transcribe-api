@@ -14,7 +14,8 @@ value typed into an address (a tag's name) is never kept. A page is checked only
 web's pages take only ids and a jurisdiction code in their addresses, and a test there fails if a page is
 added whose address could hold more.
 
-Where an accepted report goes is not decided yet (``hand_on``).
+An accepted report is kept in BenchNotes with its recording (domain/feedback_store.py). ``hand_on`` is what
+else becomes of it.
 
 A hearing is named by its ids only. It must be the sender's own, in the jurisdiction they act in, with
 ``recording.own`` there, as for reading it (api/routes_recording.py); anything else is the 404 of an
@@ -294,9 +295,8 @@ def is_recording_of(mime_type: str, start: bytes) -> bool:
 
 
 def hand_on(report: FeedbackReport, recording: IO[bytes] | None) -> HandedOn:
-    """Where an accepted report and its recording go: not decided yet (a Jira ticket, kept for an Admin tab,
-    or both). Until it is, both are dropped, only the report's audit row remains, and no ticket or alert is
-    claimed."""
+    """What else becomes of a report once it is kept: a Jira ticket, and an alert to the team when the
+    sender is stuck. Neither is built yet, so neither is claimed."""
     return HandedOn()
 
 

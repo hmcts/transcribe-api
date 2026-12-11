@@ -118,7 +118,13 @@ def test_the_system_administrators_permissions_apply_only_in_its_own_context(aud
     """DIAAT-403: a SystemAdministrator acting as a Judge is a Judge, and nothing more."""
     sysadmin_judge = _user("Judge", sysadmin=True)
     assert _run(require_permission("dictation.use"), sysadmin_judge) is sysadmin_judge
-    for permission in ("security.alert_test", "feature_flags.manage", "admin.access", "jurisdiction_super_admin.assign"):
+    for permission in (
+        "security.alert_test",
+        "feature_flags.manage",
+        "admin.access",
+        "jurisdiction_super_admin.assign",
+        "feedback.read",
+    ):
         with pytest.raises(Exception) as refused:
             _run(require_permission(permission), sysadmin_judge)
         assert refused.value.detail["code"] == "permission_denied"

@@ -543,6 +543,8 @@ def test_a_system_administrator_has_only_the_system_routes_and_the_admin_landing
         ("PATCH", "/api/admin/assignments/{assignment_id}"),  # the test group, by the same rules
         ("GET", "/api/admin/feature-flags"),  # feature_flags.manage (DIAAT-392)
         ("PUT", "/api/admin/feature-flags/{name}"),
+        ("GET", "/api/admin/feedback"),  # feedback.read (DIAAT-461)
+        ("GET", "/api/admin/feedback/{report_id}/recording"),
     }
 
 

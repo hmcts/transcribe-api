@@ -2,7 +2,7 @@
 
 import logging
 import mimetypes
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterable, AsyncIterator
 from pathlib import Path
 from urllib.parse import quote
 
@@ -221,6 +221,41 @@ class AsyncAzureBlobManager:
             return False
         else:
             return True
+
+    async def create_blob_from_chunks(
+        self,
+        chunks: AsyncIterable[bytes],
+        length: int,
+        blob_name: str,
+        content_type: str,
+        container_name: str | None = None,
+    ) -> bool:
+        """Create a blob from chunks the caller reads (async), in 4 MiB blocks as create_blob_from_file
+        uploads a file, so a caller can read a file off the event loop. Never replaces a blob: False if
+        one exists, or on any other failure (logged)."""
+        container = container_name or self.container_name
+        container_safe = _sanitize_for_log(container)
+        blob_safe = _sanitize_for_log(blob_name)
+        try:
+            async with self._blob_service_client(
+                max_single_put_size=_FILE_UPLOAD_BLOCK_BYTES,
+                max_block_size=_FILE_UPLOAD_BLOCK_BYTES,
+            ) as blob_service:
+                blob_client = blob_service.get_blob_client(container=container, blob=blob_name)
+                await blob_client.upload_blob(
+                    chunks,
+                    length=length,
+                    overwrite=False,
+                    content_settings=ContentSettings(content_type=content_type),
+                )
+        except ResourceExistsError:
+            logger.warning(f"Blob already exists: {container_safe}/{blob_safe}")
+            return False
+        except Exception as e:
+            logger.error(f"Failed to create blob {container_safe}/{blob_safe}: {_sanitize_for_log(e)}")
+            return False
+        logger.info(f"Successfully created blob: {container_safe}/{blob_safe}")
+        return True
 
     async def delete_blob(
         self, blob_name: str, container_name: str | None = None, delete_snapshots: str = "include"

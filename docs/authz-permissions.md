@@ -40,7 +40,7 @@ legal-wording routes).
 | accounts.manage | | | | yes | |
 | jurisdiction.create, jurisdictions.manage, jurisdiction.wording.edit, jurisdiction.features, jurisdiction_admin.assign | | | | yes | |
 | jurisdiction_super_admin.assign | | | | | yes |
-| feature_flags.manage, system.settings, security.alert_test | | | | | yes |
+| feature_flags.manage, system.settings, security.alert_test, feedback.read | | | | | yes |
 | recording.any.read, recording.any.edit, recording.any.delete, dictation.any.read | nobody | | | | |
 
 Every role a user acts in is one they were given (DIAAT-406): none is derived from another. A JurisdictionAdministrator is not offered
@@ -140,6 +140,8 @@ the shared routes.)
 | `POST` | `/api/admin/access-requests/{request_id}/reject` | `access.approve` | JA |
 | `GET` | `/api/admin/feature-flags` | `feature_flags.manage` | sysadmin |
 | `PUT` | `/api/admin/feature-flags/{name}` | `feature_flags.manage` | sysadmin |
+| `GET` | `/api/admin/feedback` | `feedback.read` | sysadmin |
+| `GET` | `/api/admin/feedback/{report_id}/recording` | `feedback.read` | sysadmin |
 | `GET` | `/api/admin/jurisdictions` | `jurisdictions.manage` | JSA |
 | `GET` | `/api/admin/jurisdictions/wording-keys` | `jurisdictions.manage` | JSA |
 | `PUT` | `/api/admin/jurisdictions/{code}` | `jurisdictions.manage` (creating, renaming, enabling or disabling, moving between stages, display name and service: and `jurisdiction.create`) | JSA |

@@ -84,8 +84,11 @@ AUDIT_ACTIONS_APP = (
     "hearing.add_recording",
     "hearing.edit",
     "hearing.delete",
-    # DIAAT-461: a report of a problem or feedback was sent (its kind; never its text).
+    # DIAAT-461: a report of a problem or feedback was sent (its kind; never its text); a
+    # SystemAdministrator read the reports kept (which kind, how many), or played one's recording.
     "feedback.submit",
+    "feedback.view",
+    "feedback.play",
 )
 AUDIT_ACTIONS = AUDIT_ACTIONS_AUTH_LIBRARY + AUDIT_ACTIONS_APP
 

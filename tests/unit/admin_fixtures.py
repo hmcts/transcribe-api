@@ -37,6 +37,7 @@ def build_app() -> FastAPI:
     import transcribe_api.api.routes_dictation
     from transcribe_api.api import (
         routes_access_requests,
+        routes_admin_feedback,
         routes_admin_flags,
         routes_admin_users,
         routes_dictation_privileged,
@@ -59,6 +60,7 @@ def build_app() -> FastAPI:
         routes_dictation_privileged.router,
         routes_admin_users.router,
         routes_admin_flags.router,
+        routes_admin_feedback.router,
         routes_access_requests.router,
         routes_access_requests.admin_router,
         routes_feedback.router,
