@@ -103,6 +103,7 @@ def list_admin_users(
     search: str | None = Query(default=None, max_length=200),
     jurisdiction: str | None = Query(default=None, max_length=16),
     role: str | None = Query(default=None, max_length=64),
+    tester: bool = Query(default=False),
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=25, ge=1, le=200),
     admin_user: User = Depends(require_permission("users.manage", "jurisdiction_admin.assign", "jurisdiction_super_admin.assign")),
@@ -112,11 +113,18 @@ def list_admin_users(
     ``search`` of three characters or more matches any user who has signed in, so they can be
     added (their assignments elsewhere are not shown). A JurisdictionSuperAdministrator or
     SystemAdministrator lists everyone. ``jurisdiction=`` and ``role=`` narrow the list to those who
-    hold a role there."""
+    hold a role there; ``tester=true`` to those in its test group."""
     response.headers["Cache-Control"] = "no-store"
     with Session(db_connection.get_engine()) as session:
         result = user_admin.list_users(
-            session, admin_user, search=search, jurisdiction=jurisdiction, role=role, page=page, page_size=page_size
+            session,
+            admin_user,
+            search=search,
+            jurisdiction=jurisdiction,
+            role=role,
+            page=page,
+            page_size=page_size,
+            tester=tester,
         )
     return AdminUsersResponse(
         items=[
@@ -173,6 +181,24 @@ def delete_assignment(
     with Session(db_connection.get_engine()) as session:
         user_admin.delete_assignment(session, admin_user, assignment_id)
     return Response(status_code=204)
+
+
+class AssignmentUpdate(BaseModel):
+    # In the jurisdiction's test group: sees it, and its templates, while they are at stage "test".
+    tester: bool
+
+
+@router.patch("/assignments/{assignment_id}", response_model=AssignmentOut)
+def update_assignment(
+    assignment_id: UUID,
+    body: AssignmentUpdate,
+    admin_user: User = Depends(_ASSIGN),
+) -> AssignmentOut:
+    """Put a Judge or LegalTextManager role in the jurisdiction's test group, or take it out. The same
+    rules as giving the role: 404 for an unknown id, 403 for what the rules refuse, 400 for any other role."""
+    with Session(db_connection.get_engine()) as session:
+        view = user_admin.set_tester(session, admin_user, assignment_id, tester=body.tester)
+    return _assignment(view)
 
 
 @router.post("/users/{user_id}/deactivate", status_code=204)

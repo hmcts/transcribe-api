@@ -107,6 +107,7 @@ from transcribe_api.domain.models_dictation import (
     Transcription,
     TranscriptionJob,
     User,
+    judge_display_name,
 )
 from transcribe_api.domain.provenance_dictation import decision_document_provenance
 from transcribe_api.runtime.blob_dictation import AsyncAzureBlobManager, _redact_blob_path, _sanitize_for_log
@@ -1394,7 +1395,7 @@ async def save_live_transcription_submission(
             },
         )
     plan = await asyncio.to_thread(
-        _uploaded_template_plan, request, jurisdiction, current_user.id, current_user.name or ""
+        _uploaded_template_plan, request, jurisdiction, current_user.id, judge_display_name(current_user)
     )
     # DIAAT-276: the submission is a journey; the transcription it creates is related
     # on the transcript.available event.

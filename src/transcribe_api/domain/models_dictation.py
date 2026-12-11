@@ -86,12 +86,21 @@ class User(BaseTable, table=True):
     active_jurisdiction_id: UUID | None = Field(default=None, foreign_key="jurisdiction.id")
     # 0009 (DIAAT-382): display name from the sign-in (Entra ``name`` claim).
     name: str | None = Field(default=None)
+    # 0022: how the judge wants their name shown on hearing documents, set by themselves (POST
+    # /api/user). NULL until they set it: then the sign-in name is used, and they are asked.
+    preferred_name: str | None = Field(default=None, max_length=200)
     # 0009: a deactivated user is refused at sign-in and never re-enabled by it.
     is_active: bool = Field(default=True)
     # 0014 (DIAAT-407): the Entra SystemAdministrator claim of their latest sign-in. Grants nothing (the
     # token's claim does that); it lets an administrator's request tell that the account holds it.
     sysadmin: bool = Field(default=False, sa_column_kwargs={"server_default": text("false")})
     transcriptions: list["Transcription"] = Relationship(back_populates="user")
+
+
+def judge_display_name(user: object) -> str:
+    """How the judge's name is shown on hearing documents (``{{Judge}}``): the name they chose
+    (``preferred_name``), else their sign-in name, else nothing."""
+    return (getattr(user, "preferred_name", None) or getattr(user, "name", None) or "").strip()
 
 
 class Jurisdiction(SQLModel, table=True):

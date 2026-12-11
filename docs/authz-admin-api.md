@@ -56,10 +56,11 @@ that exactly those are accepted.
 ## Roles
 
 `GET /api/admin/roles` (`users.manage`, `jurisdiction_admin.assign` or `jurisdiction_super_admin.assign`): the roles the caller may
-assign, to others or to themselves, never `SystemAdministrator`. One shape, pinned by a test.
+assign, to others or to themselves, never `SystemAdministrator`; `tester_roles`, those of them that can be put in a jurisdiction's
+test group. One shape, pinned by a test.
 
 ```json
-{"roles": ["Judge", "LegalTextManager"]}
+{"roles": ["Judge", "LegalTextManager"], "tester_roles": ["Judge", "LegalTextManager"]}
 ```
 
 That is a JurisdictionAdministrator's. A JurisdictionSuperAdministrator gets `["JurisdictionAdministrator"]`; a SystemAdministrator
@@ -127,6 +128,11 @@ curl -s -X POST localhost:8000/api/admin/assignments -H "Authorization: Bearer $
 `DELETE /api/admin/assignments/{id}`: **204**. A user's assignment, or a pending one (by the id the user list gave it; the person then gets nothing
 at first sign-in). 404 `assignment_not_found`, 403 per the rules.
 
+`PATCH /api/admin/assignments/{id}` with `{"tester": true|false}`: **200**, the assignment. Puts a Judge or LegalTextManager role in its
+jurisdiction's test group, or takes it out: the test group sees the jurisdiction, and its templates, while they are at stage `test`. The same rules
+as giving the role (403), 404 `assignment_not_found`, 400 `invalid_assignment` for any other role. Audited as `test_group.added` or
+`test_group.removed` (nothing, if it already was). `GET /api/admin/users?tester=true` lists only the test group (with `jurisdiction=`, of that one).
+
 A role change reaches the person when their token is next minted (within `APP_JWT_TTL_SECONDS`, 300 s by default; at once for a deactivation, which
 is checked on every request).
 
@@ -157,7 +163,7 @@ and the global changes (appointments of JurisdictionSuperAdministrators, deactiv
 jurisdictions for the JurisdictionSuperAdministrator, in its own for a JurisdictionAdministrator. A role given to an email before its owner first
 signed in is included by the assignment they claimed: each claim is audited as `assignment.claimed` (user and assignment id; not itself listed),
 and every grant and removal records its `assignment_id`. A grant to the same address that was removed before anyone claimed it is not linked. `change`
-is one of `assignment.added`, `assignment.removed`, `user.deactivated`, `user.reactivated`, `membership.leave`, `access_request.approved`,
+is one of `assignment.added`, `assignment.removed`, `test_group.added`, `test_group.removed`, `user.deactivated`, `user.reactivated`, `membership.leave`, `access_request.approved`,
 `access_request.rejected` (an approved request is one row per role).
 
 ```json

@@ -508,7 +508,8 @@ def test_the_roles_endpoint_offers_exactly_the_roles_the_rules_let_the_caller_as
 ):
     actor = getattr(cast, who)
     listed = actor.get("/api/admin/roles", role=as_role, jurisdiction=at)
-    assert listed.status_code == 200 and listed.json() == {"roles": offered}
+    testers = [role for role in offered if role in (JUDGE, LTM)]
+    assert listed.status_code == 200 and listed.json() == {"roles": offered, "tester_roles": testers}
     assert SYSTEM not in listed.json()["roles"]
 
     # What it lists, the caller may assign to someone else (a fresh target each time) ...
@@ -528,8 +529,11 @@ def test_the_roles_endpoint_offers_exactly_the_roles_the_rules_let_the_caller_as
 
 def test_the_roles_endpoint_shape_is_pinned(world, cast):
     body = cast.jsuper.get("/api/admin/roles", role=SUPER).json()
-    assert set(body) == {"roles"} and isinstance(body["roles"], list)
+    assert set(body) == {"roles", "tester_roles"} and isinstance(body["roles"], list)
     assert all(isinstance(role, str) for role in body["roles"])
+    assert body["tester_roles"] == []  # a JurisdictionAdministrator is never in a test group
+    admin = cast.jadmin_iac.get("/api/admin/roles", role=ADMIN, jurisdiction="IAC").json()
+    assert admin["tester_roles"] == [r for r in admin["roles"] if r in (JUDGE, LTM)] and admin["tester_roles"]
     assert cast.judge.get("/api/admin/roles", role=JUDGE, jurisdiction="IAC").status_code == 403
 
 
@@ -633,3 +637,112 @@ def test_assigning_the_same_email_twice_is_a_409(world, cast):
     assert cast.jadmin_iac.post("/api/admin/assignments", role=ADMIN, jurisdiction="IAC", json=body).status_code == 201
     again = cast.jadmin_iac.post("/api/admin/assignments", role=ADMIN, jurisdiction="IAC", json=body)
     assert again.status_code == 409 and code(again) == "already_assigned"
+
+
+# --- The jurisdiction's test group: the tester flag of a Judge or LegalTextManager role --------------------
+
+
+def set_tester(actor: Person, assignment_id: UUID, tester: bool, **context):
+    return actor.patch(f"/api/admin/assignments/{assignment_id}", json={"tester": tester}, **context)
+
+
+def _tester(world, assignment_id: UUID) -> bool:
+    with Session(world.engine) as session:
+        return session.get(RoleAssignment, UUID(str(assignment_id))).tester
+
+
+@pytest.mark.parametrize("role", [JUDGE, LTM])
+def test_a_jurisdiction_administrator_puts_a_role_in_the_test_group_and_takes_it_out(world, cast, role):
+    world.give(cast.bob, "IAC", role)
+    assignment_id = _assignment_id(world, cast.bob, "IAC", role)
+
+    added = set_tester(cast.jadmin_iac, assignment_id, True, role=ADMIN, jurisdiction="IAC")
+    assert added.status_code == 200, added.text
+    assert added.json() == {
+        "id": str(assignment_id),
+        "jurisdiction": {"code": "IAC", "name": "Immigration and Asylum Chamber"},
+        "role": role,
+        "tester": True,
+    }
+    assert _tester(world, assignment_id) is True
+    (row,) = world.audit("test_group.added")
+    assert row.active_role == ADMIN and row.detail["role"] == role
+    assert row.detail["target_user_id"] == str(cast.bob.user_id)
+    assert row.detail["assignment_id"] == str(assignment_id)
+
+    # Again: nothing changes, nothing more is audited.
+    assert set_tester(cast.jadmin_iac, assignment_id, True, role=ADMIN, jurisdiction="IAC").status_code == 200
+    assert len(world.audit("test_group.added")) == 1
+
+    removed = set_tester(cast.jadmin_iac, assignment_id, False, role=ADMIN, jurisdiction="IAC")
+    assert removed.status_code == 200 and removed.json()["tester"] is False
+    assert _tester(world, assignment_id) is False
+    assert len(world.audit("test_group.removed")) == 1
+
+
+def test_the_test_group_follows_the_same_rules_as_giving_the_role(world, cast):
+    world.give(cast.bob, "ET", JUDGE)
+    world.give(cast.bob, "IAC", ADMIN)
+    et_judge = _assignment_id(world, cast.bob, "ET", JUDGE)
+    iac_admin = _assignment_id(world, cast.bob, "IAC", ADMIN)
+
+    other = set_tester(cast.jadmin_iac, et_judge, True, role=ADMIN, jurisdiction="IAC")
+    assert other.status_code == 403 and code(other) == "jurisdiction_not_in_scope"
+    for actor, context in ((cast.jsuper, {"role": SUPER}), (cast.sysadmin, {})):
+        refused = set_tester(actor, et_judge, True, **context)
+        assert refused.status_code == 403 and code(refused) == "assignment_not_allowed"
+    judge = set_tester(cast.judge, et_judge, True, role=JUDGE, jurisdiction="IAC")
+    assert judge.status_code == 403
+    assert _tester(world, et_judge) is False
+
+    # Only a Judge or LegalTextManager is in a test group: an administrator sees the jurisdiction anyway.
+    admin = set_tester(cast.jsuper, iac_admin, True, role=SUPER)
+    assert admin.status_code == 400 and code(admin) == "invalid_assignment"
+    assert _tester(world, iac_admin) is False
+
+    unknown = set_tester(cast.jadmin_et, uuid4(), True, role=ADMIN, jurisdiction="ET")
+    assert unknown.status_code == 404 and code(unknown) == "assignment_not_found"
+    assert world.audit("test_group.added") == []
+
+
+def test_a_pending_assignment_can_be_put_in_the_test_group(world, cast):
+    created = assign(cast.jadmin_iac, None, "IAC", JUDGE, as_role=ADMIN, at="IAC", email="new.judge@justice.gov.uk")
+    assert created.status_code == 201, created.text
+    assignment_id = UUID(created.json()["id"])
+
+    assert set_tester(cast.jadmin_iac, assignment_id, True, role=ADMIN, jurisdiction="IAC").status_code == 200
+    assert _tester(world, assignment_id) is True
+
+
+def test_the_user_list_shows_the_test_group_and_lists_only_it_with_tester(world, cast):
+    world.give(cast.bob, "IAC", JUDGE)
+    assert assign(
+        cast.jadmin_iac, None, "IAC", JUDGE, as_role=ADMIN, at="IAC", email="pending.tester@justice.gov.uk", tester=True
+    ).json()["tester"] is True
+    set_tester(cast.jadmin_iac, _assignment_id(world, cast.bob, "IAC", JUDGE), True, role=ADMIN, jurisdiction="IAC")
+
+    everyone = cast.jadmin_iac.get("/api/admin/users", role=ADMIN, jurisdiction="IAC").json()["items"]
+    shown = {u["email"]: [(a["role"], a["tester"]) for a in u["assignments"]] for u in everyone}
+    assert shown[cast.bob.email] == [(JUDGE, True)]
+    assert shown[cast.judge.email] == [(JUDGE, False)]
+
+    group = cast.jadmin_iac.get(
+        "/api/admin/users", params={"tester": "true"}, role=ADMIN, jurisdiction="IAC"
+    ).json()
+    assert sorted(u["email"] for u in group["items"]) == sorted([cast.bob.email, "pending.tester@justice.gov.uk"])
+    assert group["total"] == 2
+
+
+def test_the_test_group_changes_are_in_the_role_history(world, cast):
+    world.give(cast.bob, "IAC", JUDGE)
+    assignment_id = _assignment_id(world, cast.bob, "IAC", JUDGE)
+    set_tester(cast.jadmin_iac, assignment_id, True, role=ADMIN, jurisdiction="IAC")
+    set_tester(cast.jadmin_iac, assignment_id, False, role=ADMIN, jurisdiction="IAC")
+
+    history = cast.jadmin_iac.get(
+        "/api/admin/role-history", params={"user": str(cast.bob.user_id)}, role=ADMIN, jurisdiction="IAC"
+    ).json()["items"]
+    assert [(h["change"], h["role"], h["jurisdiction"]) for h in history] == [
+        ("test_group.removed", JUDGE, "IAC"),
+        ("test_group.added", JUDGE, "IAC"),
+    ]

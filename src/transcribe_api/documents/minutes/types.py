@@ -1,8 +1,9 @@
+import unicodedata
 import uuid
 from datetime import datetime
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_serializer
+from pydantic import BaseModel, ConfigDict, Field, field_serializer, field_validator
 
 from transcribe_api.domain.models_dictation import (
     TemplateMetadata,
@@ -75,7 +76,22 @@ class StartTranscriptionJobRequest(BaseModel):
 
 class UpdateUserRequest(BaseModel):
     hide_citations: bool | None = None
-    # Add other user fields here as needed
+    # How the judge wants their name shown on hearing documents: one line, not blank.
+    preferred_name: str | None = Field(default=None, max_length=200)
+
+    @field_validator("preferred_name")
+    @classmethod
+    def _one_line_name(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        name = " ".join(value.split())
+        if not name:
+            msg = "Enter the name to show on hearing documents."
+            raise ValueError(msg)
+        if any(unicodedata.category(c) == "Cc" for c in name):
+            msg = "The name can only contain letters, spaces and punctuation."
+            raise ValueError(msg)
+        return name
 
 
 class OnboardingStatusResponse(BaseModel):

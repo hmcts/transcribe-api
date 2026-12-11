@@ -68,6 +68,9 @@ AUDIT_ACTIONS_APP = (
     # DIAAT-383: role assignments and users (the role-change history reads these).
     "assignment.added",
     "assignment.removed",
+    # A role put in, or taken out of, its jurisdiction's test group.
+    "test_group.added",
+    "test_group.removed",
     "user.deactivated",
     "user.reactivated",
     # DIAAT-396: access requests (approved and rejected are in the role-change history).

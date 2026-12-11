@@ -57,12 +57,11 @@ from transcribe_api.domain.auth.authorisation import (
 from transcribe_api.domain.auth.context import error
 from transcribe_api.domain.auth.permissions import (
     GLOBAL_ROLES,
-    ROLE_JUDGE,
     ROLE_JURISDICTION_ADMIN,
     ROLE_JURISDICTION_SUPER_ADMIN,
-    ROLE_LEGAL_TEXT_MANAGER,
     ROLE_SYSTEM_ADMIN,
     STORED_ROLES,
+    TESTER_ROLES,
     assignable_roles,
 )
 from transcribe_api.domain.models_dictation import AuditLog, Jurisdiction, RoleAssignment, User
@@ -74,6 +73,9 @@ ASSIGNMENT_NOT_ALLOWED = "assignment_not_allowed"
 # The audit actions the role-change history is made of (contract section 3).
 CHANGE_ASSIGNMENT_ADDED = "assignment.added"
 CHANGE_ASSIGNMENT_REMOVED = "assignment.removed"
+# Put in, or taken out of, the jurisdiction's test group (the ``tester`` flag of a role there).
+CHANGE_TEST_GROUP_ADDED = "test_group.added"
+CHANGE_TEST_GROUP_REMOVED = "test_group.removed"
 CHANGE_USER_DEACTIVATED = "user.deactivated"
 CHANGE_USER_REACTIVATED = "user.reactivated"
 CHANGE_MEMBERSHIP_LEAVE = "membership.leave"
@@ -82,6 +84,8 @@ CHANGE_REQUEST_REJECTED = "access_request.rejected"
 ROLE_CHANGE_ACTIONS = (
     CHANGE_ASSIGNMENT_ADDED,
     CHANGE_ASSIGNMENT_REMOVED,
+    CHANGE_TEST_GROUP_ADDED,
+    CHANGE_TEST_GROUP_REMOVED,
     CHANGE_USER_DEACTIVATED,
     CHANGE_USER_REACTIVATED,
     CHANGE_MEMBERSHIP_LEAVE,
@@ -335,7 +339,7 @@ def create_assignment(
         raise error(400, "invalid_assignment", f"{role} is global: it has no jurisdiction.")
     if role not in GLOBAL_ROLES and jurisdiction is None:
         raise error(400, "invalid_assignment", f"{role} needs a jurisdiction.")
-    if tester and role not in (ROLE_JUDGE, ROLE_LEGAL_TEXT_MANAGER):
+    if tester and role not in TESTER_ROLES:
         raise error(400, "invalid_assignment", "Only a judge or legal text manager is in a test group.")
     try:
         row = assignment_service.add_assignment(
@@ -398,6 +402,43 @@ def delete_assignment(session: Session, actor: object, assignment_id: UUID) -> N
         extra={"assignment_id": str(assignment_id)},
     )
     session.commit()
+
+
+def set_tester(session: Session, actor: object, assignment_id: UUID, *, tester: bool) -> AssignmentView:
+    """Put a role in a jurisdiction in its test group, or take it out (``tester``): who sees the
+    jurisdiction and its templates while they are at stage "test". The same rules as giving or
+    taking away the role itself; for a Judge or LegalTextManager only (400). Nothing changes, and
+    nothing is audited, if it already was."""
+    row = session.get(RoleAssignment, assignment_id, with_for_update=True)
+    if row is None:
+        raise error(404, "assignment_not_found", "There is no such assignment.")
+    jurisdiction = session.get(Jurisdiction, row.jurisdiction_id) if row.jurisdiction_id else None
+    check_may_change_assignment(
+        actor,
+        role=row.role,
+        jurisdiction_code=jurisdiction.code if jurisdiction else None,
+        target_user_id=row.user_id,
+        adding=True,
+    )
+    if row.role not in TESTER_ROLES:
+        raise error(400, "invalid_assignment", "Only a judge or legal text manager is in a test group.")
+    user = session.get(User, row.user_id) if row.user_id else None
+    if row.tester != tester:
+        row.tester = tester
+        session.add(row)
+        audit_role_change(
+            session,
+            CHANGE_TEST_GROUP_ADDED if tester else CHANGE_TEST_GROUP_REMOVED,
+            actor,
+            jurisdiction=jurisdiction,
+            target_user_id=row.user_id,
+            target_email=row.pending_email,
+            role=row.role,
+            extra={"assignment_id": str(row.id)},
+        )
+        session.commit()
+        session.refresh(row)
+    return _view(row, jurisdiction, user)
 
 
 # ---------------------------------------------------------------------------
@@ -530,6 +571,7 @@ def list_users(
     role: str | None,
     page: int,
     page_size: int,
+    tester: bool = False,
 ) -> UserPage:
     """Users who have signed in, then the pending (email-only) assignments grouped by email.
 
@@ -539,7 +581,8 @@ def list_users(
     users with a role in the jurisdiction it acts in; but a ``search`` of at least
     ``WIDE_SEARCH_MIN_LENGTH`` characters (and no ``jurisdiction=`` or ``role=``) matches the email
     of any user who has signed in, so someone can be added to the jurisdiction, and shows them with
-    only their assignments there. ``jurisdiction=`` for one it does not act in is 403."""
+    only their assignments there. ``jurisdiction=`` for one it does not act in is 403. ``tester``:
+    only those in the test group (of the jurisdiction asked for, or of any the caller sees)."""
     scope = visible_scope(actor)
     roles_shown = visible_roles(actor)
     if role is not None and roles_shown is not None and role not in roles_shown:
@@ -560,7 +603,9 @@ def list_users(
             return UserPage([], 0, page, page_size)
     filter_ids = [explicit.id] if explicit is not None else scope_ids  # None: no jurisdiction filter
 
-    wide = scope is not None and explicit is None and role is None and len(needle) >= WIDE_SEARCH_MIN_LENGTH
+    wide = (
+        scope is not None and explicit is None and role is None and not tester and len(needle) >= WIDE_SEARCH_MIN_LENGTH
+    )
 
     # --- users who have signed in
     users_q = select(User)
@@ -568,10 +613,12 @@ def list_users(
     conditions = []
     if needle:
         conditions.append(func.lower(User.email).like(_like(needle), escape="\\"))
-    if not wide and (filter_ids is not None or role is not None):
+    if not wide and (filter_ids is not None or role is not None or tester):
         held = select(RoleAssignment.user_id).where(RoleAssignment.user_id.is_not(None))  # type: ignore[union-attr]
         if filter_ids is not None:
             held = held.where(RoleAssignment.jurisdiction_id.in_(filter_ids))  # type: ignore[union-attr]
+        if tester:
+            held = held.where(RoleAssignment.tester.is_(True))  # type: ignore[attr-defined]
         if role is not None:
             held = held.where(RoleAssignment.role == role)
         elif roles_shown is not None:
@@ -586,6 +633,8 @@ def list_users(
     pending_conditions = [RoleAssignment.user_id.is_(None), RoleAssignment.pending_email.is_not(None)]  # type: ignore[union-attr]
     if filter_ids is not None:
         pending_conditions.append(RoleAssignment.jurisdiction_id.in_(filter_ids))  # type: ignore[union-attr]
+    if tester:
+        pending_conditions.append(RoleAssignment.tester.is_(True))  # type: ignore[attr-defined]
     if role is not None:
         pending_conditions.append(RoleAssignment.role == role)
     elif roles_shown is not None:

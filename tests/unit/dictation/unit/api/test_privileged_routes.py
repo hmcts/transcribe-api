@@ -154,8 +154,10 @@ def test_admin_roles_is_an_object_with_the_roles_the_caller_may_assign(client, a
 
     assert response.status_code == 200
     # The shape the web app reads (DIAAT-374): an object, not a bare array.
-    assert list(response.json()) == ["roles"]
+    assert list(response.json()) == ["roles", "tester_roles"]
     assert response.json()["roles"] == expected
+    # Of those, the ones that can be in a jurisdiction's test group.
+    assert response.json()["tester_roles"] == [r for r in expected if r in ("Judge", "LegalTextManager")]
     assert "SystemAdministrator" not in response.json()["roles"]
     assert "Normal" not in response.json()["roles"]
 

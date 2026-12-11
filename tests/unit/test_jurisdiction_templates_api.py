@@ -46,9 +46,11 @@ from transcribe_api.domain.models_dictation import (
     AuditLog,
     JurisdictionTemplate,
     LiveTranscriptDraft,
+    RoleAssignment,
     SettingVersion,
     Transcription,
     TranscriptionJob,
+    User,
 )
 from transcribe_api.jurisdiction_templates import revision_of
 
@@ -589,6 +591,57 @@ def document_year() -> int:
     return datetime.now(UTC).year
 
 
+def test_a_box_set_same_as_another_prints_its_answer_and_is_not_asked(as_admin, as_et_judge, stored):
+    """A value the Word template has under two tags (Party1, and Party1Again further down):
+    the admin sets the second Same as the first; the judge answers once, and both print it."""
+    data = make_template([*JUDGMENT, ["Signed for ", Sdt("Party1Again")]])
+    template = upload(as_admin, data=data, name="Same as.docx").json()
+    body = complete(template)
+    body["fields"] = [
+        {**f, "type": "same_as", "same_as": "Party1", "required": False} if f["tag"] == "Party1Again" else f
+        for f in body["fields"]
+    ]
+    saved = as_admin.put(f"/api/admin/jurisdictions/ET/templates/{template['id']}", json=body)
+    assert saved.status_code == 200, saved.text
+    assert {f["tag"]: f.get("same_as") for f in saved.json()["fields"]}["Party1Again"] == "Party1"
+
+    (available,) = as_et_judge.get("/api/jurisdictions/templates").json()
+    assert "Party1Again" not in {f["tag"] for f in available["fields"]}
+
+    response = as_et_judge.post("/api/live-transcription/submission", json=_submission(template["id"], VALUES))
+    assert response.status_code == 200, response.text
+    text = document_text(stored[response.json()["document_blob_path"]])
+    assert "A Smith (Claimant)" in text
+    assert text[-1] == "Signed for A Smith"
+
+
+def test_judge_in_written_text_prints_the_name_the_judge_chose(as_admin, as_et_judge, stored):
+    """``{{Judge}}`` prints the judge's preferred name once they have set it (POST /api/user), for
+    the hearings submitted from then on."""
+    data = make_template([*JUDGMENT, ["Signed by ", Sdt("Signer")]])
+    template = upload(as_admin, data=data, name="Signed.docx").json()
+    body = complete(template)
+    body["fields"] = [
+        {**f, "type": "written", "rules": [{"text": "{{Judge}}"}], "required": False} if f["tag"] == "Signer" else f
+        for f in body["fields"]
+    ]
+    assert as_admin.put(f"/api/admin/jurisdictions/ET/templates/{template['id']}", json=body).status_code == 200
+
+    def signed() -> str:
+        response = as_et_judge.post("/api/live-transcription/submission", json=_submission(template["id"], VALUES))
+        assert response.status_code == 200, response.text
+        return document_text(stored[response.json()["document_blob_path"]])[-1]
+
+    before = signed()
+    saved = as_et_judge.post("/api/user", json={"preferred_name": "  HHJ   Alice Smith "})
+    assert saved.status_code == 200, saved.text
+    assert saved.json()["preferred_name"] == "HHJ Alice Smith"
+    assert as_et_judge.get("/api/users/me").json()["preferred_name"] == "HHJ Alice Smith"
+
+    assert signed() == "Signed by HHJ Alice Smith"
+    assert before != "Signed by HHJ Alice Smith"
+
+
 def test_values_that_do_not_fit_the_template_are_refused(as_admin, as_et_judge, stored):
     template = _enabled_template(as_admin)
     response = as_et_judge.post(
@@ -641,6 +694,28 @@ def test_a_template_in_test_is_only_for_the_test_group_and_admins(
         f"/api/admin/jurisdictions/ET/templates/{template['id']}", json=complete(template, version=template["version"])
     )
     assert [t["id"] for t in as_et_judge.get("/api/jurisdictions/templates").json()] == [template["id"]]
+
+
+def test_a_judge_put_in_the_test_group_later_sees_a_template_in_test_and_taken_out_does_not(
+    jurisdiction_db, judge_app, et, as_admin
+):
+    """The test group is who the admin area marks as in it now: no new sign-in needed."""
+    template = _enabled_template(as_admin, stage="test")
+    judge = _judge(jurisdiction_db, judge_app, et, "later@example.test")
+    assert judge.get("/api/jurisdictions/templates").json() == []
+
+    def mark(tester: bool) -> None:
+        with Session(jurisdiction_db) as session:
+            user = session.exec(select(User).where(User.email == "later@example.test")).one()
+            row = session.exec(select(RoleAssignment).where(RoleAssignment.user_id == user.id)).one()
+            row.tester = tester
+            session.add(row)
+            session.commit()
+
+    mark(True)
+    assert [t["id"] for t in judge.get("/api/jurisdictions/templates").json()] == [template["id"]]
+    mark(False)
+    assert judge.get("/api/jurisdictions/templates").json() == []
 
 
 def test_a_template_goes_live_only_with_the_service_leads_sign_off(jurisdiction_db, as_admin):

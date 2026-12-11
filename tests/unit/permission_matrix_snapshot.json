@@ -199,6 +199,11 @@
   "GET /health": [
     "exempt:public"
   ],
+  "PATCH /api/admin/assignments/{assignment_id}": [
+    "jurisdiction_admin.assign",
+    "jurisdiction_super_admin.assign",
+    "users.manage"
+  ],
   "PATCH /api/v1/hearings/{hearing_id}/case-reference": [
     "recording.own"
   ],

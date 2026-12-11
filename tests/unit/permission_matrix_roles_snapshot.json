@@ -184,6 +184,11 @@
   "GET /api/v1/jobs/{job_id}/history": [
     "Judge"
   ],
+  "PATCH /api/admin/assignments/{assignment_id}": [
+    "JurisdictionAdministrator",
+    "JurisdictionSuperAdministrator",
+    "SystemAdministrator"
+  ],
   "PATCH /api/v1/hearings/{hearing_id}/case-reference": [
     "Judge"
   ],

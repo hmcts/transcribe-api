@@ -51,6 +51,9 @@ STORED_ROLES: tuple[str, ...] = (
 CONTEXT_ROLES: tuple[str, ...] = (*STORED_ROLES, ROLE_SYSTEM_ADMIN)
 # Stored roles that apply to every jurisdiction: held with no jurisdiction.
 GLOBAL_ROLES: tuple[str, ...] = (ROLE_JURISDICTION_SUPER_ADMIN,)
+# The roles that can be in a jurisdiction's test group (``role_assignment.tester``): its
+# administrators see a jurisdiction and its templates in test anyway.
+TESTER_ROLES: tuple[str, ...] = (ROLE_JUDGE, ROLE_LEGAL_TEXT_MANAGER)
 # Roles a user may ask for (access requests): never an administrator role.
 REQUESTABLE_ROLES: tuple[str, ...] = (ROLE_JUDGE, ROLE_LEGAL_TEXT_MANAGER)
 
