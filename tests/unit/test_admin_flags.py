@@ -26,6 +26,7 @@ ALL_FLAGS = [
     "long_recordings_enabled",
     "multi_day_hearings",
     "transcript_announcements",
+    "feedback_reports",
 ]
 
 

@@ -119,6 +119,8 @@ def test_each_poller_is_built_and_runs_in_its_own_area(monkeypatch):
     monkeypatch.setattr("transcribe_api.stt.work_poller.TranscriptionPollingService", fake_poller("transcription"))
     # DIAAT-408: the third task, which prepares uploads the API accepted without converting them.
     monkeypatch.setattr("transcribe_api.stt.preparation_service.PreparationService", fake_poller("preparation"))
+    # DIAAT-461: the fourth, which deletes expired feedback reports.
+    monkeypatch.setattr("transcribe_api.domain.feedback_store.RetentionSweep", fake_poller("feedback"))
     monkeypatch.setattr("transcribe_api.stt.job_telemetry.register_job_gauges", lambda: None)
 
     async def run() -> None:
@@ -129,6 +131,7 @@ def test_each_poller_is_built_and_runs_in_its_own_area(monkeypatch):
         "batch": (AREA_RECORDING, AREA_RECORDING),
         "transcription": (AREA_DICTATION, AREA_DICTATION),
         "preparation": (AREA_RECORDING, AREA_RECORDING),
+        "feedback": (AREA_DICTATION, AREA_DICTATION),
     }
 
 

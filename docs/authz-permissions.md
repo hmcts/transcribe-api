@@ -40,7 +40,7 @@ legal-wording routes).
 | accounts.manage | | | | yes | |
 | jurisdiction.create, jurisdictions.manage, jurisdiction.wording.edit, jurisdiction.features, jurisdiction_admin.assign | | | | yes | |
 | jurisdiction_super_admin.assign | | | | | yes |
-| feature_flags.manage, system.settings, security.alert_test | | | | | yes |
+| feature_flags.manage, system.settings, security.alert_test, feedback.read | | | | | yes |
 | recording.any.read, recording.any.edit, recording.any.delete, dictation.any.read | nobody | | | | |
 
 Every role a user acts in is one they were given (DIAAT-406): none is derived from another. A JurisdictionAdministrator is not offered
@@ -140,6 +140,8 @@ the shared routes.)
 | `POST` | `/api/admin/access-requests/{request_id}/reject` | `access.approve` | JA |
 | `GET` | `/api/admin/feature-flags` | `feature_flags.manage` | sysadmin |
 | `PUT` | `/api/admin/feature-flags/{name}` | `feature_flags.manage` | sysadmin |
+| `GET` | `/api/admin/feedback` | `feedback.read` | sysadmin |
+| `GET` | `/api/admin/feedback/{report_id}/recording` | `feedback.read` | sysadmin |
 | `GET` | `/api/admin/jurisdictions` | `jurisdictions.manage` | JSA |
 | `GET` | `/api/admin/jurisdictions/wording-keys` | `jurisdictions.manage` | JSA |
 | `PUT` | `/api/admin/jurisdictions/{code}` | `jurisdictions.manage` (creating, renaming, enabling or disabling, moving between stages, display name and service: and `jurisdiction.create`) | JSA |
@@ -163,6 +165,7 @@ the shared routes.)
 | `POST` | `/api/access-requests` | (exempt: signed_in) | - |
 | `GET` | `/api/access-requests/mine` | (exempt: signed_in) | - |
 | `POST` | `/api/access-requests/{request_id}/withdraw` | (exempt: signed_in) | - |
+| `POST` | `/api/feedback` | (exempt: signed_in) | - |
 | `GET` | `/api/v1/health` | (exempt: public) | - |
 | `GET` | `/api/v1/version` | (exempt: public) | - |
 | `POST` | `/api/v1/uploads` | `recording.upload` | Judge |
@@ -195,7 +198,7 @@ the shared routes.)
 |---|---|---|
 | `public_endpoint` | `GET /health`, `/api/health`, `/api/healthcheck`, `/api/health/dependencies`, `/api/v1/health`, `/api/v1/version` | health and version, for probes: no authentication. `/api/health/dependencies` shows names and states only |
 | `sign_in_endpoint` | `POST /api/auth/session` | authenticates by the Entra ID token (or, locally, a dev persona) and mints the BenchNotes token |
-| `signed_in_endpoint` | `GET /api/me/permissions`, `PUT /api/me/context`, `DELETE /api/me/jurisdictions/{code}`, `GET /api/jurisdictions/public`, `GET /api/flags`, `POST /api/access-requests`, `GET /api/access-requests/mine`, `POST /api/access-requests/{request_id}/withdraw` | any signed-in user, with or without a context or a role (contract section 3): a user with no role is who asks for one |
+| `signed_in_endpoint` | `GET /api/me/permissions`, `PUT /api/me/context`, `DELETE /api/me/jurisdictions/{code}`, `GET /api/jurisdictions/public`, `GET /api/flags`, `POST /api/access-requests`, `GET /api/access-requests/mine`, `POST /api/access-requests/{request_id}/withdraw`, `POST /api/feedback` | any signed-in user, with or without a context or a role (contract section 3): a user with no role is who asks for one |
 
 `/api/openapi.json` (FastAPI's own, not an API route) is not guarded by the application; `/docs` is on only in local and dev.
 

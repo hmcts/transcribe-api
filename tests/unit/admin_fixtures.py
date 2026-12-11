@@ -16,6 +16,8 @@ from uuid import UUID, uuid4
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from slowapi import _rate_limit_exceeded_handler
+from slowapi.errors import RateLimitExceeded
 from sqlmodel import Session, select
 
 from tests.unit import auth_fixtures as af
@@ -35,9 +37,11 @@ def build_app() -> FastAPI:
     import transcribe_api.api.routes_dictation
     from transcribe_api.api import (
         routes_access_requests,
+        routes_admin_feedback,
         routes_admin_flags,
         routes_admin_users,
         routes_dictation_privileged,
+        routes_feedback,
         routes_flags,
         routes_jurisdictions,
         routes_recording,
@@ -46,6 +50,7 @@ def build_app() -> FastAPI:
 
     app = FastAPI()
     app.state.limiter = routes_recording.limiter
+    app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
     app.include_router(routes_recording.router)  # declares its own prefix, /api/v1
     for router in (
         routes_flags.router,
@@ -55,8 +60,10 @@ def build_app() -> FastAPI:
         routes_dictation_privileged.router,
         routes_admin_users.router,
         routes_admin_flags.router,
+        routes_admin_feedback.router,
         routes_access_requests.router,
         routes_access_requests.admin_router,
+        routes_feedback.router,
     ):
         app.include_router(router, prefix="/api")
     return app

@@ -242,7 +242,7 @@ for this one to do anything (empty for most; `long_recordings_enabled` requires 
 and so is every flag it requires: a flag can be on and not in effect. The PUT does not refuse such a combination. The flags are `dictation_enabled`, and, from DIAAT-408, `async_upload_preparation` and
 `long_recordings_enabled` (both off by default; defaults `ASYNC_UPLOAD_PREPARATION`, `LONG_RECORDINGS_ENABLED`; see [long-recordings.md](long-recordings.md)), and, from DIAAT-428,
 `multi_day_hearings` (off by default; `MULTI_DAY_HEARINGS`), and, from DIAAT-458, `transcript_announcements`
-(off by default; `TRANSCRIPT_ANNOUNCEMENTS`). 404 `flag_not_found`;
+(off by default; `TRANSCRIPT_ANNOUNCEMENTS`), and, from DIAAT-461, `feedback_reports` (off by default; `FEEDBACK_REPORTS`). 404 `flag_not_found`;
 a value that is not a JSON boolean is 422. Audited as `feature_flag.changed` with `flag`, `from`, `to` and `acted_as`.
 
 ```json
@@ -275,6 +275,33 @@ edits it, here; the in-jurisdiction route `/api/jurisdictions/wording` was remov
 
 A jurisdiction's uploaded Word templates (`/api/admin/jurisdictions/{code}/templates...`, DIAAT-344) are `templates.manage`: a JurisdictionAdministrator, in the
 jurisdiction it acts in only (403 `jurisdiction_not_in_scope` for another).
+
+## Feedback (DIAAT-461)
+
+`GET /api/admin/feedback?kind=&page=1&page_size=50` (`feedback.read`, the SystemAdministrator's): the reports sent with `POST /api/feedback` and kept,
+newest first, of one `kind` (`problem`, `idea` or `praise`) if it is given; `page` up to 10,000 and `page_size` up to 200. A report is kept
+`FEEDBACK_RETENTION_DAYS` (30 by default) after it was received: an older one is not listed, and the worker's hourly sweep deletes it with its
+recording. `counts` are of every report kept, whatever `kind` asks for.
+
+```json
+{"reports": [{"id": "5f0c2a91-…", "received_at": "2026-12-11T10:42:07Z",
+              "sender": {"name": "Judge Example", "email": null}, "may_contact": false,
+              "kind": "problem", "impact": "stuck", "description": "…",
+              "jurisdiction": "IAC", "role": "Judge", "hearing_id": "…", "day_id": null,
+              "recording": {"mime_type": "video/webm", "duration_seconds": 48.0, "with_voice": true},
+              "technical": {"page": "/recording/jobs/:id", "browser": {"name": "Edge", "major": 131}}}],
+ "counts": {"all": 3, "problem": 1, "idea": 1, "praise": 1},
+ "page": 1, "page_size": 50, "retention_days": 30}
+```
+
+`sender.name` is null if the sender's account has no name, and `sender.email` is there only if they said they may be contacted. `jurisdiction`, `role`
+and `technical` are null if they chose not to send the page's details. Audited as `feedback.view`, with the kind, the page and how many reports were
+shown; what was written is never audited.
+
+`GET /api/admin/feedback/{id}/recording` (`feedback.read`): the report's screen recording, as its type (`video/webm` or `video/mp4`), whole or the byte
+range a `Range` header asks for (206). 404 `Recording not found` if no such report is kept, or it has none. Audited as `feedback.play`, one row a
+request, with `partial` for a range, as the hearing audio route does: when the body ends, or FAILED with the reason (`http_404`, `http_416`, `error`,
+or why the body ended early) if it is not all sent.
 
 ## A recording's history
 

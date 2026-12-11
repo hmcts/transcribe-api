@@ -184,8 +184,9 @@ async def _in_area(name: str, start: Callable[[], Coroutine[Any, Any, None]]) ->
 
 
 async def start_background_workers() -> list[asyncio.Task]:
-    """Start the pollers and the upload preparation service. Used by the worker entrypoint and,
-    optionally, the web process."""
+    """Start the pollers, the upload preparation service and the feedback retention sweep. Used by the
+    worker entrypoint and, optionally, the web process."""
+    from transcribe_api.domain.feedback_store import RetentionSweep
     from transcribe_api.runtime.telemetry import AREA_DICTATION, AREA_RECORDING
     from transcribe_api.stt.job_telemetry import register_job_gauges
     from transcribe_api.stt.polling_service import BatchPollingService
@@ -201,6 +202,8 @@ async def start_background_workers() -> list[asyncio.Task]:
         # DIAAT-408: converts and submits the uploads POST /uploads accepted without converting.
         # Always running, harmless with none waiting: only the flag changes what the API does.
         asyncio.create_task(_in_area(AREA_RECORDING, lambda: PreparationService().run_polling_loop())),
+        # DIAAT-461: deletes the feedback reports and recordings kept longer than FEEDBACK_RETENTION_DAYS.
+        asyncio.create_task(_in_area(AREA_DICTATION, lambda: RetentionSweep().run_polling_loop())),
     ]
     log.info("Started %d background task(s)", len(tasks))
     return tasks
@@ -388,11 +391,13 @@ def create_app() -> FastAPI:
     # --- routers ---
     from transcribe_api.api.routes_access_requests import admin_router as access_requests_admin_router
     from transcribe_api.api.routes_access_requests import router as access_requests_router
+    from transcribe_api.api.routes_admin_feedback import router as admin_feedback_router
     from transcribe_api.api.routes_admin_flags import router as admin_flags_router
     from transcribe_api.api.routes_admin_users import router as admin_users_router
     from transcribe_api.api.routes_dictation import router as dictation_router
     from transcribe_api.api.routes_dictation import telemetry_router
     from transcribe_api.api.routes_dictation_privileged import router as dictation_admin_router
+    from transcribe_api.api.routes_feedback import router as feedback_router
     from transcribe_api.api.routes_flags import router as flags_router
     from transcribe_api.api.routes_jurisdictions import router as jurisdictions_router
     from transcribe_api.api.routes_recording import limiter
@@ -419,8 +424,10 @@ def create_app() -> FastAPI:
     app.include_router(flags_router, prefix="/api")
     app.include_router(admin_users_router, prefix="/api")
     app.include_router(admin_flags_router, prefix="/api")
+    app.include_router(admin_feedback_router, prefix="/api")
     app.include_router(access_requests_router, prefix="/api")
     app.include_router(access_requests_admin_router, prefix="/api")
+    app.include_router(feedback_router, prefix="/api")
     app.include_router(recording_router)
 
     # Polled by the CNP pipeline's startup check.

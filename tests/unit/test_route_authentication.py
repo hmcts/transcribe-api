@@ -38,6 +38,8 @@ NO_CONTEXT = {
     ("POST", "/api/access-requests"),
     ("GET", "/api/access-requests/mine"),
     ("POST", "/api/access-requests/{request_id}/withdraw"),
+    # DIAAT-461: a report of a problem, or feedback, from anyone signed in, with or without a role.
+    ("POST", "/api/feedback"),
 }
 # These routes used to be open and are not any more (DIAAT-376): the storage probe needs system.settings.
 FORMERLY_OPEN = {("GET", "/api/healthcheck/azure-storage")}

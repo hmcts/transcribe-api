@@ -359,6 +359,7 @@ def test_flags_are_visible_to_any_signed_in_user_with_no_context_needed(app, rou
         "max_recording_seconds": 4 * 60 * 60,
         "multi_day_hearings": False,
         "transcript_announcements": False,
+        "feedback_reports": False,
     }
     assert response.headers["cache-control"] == "no-store"
 

@@ -89,6 +89,7 @@ PERMISSIONS: tuple[str, ...] = (
     "feature_flags.manage",
     "system.settings",
     "security.alert_test",
+    "feedback.read",
 )
 
 _COMMON = {"app.access", "context.switch", "access.request"}
@@ -147,6 +148,7 @@ SYSTEM_ADMIN_PERMISSIONS: frozenset[str] = frozenset(
         "system.settings",
         "security.alert_test",
         "jurisdiction_super_admin.assign",
+        "feedback.read",
     }
 )
 

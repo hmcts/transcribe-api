@@ -43,6 +43,12 @@
   "GET /api/admin/feature-flags": [
     "feature_flags.manage"
   ],
+  "GET /api/admin/feedback": [
+    "feedback.read"
+  ],
+  "GET /api/admin/feedback/{report_id}/recording": [
+    "feedback.read"
+  ],
   "GET /api/admin/jurisdictions": [
     "jurisdictions.manage"
   ],
@@ -270,6 +276,9 @@
   ],
   "POST /api/auth/session": [
     "exempt:sign_in"
+  ],
+  "POST /api/feedback": [
+    "exempt:signed_in"
   ],
   "POST /api/generate-or-edit-minutes": [
     "dictation.use"
