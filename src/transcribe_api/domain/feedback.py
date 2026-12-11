@@ -89,6 +89,12 @@ _ROUTE_PATTERN = r"^/[a-z0-9/_:.-]{0,99}$"
 _REQUEST_ID_PATTERN = r"^[A-Za-z0-9-]{8,64}$"
 _VERSION_PATTERN = r"^[A-Za-z0-9._-]{1,40}$"
 _ALLOWED_CONTROLS = {"\n", "\r", "\t"}
+# What shows nothing on its own: format characters, marks with nothing to mark (a variation selector, the
+# grapheme joiner), the Hangul fillers, the blank braille cell, and the code points Unicode keeps unassigned
+# as default-ignorable, which a browser draws as nothing. The web's hasReadableText counts the same.
+_BLANK_CATEGORIES = {"Cf", "Mn", "Me"}
+_BLANK_CHARACTERS = set("\u115f\u1160\u2065\u2800\u3164\uffa0")
+_BLANK_RANGES = ((0xFFF0, 0xFFF8), (0xE0000, 0xE0FFF))
 
 Route = Annotated[str, StringConstraints(pattern=_ROUTE_PATTERN)]
 
@@ -173,8 +179,8 @@ class FeedbackIn(BaseModel):
     @field_validator("description")
     @classmethod
     def _readable(cls, value: str) -> str:
-        # Spaces and invisible characters alone say nothing.
-        return "" if all(ch.isspace() or unicodedata.category(ch) == "Cf" for ch in value) else value
+        # Spaces and invisible characters alone say nothing; with anything readable, the text is kept as sent.
+        return "" if all(_shows_nothing(ch) for ch in value) else value
 
     @model_validator(mode="after")
     def _complete(self) -> Self:
@@ -190,6 +196,15 @@ class FeedbackIn(BaseModel):
         if self.hearing is not None and self.technical is None:
             raise ValueError("A hearing is one of the page's details, sent only with them")
         return self
+
+
+def _shows_nothing(ch: str) -> bool:
+    return (
+        ch.isspace()
+        or ch in _BLANK_CHARACTERS
+        or unicodedata.category(ch) in _BLANK_CATEGORIES
+        or any(low <= ord(ch) <= high for low, high in _BLANK_RANGES)
+    )
 
 
 NotReadable = Literal["not_permitted", "not_available", "not_found", "not_owner", "other_jurisdiction", "day_not_found"]

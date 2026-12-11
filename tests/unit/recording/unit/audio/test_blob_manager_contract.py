@@ -40,6 +40,37 @@ async def test_a_file_that_is_not_there_is_not_uploaded(storage, tmp_path):
     assert "uploads/u1/missing.wav" not in storage
 
 
+async def _in_chunks(content: bytes, chunk_bytes: int):
+    for start in range(0, len(content), chunk_bytes):
+        yield content[start : start + chunk_bytes]
+
+
+# Below the 4 MiB the manager sends in one request, and past it, where the SDK sends blocks.
+@pytest.mark.parametrize("size", [3000, 4 * 1024 * 1024 + 5], ids=["under 4 MiB", "over 4 MiB"])
+async def test_chunks_are_uploaded_whole_with_their_content_type(storage, size):
+    content = bytes(range(256)) * (size // 256) + bytes(size % 256)
+    async with AsyncAzureBlobManager() as manager:
+        created = await manager.create_blob_from_chunks(
+            _in_chunks(content, 1024 * 1024), len(content), "feedback/r1.webm", "video/webm"
+        )
+    assert created is True
+    assert storage.get("feedback/r1.webm") == content
+    assert storage.content_type("feedback/r1.webm") == "video/webm"
+
+
+# Over 4 MiB the blocks are sent first, and the refusal comes only as they are committed.
+@pytest.mark.parametrize("size", [14, 4 * 1024 * 1024 + 5], ids=["under 4 MiB", "over 4 MiB"])
+async def test_chunks_never_replace_a_blob(storage, size):
+    storage.put("feedback/r1.webm", b"first")
+    content = bytes(size)
+    async with AsyncAzureBlobManager() as manager:
+        created = await manager.create_blob_from_chunks(
+            _in_chunks(content, 1024 * 1024), len(content), "feedback/r1.webm", "video/webm"
+        )
+    assert created is False
+    assert storage.get("feedback/r1.webm") == b"first"
+
+
 async def test_writing_again_replaces_the_blob(storage):
     storage.put("uploads/u1/a.wav", b"first")
     async with AsyncAzureBlobManager() as manager:

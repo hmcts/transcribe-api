@@ -36,9 +36,10 @@ with no row has its default, which comes from configuration. The flags:
 
 ``feedback_reports``
     DIAAT-461. Whether POST /api/feedback accepts a report of a problem or feedback from a signed-in
-    user, and the web app shows its links to the form. Off until the report has somewhere agreed to go
-    and its text an agreed retention: until then a report is accepted and dropped, and only its audit
-    row remains. Default: ``FEEDBACK_REPORTS`` (false).
+    user, and the web app shows its links to the form. A report accepted is kept with its recording for
+    ``FEEDBACK_RETENTION_DAYS`` (30 by default), and a SystemAdministrator reads it in Admin, Feedback
+    (``feedback.read``) whether the flag is on or off. It is sent nowhere else yet. Default:
+    ``FEEDBACK_REPORTS`` (false).
 
 A flag is read with a short in-process cache (``CACHE_TTL_SECONDS``, 5 s): the permission check
 reads ``dictation_enabled`` on every dictation request, and that is one database read per five
@@ -109,7 +110,8 @@ FLAG_DESCRIPTIONS: dict[str, str] = {
     ),
     FEEDBACK_REPORTS: (
         "Whether signed-in users can report a problem or send feedback from inside BenchNotes. "
-        "Reports are not kept or sent anywhere yet: leave this off until they are."
+        "Each report is kept with its recording for 30 days unless set otherwise, and System administrators "
+        "can read it in Admin, Feedback, whether this is on or off. Reports are not sent anywhere else yet."
     ),
 }
 # The flags a flag needs on as well before it does anything (stt/recording_limits.py), so the admin

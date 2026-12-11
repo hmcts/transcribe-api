@@ -1,5 +1,5 @@
 """Stand-ins for Azure Blob Storage in the recording tests, behind one small store interface
-(``put``, ``get``, ``names``, ``metadata``, ``delete``, ``in``), so a test arranges and inspects blobs the same way
+(``put``, ``get``, ``names``, ``metadata``, ``content_type``, ``delete``, ``in``), so a test arranges and inspects blobs the same way
 on either.
 
 ``MemoryBlobStorage`` replaces the Azure SDK's clients in-process, for unit and functional tests. Its behaviour is
@@ -113,6 +113,12 @@ class AzuriteBlobStorage:
         except ResourceNotFoundError:
             return None
 
+    def content_type(self, name: str, *, container: str | None = None) -> str | None:
+        try:
+            return self._blob(name, container).get_blob_properties().content_settings.content_type
+        except ResourceNotFoundError:
+            return None
+
     def delete(self, name: str, *, container: str | None = None) -> None:
         try:
             self._blob(name, container).delete_blob()
@@ -167,6 +173,10 @@ class MemoryBlobStorage:
     def metadata(self, name: str, *, container: str | None = None) -> dict[str, str] | None:
         blob = self._blobs(container or self.container).get(name)
         return None if blob is None else dict(blob.metadata)
+
+    def content_type(self, name: str, *, container: str | None = None) -> str | None:
+        blob = self._blobs(container or self.container).get(name)
+        return None if blob is None else blob.content_type
 
     def delete(self, name: str, *, container: str | None = None) -> None:
         self._blobs(container or self.container).pop(name, None)
@@ -293,7 +303,10 @@ class _BlobClient:
         blobs = self._storage._blobs(self._container)
         if not overwrite and self._name in blobs:
             raise ResourceExistsError("The specified blob already exists.")
-        content = data if isinstance(data, bytes | bytearray | str) else data.read()
+        if hasattr(data, "__aiter__"):
+            content = b"".join([chunk async for chunk in data])
+        else:
+            content = data if isinstance(data, bytes | bytearray | str) else data.read()
         content = content.encode() if isinstance(content, str) else bytes(content)
         content_type = getattr(content_settings, "content_type", None)
         blobs[self._name] = StoredBlob(content, dict(metadata or {}), content_type)
