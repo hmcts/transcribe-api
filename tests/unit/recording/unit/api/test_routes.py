@@ -1,6 +1,7 @@
 """Unit tests for API routes."""
 
 import asyncio
+import json
 import sys
 import uuid
 from contextlib import contextmanager
@@ -168,6 +169,53 @@ def _patch_normalize(mocker, wav_bytes=b"WAVDATA"):
     return fake
 
 
+_BOUNDARY = "recording-boundary"
+
+
+def _multipart_recording(filename: str, content: bytes) -> bytes:
+    head = f'--{_BOUNDARY}\r\nContent-Disposition: form-data; name="file"; filename="{filename}"\r\n'
+    return f"{head}Content-Type: audio/mpeg\r\n\r\n".encode() + content + f"\r\n--{_BOUNDARY}--\r\n".encode()
+
+
+async def _asgi_upload(app, chunks: list[bytes], *, then_disconnect: bool = False) -> tuple[list[dict], int]:
+    """Drive POST /uploads through the ASGI app the way uvicorn does, the body arriving in ``chunks``,
+    the client going away after them if ``then_disconnect``. Returns what the app sent and how many
+    chunks it read: TestClient hands the app the whole body at once."""
+    read = 0
+    path = "/api/v1/uploads"
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0", "spec_version": "2.3"},
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": path,
+        "raw_path": path.encode(),
+        "root_path": "",
+        "query_string": b"",
+        "headers": [
+            (b"host", b"testserver"),
+            (b"content-type", f"multipart/form-data; boundary={_BOUNDARY}".encode()),
+        ],
+        "client": ("testclient", 50000),
+        "server": ("testserver", 80),
+    }
+    messages: list[dict] = []
+
+    async def receive():
+        nonlocal read
+        if read < len(chunks):
+            read += 1
+            return {"type": "http.request", "body": chunks[read - 1], "more_body": read < len(chunks) or then_disconnect}
+        return {"type": "http.disconnect"}
+
+    async def send(message):
+        messages.append(message)
+
+    await app(scope, receive, send)
+    return messages, read
+
+
 class TestUploadAudio:
     def _mock_blob_manager(self, mocker, *, upload_ok=True, blob_url="https://x/y.wav"):
         manager = mocker.AsyncMock()
@@ -319,6 +367,65 @@ class TestUploadAudio:
             files={"file": ("hearing.mp3", _MP3, "audio/mpeg")},
         )
         assert response.status_code in (401, 422)
+
+    async def test_checks_sign_in_before_reading_the_recording(self):
+        """DIAAT-460: the token is checked as the upload begins, not once the whole recording has arrived."""
+        body = _multipart_recording("hearing.mp3", _MP3)
+        chunks = [body[start : start + 1024] for start in range(0, len(body), 1024)]
+
+        messages, chunks_read = await _asgi_upload(create_app(), chunks)
+
+        assert messages[0]["status"] == 401
+        assert chunks_read == 0
+
+    async def test_answers_400_when_the_client_goes_away_mid_upload(self, client, as_current_user, mocker):
+        manager = self._mock_blob_manager(mocker)
+        body = _multipart_recording("hearing.mp3", _MP3)
+
+        messages, _ = await _asgi_upload(client.app, [body[: len(body) // 2]], then_disconnect=True)
+
+        assert messages[0]["status"] == 400
+        assert json.loads(messages[1]["body"]) == {"detail": "There was an error parsing the body"}
+        manager.create_blob_from_file.assert_not_called()
+
+    def test_answers_500_when_the_server_cannot_hold_the_body(self, client, as_current_user, mocker):
+        """Not 400 as FastAPI would: a full temporary disk is not the client's fault, and is logged."""
+        manager = self._mock_blob_manager(mocker)
+        mocker.patch("starlette.requests.Request.form", side_effect=OSError(28, "No space left on device"))
+
+        response = TestClient(client.app, raise_server_exceptions=False).post(
+            "/api/v1/uploads", files={"file": ("hearing.mp3", _MP3, "audio/mpeg")}
+        )
+
+        assert response.status_code == 500
+        manager.create_blob_from_file.assert_not_called()
+
+    def test_answers_400_for_a_multipart_body_without_a_boundary(self, client, as_current_user):
+        response = client.post("/api/v1/uploads", content=b"audio", headers={"Content-Type": "multipart/form-data"})
+        assert response.status_code == 400
+        assert response.json()["detail"] == "Missing boundary in multipart."
+
+    @pytest.mark.parametrize(
+        "parts",
+        [
+            {"files": {"recording": ("hearing.mp3", _MP3, "audio/mpeg")}},
+            {"data": {"file": "hearing.mp3"}, "files": {"other": ("other.txt", b"x", "text/plain")}},
+        ],
+        ids=["under another name", "as a text field"],
+    )
+    def test_refuses_a_body_without_a_file_as_a_missing_field(self, client, as_current_user, parts):
+        response = client.post("/api/v1/uploads", **parts)
+        assert response.status_code == 422
+        assert response.json()["detail"] == [
+            {"type": "missing", "loc": ["body", "file"], "msg": "Field required", "input": None}
+        ]
+
+    def test_documents_the_body_as_a_multipart_file(self, client):
+        body = client.app.openapi()["paths"]["/api/v1/uploads"]["post"]["requestBody"]
+        schema = body["content"]["multipart/form-data"]["schema"]
+        assert body["required"] is True
+        assert schema["required"] == ["file"]
+        assert schema["properties"]["file"]["contentMediaType"] == "application/octet-stream"
 
 
 class TestGetJobAudio:
@@ -654,6 +761,13 @@ class TestGetJobAudioClosesBlobClients:
         assert fake_blob_storage.all_closed
 
 
+_KEYS_NO_JOB_CAN_HAVE = [
+    pytest.param("", id="empty"),
+    pytest.param("k" * 257, id="too long"),
+    pytest.param("upload\x00reference", id="with a NUL"),
+]
+
+
 class TestSubmitJob:
     def test_returns_201_on_success(self, client, as_current_user, mocker):
         job = _make_job()
@@ -700,6 +814,35 @@ class TestSubmitJob:
             json={"audio_url": "https://storage.example.com/audio.wav"},
         )
         assert response.status_code in (401, 422)
+
+    def test_takes_an_idempotency_key_as_long_as_a_job_can_have(self, client, as_current_user, mocker):
+        mocker.patch("transcribe_api.api.routes_recording.get_job_by_idempotency_key_for_user", return_value=None)
+        submit = mocker.patch(
+            "transcribe_api.api.routes_recording.submit_and_queue_batch_job", return_value=_make_job()
+        )
+
+        response = client.post(
+            "/api/v1/jobs",
+            json={"audio_url": "https://storage.example.com/audio.wav", "idempotency_key": "k" * 256},
+        )
+
+        assert response.status_code == 201
+        assert submit.call_args.kwargs["idempotency_key"] == "k" * 256
+
+    @pytest.mark.parametrize("key", _KEYS_NO_JOB_CAN_HAVE)
+    def test_refuses_an_idempotency_key_no_job_can_have(self, client, as_current_user, mocker, key):
+        """As GET /jobs does, so no job has a key that cannot find it; and Postgres cannot store a NUL (a 500 at the
+        insert)."""
+        submit = mocker.patch("transcribe_api.api.routes_recording.submit_and_queue_batch_job")
+
+        response = client.post(
+            "/api/v1/jobs",
+            json={"audio_url": "https://storage.example.com/audio.wav", "idempotency_key": key},
+        )
+
+        assert response.status_code == 422
+        assert [error["loc"] for error in response.json()["detail"]] == [["body", "idempotency_key"]]
+        submit.assert_not_called()
 
     @pytest.mark.parametrize(
         "error",
@@ -2931,7 +3074,7 @@ class TestListJobs:
         from transcribe_api.domain.models_recording import JobStatus as JS
 
         mock.assert_called_once_with(
-            mocker.ANY, as_current_user.id, JS.SUCCEEDED, 20, 0, jurisdiction_id=IAC_JURISDICTION_ID
+            mocker.ANY, as_current_user.id, JS.SUCCEEDED, 20, 0, jurisdiction_id=IAC_JURISDICTION_ID, idempotency_key=None
         )
 
     def test_rejects_invalid_status(self, client, as_current_user):
@@ -2946,7 +3089,49 @@ class TestListJobs:
 
         response = client.get("/api/v1/jobs?limit=5&offset=10")
         assert response.status_code == 200
-        mock.assert_called_once_with(mocker.ANY, as_current_user.id, None, 5, 10, jurisdiction_id=IAC_JURISDICTION_ID)
+        mock.assert_called_once_with(
+            mocker.ANY, as_current_user.id, None, 5, 10, jurisdiction_id=IAC_JURISDICTION_ID, idempotency_key=None
+        )
+
+    def test_filters_by_idempotency_key(self, client, as_current_user, mocker):
+        """DIAAT-460: whether an upload whose answer never reached the browser made a job."""
+        mock = mocker.patch("transcribe_api.api.routes_recording.list_jobs_paginated", return_value=([], 0))
+        key = str(uuid.uuid4())
+
+        response = client.get("/api/v1/jobs", params={"idempotency_key": key})
+
+        assert response.status_code == 200
+        mock.assert_called_once_with(
+            mocker.ANY, as_current_user.id, None, 20, 0, jurisdiction_id=IAC_JURISDICTION_ID, idempotency_key=key
+        )
+
+    def test_takes_an_idempotency_key_as_long_as_a_job_can_have(self, client, as_current_user, mocker):
+        mock = mocker.patch("transcribe_api.api.routes_recording.list_jobs_paginated", return_value=([], 0))
+
+        response = client.get("/api/v1/jobs", params={"idempotency_key": "k" * 256})
+
+        assert response.status_code == 200
+        assert mock.call_args.kwargs["idempotency_key"] == "k" * 256
+
+    @pytest.mark.parametrize("key", _KEYS_NO_JOB_CAN_HAVE)
+    def test_refuses_an_idempotency_key_no_job_can_have(self, client, as_current_user, mocker, key):
+        mock = mocker.patch("transcribe_api.api.routes_recording.list_jobs_paginated", return_value=([], 0))
+
+        response = client.get("/api/v1/jobs", params={"idempotency_key": key})
+
+        assert response.status_code == 422
+        assert [error["loc"] for error in response.json()["detail"]] == [["query", "idempotency_key"]]
+        mock.assert_not_called()
+
+    def test_lists_each_job_with_its_idempotency_key(self, client, as_current_user, mocker):
+        """DIAAT-460: an API that ignored the filter would list a job with another key, or none."""
+        job = _make_job()
+        job.idempotency_key = str(uuid.uuid4())
+        mocker.patch("transcribe_api.api.routes_recording.list_jobs_paginated", return_value=([job], 1))
+
+        response = client.get("/api/v1/jobs", params={"idempotency_key": job.idempotency_key})
+
+        assert [listed["idempotency_key"] for listed in response.json()["jobs"]] == [job.idempotency_key]
 
     def test_returns_empty_list_when_no_jobs(self, client, as_current_user, mocker):
         mocker.patch(

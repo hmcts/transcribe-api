@@ -9,8 +9,8 @@ import socket
 import tempfile
 import unicodedata
 from collections import Counter
-from collections.abc import AsyncGenerator
-from contextlib import aclosing, nullcontext
+from collections.abc import AsyncGenerator, AsyncIterator
+from contextlib import aclosing, asynccontextmanager, nullcontext
 from dataclasses import asdict
 from datetime import UTC, date, datetime
 from pathlib import Path, PurePosixPath
@@ -31,14 +31,17 @@ from fastapi import (
     Response,
     UploadFile,
 )
+from fastapi.exceptions import RequestValidationError
 from hmcts_otel import Journey, StageHandle, journey, record_event, stage
 from hmcts_otel import conventions as c
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, StringConstraints, field_validator
 from slowapi import Limiter
 from slowapi.util import get_remote_address
 from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import object_session
 from sqlmodel import Session
+from starlette.datastructures import UploadFile as StarletteUploadFile
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from transcribe_api.domain import feature_flags
 from transcribe_api.domain.audit_recording import (
@@ -161,6 +164,12 @@ router = APIRouter(prefix="/api/v1")
 _LOCALE_RE = re.compile(r"^[a-z]{2}-[A-Z]{2}$")
 _RANGE_RE = re.compile(r"^bytes=(\d*)-(\d*)$")
 _METADATA_MAX_BYTES = 4096
+_IDEMPOTENCY_KEY_MAX_CHARACTERS = 256
+# What POST /jobs and GET /jobs both take, so a job can be found by any key it was given (DIAAT-460).
+# Postgres cannot store a NUL.
+IdempotencyKey = Annotated[
+    str, StringConstraints(min_length=1, max_length=_IDEMPOTENCY_KEY_MAX_CHARACTERS, pattern=r"^[^\x00]+$")
+]
 # DIAAT-408: the backstop on the size of what is uploaded is the MAX_UPLOAD_BYTES setting (1 GiB
 # by default), not the limit on how long a recording may be (stt/recording_limits.py, checked
 # once the upload is probed or decoded). transcribe-web's app/api/upload/route.ts reads the
@@ -311,7 +320,7 @@ class SubmitJobRequest(BaseModel):
     blob_name: str | None = None
     locale: str = "en-GB"
     enable_diarization: bool = True
-    idempotency_key: str | None = None
+    idempotency_key: IdempotencyKey | None = None
     # Total duration of the source audio, in seconds — supplied by the caller
     # (the frontend reads it client-side from the file before upload) since
     # Azure only reports it back once the batch job has already succeeded,
@@ -353,13 +362,6 @@ class SubmitJobRequest(BaseModel):
             raise ValueError(
                 f"metadata must not exceed {_METADATA_MAX_BYTES} bytes when serialised"
             )
-        return v
-
-    @field_validator("idempotency_key")
-    @classmethod
-    def validate_idempotency_key(cls, v: str | None) -> str | None:
-        if v is not None and len(v) > 256:
-            raise ValueError("idempotency_key must not exceed 256 characters")
         return v
 
 
@@ -489,6 +491,8 @@ class JobSummaryResponse(BaseModel):
     # DIAAT-459: null unless the file is named as HMCTS's recorders name one; UTC, and the file index from 0.
     recording_started_at: str | None = None
     recording_file_index: int | None = None
+    # DIAAT-460: lets a client that listed by its key see that the filter was applied.
+    idempotency_key: str | None = None
 
 
 class JobResponse(JobSummaryResponse):
@@ -794,6 +798,7 @@ def _to_summary(job: SpeechBatchJob, *, parts: dict[UUID, PartCounts] | None = N
         hearing_id=hearing_of(job),
         hearing_date=day_date(job),
         progress=_progress(job, parts),
+        idempotency_key=job.idempotency_key,
         **_name_fields(job),
     )
 
@@ -886,7 +891,7 @@ def _too_large_detail(max_bytes: int) -> str:
     return _TOO_LARGE_DETAIL_TEMPLATE.format(limit=_format_bytes(max_bytes))
 
 
-async def _save_upload_capped(file: UploadFile, max_bytes: int, target: Path) -> int:
+async def _save_upload_capped(file: StarletteUploadFile, max_bytes: int, target: Path) -> int:
     """Write the upload to ``target`` in chunks, aborting once max_bytes is exceeded.
 
     The audio upload goes to disk rather than memory: ffmpeg reads it from a
@@ -921,7 +926,7 @@ def _hearing_file_count(raw: str | None) -> int | None:
     return None
 
 
-def _upload_metadata(file: UploadFile, extension: str, file_count: int | None) -> dict[str, object]:
+def _upload_metadata(file: StarletteUploadFile, extension: str, file_count: int | None) -> dict[str, object]:
     """Safe technical metadata for the upload stage events. Never the file name."""
     attributes: dict[str, object] = {}
     if file_count is not None:
@@ -954,34 +959,79 @@ def _reject(upload_stage: StageHandle, error_code: str) -> None:
     )
 
 
-@router.post("/uploads", status_code=201, response_model=UploadResponse)
+# The body FastAPI described while the file was a parameter of upload_audio (see _uploaded_file), now inline
+# rather than as a named schema.
+_UPLOAD_REQUEST_BODY = {
+    "requestBody": {
+        "required": True,
+        "content": {
+            "multipart/form-data": {
+                "schema": {
+                    "type": "object",
+                    "required": ["file"],
+                    "properties": {
+                        "file": {"type": "string", "contentMediaType": "application/octet-stream", "title": "File"}
+                    },
+                }
+            }
+        },
+    }
+}
+
+
+@asynccontextmanager
+async def _uploaded_file(request: Request) -> AsyncIterator[StarletteUploadFile]:
+    """The multipart body's ``file``, as FastAPI gave it to a ``File()`` parameter, but read by the route.
+
+    DIAAT-460: FastAPI reads a parameter's body before the route's dependencies, so sign-in was checked
+    only once the whole recording had arrived, when a token valid as the upload began may have expired."""
+    try:
+        form = await request.form()
+    except StarletteHTTPException:
+        raise
+    except OSError:  # the server's own fault, such as a full temporary disk: a 500, logged
+        raise
+    except Exception as exc:  # FastAPI's answer, e.g. to a client that goes away mid-upload
+        raise StarletteHTTPException(status_code=400, detail="There was an error parsing the body") from exc
+    try:
+        file = form.get("file")
+        if not isinstance(file, StarletteUploadFile):
+            raise RequestValidationError(
+                [{"type": "missing", "loc": ("body", "file"), "msg": "Field required", "input": None}]
+            )
+        yield file
+    finally:
+        await form.close()
+
+
+@router.post("/uploads", status_code=201, response_model=UploadResponse, openapi_extra=_UPLOAD_REQUEST_BODY)
 @limiter.limit("50/hour")
 async def upload_audio(
     request: Request,
-    file: UploadFile = File(...),
     current_user: AuthenticatedUser = Depends(require_permission("recording.upload")),
     jurisdiction: ActiveJurisdiction = Depends(_recording_jurisdiction),
     x_hearing_id: Annotated[str | None, Header()] = None,
     x_hearing_file_count: Annotated[str | None, Header()] = None,
 ) -> UploadResponse:
-    # DIAAT-276: the upload is its own journey, identified by the UUID that also goes
-    # into the blob name; the job created from it carries that ID as its parent.
-    # DIAAT-280: the hearing (X-Hearing-Id) is the upload's parent, relating the files
-    # of a multi-file hearing.
-    upload_id = uuid4()
-    # DIAAT-334: its job is accepted only in the jurisdiction it was uploaded in.
-    await asyncio.to_thread(record_upload_jurisdiction, upload_id, jurisdiction.id)
-    extension = PurePosixPath(file.filename or "").suffix.lower()
-    metadata = _upload_metadata(file, extension, _hearing_file_count(x_hearing_file_count))
-    with (
-        journey(JOURNEY_UPLOAD, str(upload_id), parent_id=_hearing_id(x_hearing_id)),
-        stage("upload", attributes=metadata) as upload_stage,
-    ):
-        return await _upload_audio(file, extension, current_user, upload_id, upload_stage)
+    async with _uploaded_file(request) as file:
+        # DIAAT-276: the upload is its own journey, identified by the UUID that also goes
+        # into the blob name; the job created from it carries that ID as its parent.
+        # DIAAT-280: the hearing (X-Hearing-Id) is the upload's parent, relating the files
+        # of a multi-file hearing.
+        upload_id = uuid4()
+        # DIAAT-334: its job is accepted only in the jurisdiction it was uploaded in.
+        await asyncio.to_thread(record_upload_jurisdiction, upload_id, jurisdiction.id)
+        extension = PurePosixPath(file.filename or "").suffix.lower()
+        metadata = _upload_metadata(file, extension, _hearing_file_count(x_hearing_file_count))
+        with (
+            journey(JOURNEY_UPLOAD, str(upload_id), parent_id=_hearing_id(x_hearing_id)),
+            stage("upload", attributes=metadata) as upload_stage,
+        ):
+            return await _upload_audio(file, extension, current_user, upload_id, upload_stage)
 
 
 async def _upload_audio(
-    file: UploadFile,
+    file: StarletteUploadFile,
     extension: str,
     current_user: AuthenticatedUser,
     upload_id: UUID,
@@ -1435,6 +1485,13 @@ async def list_jobs(
     status: str | None = Query(default=None, description="Filter by job status"),
     limit: int = Query(default=20, ge=1, le=100),
     offset: int = Query(default=0, ge=0),
+    idempotency_key: IdempotencyKey | None = Query(
+        default=None,
+        description=(
+            "Only the job submitted with this idempotency key. A job not stored yet, or one whose key was"
+            " released when it failed, is not found: submit it again with the same key."
+        ),
+    ),
 ) -> ListJobsResponse:
     parsed_status: JobStatus | None = None
     if status is not None:
@@ -1450,7 +1507,13 @@ async def list_jobs(
     # sees anyone else's, a SystemAdministrator included (DIAAT-389); pre-migration jobs with
     # no owner (user_id NULL) are seen by nobody now (DIAAT-397).
     jobs, total = list_jobs_paginated(
-        session, current_user.id, parsed_status, limit, offset, jurisdiction_id=jurisdiction.id
+        session,
+        current_user.id,
+        parsed_status,
+        limit,
+        offset,
+        jurisdiction_id=jurisdiction.id,
+        idempotency_key=idempotency_key,
     )
     audit_records: list[AuditRecord] = []
     # DIAAT-285: defence in depth. The query is already filtered by user, so a

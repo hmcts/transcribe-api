@@ -57,12 +57,15 @@ def list_jobs_paginated(
     offset: int = 0,
     *,
     jurisdiction_id: UUID,
+    idempotency_key: str | None = None,
 ) -> tuple[list[SpeechBatchJob], int]:
     """List one user's jobs in one jurisdiction (DIAAT-334), without their transcripts. The owner is
     required: nobody lists another's jobs or the ownerless pre-migration ones (DIAAT-389, DIAAT-397)."""
     conditions = [SpeechBatchJob.jurisdiction_id == jurisdiction_id, SpeechBatchJob.user_id == user_id]
     if status is not None:
         conditions.append(SpeechBatchJob.status == status)
+    if idempotency_key is not None:
+        conditions.append(SpeechBatchJob.idempotency_key == idempotency_key)
 
     count_stmt = select(func.count(SpeechBatchJob.id))
     if conditions:
