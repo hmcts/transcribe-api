@@ -64,7 +64,12 @@ from transcribe_api.domain.jurisdictions import (
     WORDING_KEYS,
     ActiveJurisdiction,
 )
-from transcribe_api.domain.models_dictation import LIVE_DRAFT_MAX_AGE, Jurisdiction, JurisdictionTemplate
+from transcribe_api.domain.models_dictation import (
+    LIVE_DRAFT_MAX_AGE,
+    Jurisdiction,
+    JurisdictionTemplate,
+    judge_display_name,
+)
 from transcribe_api.runtime.db_connection import get_engine
 from transcribe_api.runtime.log_sanitization import sanitize_for_log
 
@@ -1133,7 +1138,7 @@ def admin_preview_template(
     try:
         with _admin_errors():
             path = jurisdiction_templates.preview_template(
-                row, jurisdiction, body.values, directory, judge_name=admin_user.name or ""
+                row, jurisdiction, body.values, directory, judge_name=judge_display_name(admin_user)
             )
     except BaseException:
         shutil.rmtree(directory, ignore_errors=True)

@@ -615,6 +615,33 @@ def test_a_box_set_same_as_another_prints_its_answer_and_is_not_asked(as_admin, 
     assert text[-1] == "Signed for A Smith"
 
 
+def test_judge_in_written_text_prints_the_name_the_judge_chose(as_admin, as_et_judge, stored):
+    """``{{Judge}}`` prints the judge's preferred name once they have set it (POST /api/user), for
+    the hearings submitted from then on."""
+    data = make_template([*JUDGMENT, ["Signed by ", Sdt("Signer")]])
+    template = upload(as_admin, data=data, name="Signed.docx").json()
+    body = complete(template)
+    body["fields"] = [
+        {**f, "type": "written", "rules": [{"text": "{{Judge}}"}], "required": False} if f["tag"] == "Signer" else f
+        for f in body["fields"]
+    ]
+    assert as_admin.put(f"/api/admin/jurisdictions/ET/templates/{template['id']}", json=body).status_code == 200
+
+    def signed() -> str:
+        response = as_et_judge.post("/api/live-transcription/submission", json=_submission(template["id"], VALUES))
+        assert response.status_code == 200, response.text
+        return document_text(stored[response.json()["document_blob_path"]])[-1]
+
+    before = signed()
+    saved = as_et_judge.post("/api/user", json={"preferred_name": "  HHJ   Alice Smith "})
+    assert saved.status_code == 200, saved.text
+    assert saved.json()["preferred_name"] == "HHJ Alice Smith"
+    assert as_et_judge.get("/api/users/me").json()["preferred_name"] == "HHJ Alice Smith"
+
+    assert signed() == "Signed by HHJ Alice Smith"
+    assert before != "Signed by HHJ Alice Smith"
+
+
 def test_values_that_do_not_fit_the_template_are_refused(as_admin, as_et_judge, stored):
     template = _enabled_template(as_admin)
     response = as_et_judge.post(
