@@ -68,7 +68,7 @@ Every PR build deploys the API to the CFT preview cluster at `https://transcribe
 - Sign-in: there is none. Previews set `ENVIRONMENT=preview` and `AUTH_PREVIEW_USER_ENABLED=true`, so a request without an `Authorization` header is treated as a fixed preview user (`preview-user`) holding `AUTH_PREVIEW_USER_ROLES`, still checked against `AUTH_ACCESS_ROLES`. A request that sends a token is verified as usual. The API refuses to start with the flag on in any other environment. See `domain/auth/token_auth.py`.
 - Data is throwaway: Postgres, Azurite and a Speech stub run in the release. The stub (`charts/transcribe-api/files/speech_stub.py`, deployed by `templates/speech-stub.yaml`) answers the API's Azure Speech calls with fixed transcripts. The preview cluster shuts down every night, which wipes all three. Azurite is also recreated on every push, so blobs go while database rows stay.
 - What works: hearing recordings, transcribed by the stub (a fixed transcript), and dictation uploads (`PUT /api/upload-audio`, picked up by the blob poller, also given a fixed transcript). Storage is Azurite through `AZURE_STORAGE_CONNECTION_STRING`; SAS URLs are signed with Azurite's account key and point at the in-cluster Azurite host, so only server-side flows use them (`DIRECT_SDK_ACCESS` stays off). Minutes and titles need Langfuse and Azure OpenAI, which previews do not have, so those steps fail and the job finishes degraded (`minutes.failed`); the transcript and its Word document are still saved. No email is sent. `POST /api/live-transcription/submission` also works. Live dictation (the browser Speech SDK) is not available: the stub issues no Speech tokens, so `GET /api/get-speech-token` returns 500.
-- Web previews will embed this API (to be added in transcribe-web), using this chart with the same preview settings.
+- Web previews run this API too: the transcribe-web chart depends on this chart, and repeats these preview settings in its own `values.preview.template.yaml`, because a subchart does not read the one here. A change to this chart or to its preview settings reaches web previews only when transcribe-web takes it up.
 
 ## Local development
 
@@ -97,8 +97,21 @@ The seed also gives `judge-iac` six demo recording jobs in IAC, one for each sta
 handle. Their audio goes to Azurite, so they are seeded only when that connection string is set and
 Azurite is running; otherwise the seed says so and creates the personas alone.
 
-Azure Speech reads a recording from its storage URL and cannot reach Azurite on your machine, so
-locally recordings are transcribed by the Speech stub.
+Locally, hearing recordings are transcribed by the Speech stub only. Real Azure Speech cannot transcribe a
+recording from your machine, and that is not supported:
+
+- Speech reads a recording itself, from its storage URL, and cannot reach Azurite on your machine.
+- Our Speech accounts have no keys and no public address, and may read audio only from the product's
+  storage account (HMCTS policy on Azure AI accounts; see `hmcts/transcribe-shared-infrastructure`).
+
+Real Speech transcribes recordings in the deployed environments, so a change that needs it is tried in
+AAT once it is on master, behind a feature flag if it is not ready for users. The calls we make to Speech
+are also checked on real Speech by `tests/unit/test_speech_contract.py`, when it is given an account and
+a recording that the account can read (see [Tests](#tests)).
+
+Dictation uploads are different: their audio goes to Speech inside the request, so they work locally with
+a real, key-enabled Speech account in `.env`. `run-local.sh` warns when `.env` names one while storage is
+Azurite, because recordings then fail.
 
 Background pollers do not run in the API process. Set `RUN_WORKERS=true`, or
 run `python -m transcribe_api.worker` as a separate workload.

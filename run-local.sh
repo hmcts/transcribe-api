@@ -16,15 +16,41 @@ import socket
 import sys
 from urllib.parse import urlsplit
 
+from azure.storage.blob import BlobServiceClient
+
 from transcribe_api.runtime.settings_recording import get_settings
 
-endpoint = urlsplit(get_settings().AZURE_SPEECH_ENDPOINT or "")
+this_machine = ("127.0.0.1", "localhost", "::1")
+
+
+def storage_host(connection_string):
+    if not connection_string:
+        return None
+    try:
+        with BlobServiceClient.from_connection_string(connection_string) as storage:
+            return urlsplit(storage.url).hostname
+    except ValueError:
+        return None
+
+
+settings = get_settings()
+endpoint = urlsplit(settings.AZURE_SPEECH_ENDPOINT or "")
 if endpoint.hostname in ("127.0.0.1", "localhost") and endpoint.port:
     with socket.socket() as probe:
         if probe.connect_ex(("127.0.0.1", endpoint.port)) == 0:
             print(f"run-local: port {endpoint.port} already answers, so no Speech stub is started.", file=sys.stderr)
         else:
             print(endpoint.port)
+elif (
+    endpoint.hostname not in (None, *this_machine)
+    and storage_host(settings.AZURE_STORAGE_CONNECTION_STRING) in this_machine
+):
+    print(
+        "run-local: .env points AZURE_SPEECH_ENDPOINT at an address that is not on this machine, with storage on\n"
+        "  Azurite (AZURE_STORAGE_CONNECTION_STRING). Hearing recordings will not be transcribed: Azure Speech\n"
+        "  fetches the audio itself and cannot reach Azurite. Dictation uploads are not affected (see the README).",
+        file=sys.stderr,
+    )
 ')"
 
 if [ -z "$stub_port" ]; then
