@@ -322,7 +322,8 @@ FieldType = Literal[
     "from_list",
     "dictated",
     # Same as another box: prints what that box prints, wherever else the template needs
-    # it under another tag (a name appearing in several places).
+    # it under another tag (a name appearing in several places). One repeating a question
+    # is on the judge's form too, starting with that question's answer (asked_copy).
     "same_as",
     # Before content lists: read, and saved as the types above (modernise).
     "legal_issues",
@@ -713,6 +714,43 @@ def normalise_fields(fields: list[TemplateField]) -> list[TemplateField]:
     return normalised
 
 
+def asked_copy(f: TemplateField, by_tag: dict[str, TemplateField]) -> TemplateField | None:
+    """A Same as another box box that repeats a question the judge answers, as the judge's
+    form asks it: that question under the box's own tag and title, never required, its
+    ``same_as`` the question's tag. The form starts it with the answer given there, which
+    the judge can change; left empty, it prints what that question's box prints. None for
+    a box that repeats one BenchNotes fills: that stays off the form."""
+    if f.type != "same_as" or not f.same_as or f.same_as == f.tag:
+        return None
+    source = by_tag.get(f.same_as)
+    if source is None or source.type in NOT_ASKED:
+        return None
+    return source.model_copy(
+        update={
+            "tag": f.tag,
+            "label": f.label,
+            "required": False,
+            "prefill": None,
+            "hide_label": False,
+            "same_as": source.tag,
+        }
+    )
+
+
+def asked_fields(fields: list[TemplateField]) -> list[TemplateField]:
+    """The fields on the judge's form, in the admin's order: the questions, and each
+    Same as another box box that repeats one (asked_copy)."""
+    fields = modernise(fields)
+    by_tag = {f.tag: f for f in fields}
+    asked = []
+    for f in fields:
+        if f.type not in NOT_ASKED:
+            asked.append(f)
+        elif (repeated := asked_copy(f, by_tag)) is not None:
+            asked.append(repeated)
+    return asked
+
+
 def _same_as_problems(f: TemplateField, by_tag: dict[str, TemplateField]) -> list[str]:
     """What stops a Same as another box box being saved: it must repeat another box of the
     template, one that prints something of its own (not another Same as box)."""
@@ -782,9 +820,9 @@ def check_values(
     fields: list[TemplateField], values: dict[str, Value], lists: dict[str, ContentList]
 ) -> tuple[dict[str, Value], list[str]]:
     """The judge's values, checked against the fields: (the values kept, problems).
-    Only fields the judge is asked for; ``lists`` are the jurisdiction's, by id."""
-    fields = modernise(fields)
-    asked = {f.tag: f for f in fields if f.type not in NOT_ASKED}
+    Only fields the judge is asked for (asked_fields); ``lists`` are the jurisdiction's,
+    by id."""
+    asked = {f.tag: f for f in asked_fields(fields)}
     problems = [f"“{tag}” is not a field of this template." for tag in values if tag not in asked]
     kept: dict[str, Value] = {}
     for tag, f in asked.items():
@@ -865,6 +903,9 @@ def box_text(fields: list[TemplateField], values: dict[str, Value], context: Fil
     fields = modernise(fields)
     by_tag = {f.tag: f for f in fields}
     texts: dict[str, BoxContent] = {}
+    # Copies the judge answered: they print their own answer, even one with nothing to
+    # print, never their question's.
+    answered: set[str] = set()
     for f in fields:
         content: BoxContent | None
         if f.type == "written":
@@ -874,20 +915,30 @@ def box_text(fields: list[TemplateField], values: dict[str, Value], context: Fil
         elif f.type == "from_list":
             question = by_tag.get(f.question or "")
             content = _list_print(f, question, _chosen_for(f, question, fields, values), context)
-        elif f.type in LIST_TYPES:
-            content = _list_print(f, f, values.get(f.tag), context)
-        elif f.type == "long_text":
-            content = _long_text_paragraphs(values.get(f.tag))
         elif f.type == "same_as":
-            continue  # below, once the box it repeats has its content
+            asked = asked_copy(f, by_tag)
+            if asked is None or _empty(values.get(f.tag)):
+                continue  # below, once the box it repeats has its content
+            # The judge's own answer to the copy of a question on their form.
+            answered.add(f.tag)
+            content = _answer_print(asked, values.get(f.tag), context)
         else:
-            content = _printed_answer(f, values.get(f.tag), context)
+            content = _answer_print(f, values.get(f.tag), context)
         if content and (not isinstance(content, str) or content.strip()):
             texts[f.tag] = content
     for f in fields:
-        if f.type == "same_as" and f.same_as in texts:
+        if f.type == "same_as" and f.tag not in answered and f.same_as in texts:
             texts[f.tag] = copy.deepcopy(texts[f.same_as])
     return texts
+
+
+def _answer_print(f: TemplateField, value: Value, context: FillContext) -> BoxContent | None:
+    """What a question's box prints of its answer."""
+    if f.type in LIST_TYPES:
+        return _list_print(f, f, value, context)
+    if f.type == "long_text":
+        return _long_text_paragraphs(value)
+    return _printed_answer(f, value, context)
 
 
 def _printed_answer(f: TemplateField, value: Value, context: FillContext) -> str | None:
@@ -929,9 +980,10 @@ def _chosen_for(
         return None
     if not (box.every_question and question.content_list):
         return values.get(question.tag)
+    # A copy of a question on the list (asked_copy) chooses from it too.
     return [
         item
-        for q in fields
+        for q in asked_fields(fields)
         if q.type in LIST_TYPES and q.content_list == question.content_list
         for item in _chosen(q, values.get(q.tag))
     ]

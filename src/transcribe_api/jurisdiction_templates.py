@@ -48,12 +48,12 @@ from transcribe_api.documents.content_lists import (
 from transcribe_api.documents.content_loader import WordingLock, document_content_in, get_document_content
 from transcribe_api.documents.uploaded_templates import (
     LIST_TYPES,
-    NOT_ASKED,
     Box,
     BoxContent,
     FillContext,
     TemplateField,
     Value,
+    asked_fields,
     box_text,
     check_template_file,
     check_values,
@@ -557,8 +557,9 @@ def available_template(
 
 
 def judge_fields(fields: list[TemplateField]) -> list[TemplateField]:
-    """The fields a judge fills, in the admin's order."""
-    return [f for f in fields if f.type not in NOT_ASKED]
+    """The fields a judge fills, in the admin's order: the questions, and each Same as
+    another box box that repeats one (asked_copy)."""
+    return asked_fields(fields)
 
 
 # A version of a template as a judge's draft started with it (DIAAT-339) ------------------
@@ -864,7 +865,8 @@ def items_chosen_in_drafts(session: Session, jurisdiction_id: UUID, list_id: str
             for value in values.values():
                 chosen |= _strings(value)
             continue
-        for f in fields:
+        # A copy of a question on a list (asked_copy) chooses from it too.
+        for f in asked_fields(fields):
             if f.type in LIST_TYPES and f.content_list and list_id in (None, f.content_list):
                 chosen |= _strings(values.get(f.tag))
     return chosen
