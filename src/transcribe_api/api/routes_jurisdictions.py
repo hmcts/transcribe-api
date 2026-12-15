@@ -102,6 +102,9 @@ class TemplateFormField(BaseModel):
     prefill: str | None = None
     # DIAAT-438: the question is shown without its title (screen readers still read it).
     hide_label: bool = False
+    # A Same as another box box repeating a question: that question's tag. The form
+    # starts it with the answer given there; the judge can change it.
+    same_as: str | None = None
 
 
 class TemplateSection(BaseModel):
@@ -159,6 +162,7 @@ def template_forms(
                     options=options,
                     prefill=f.prefill,
                     hide_label=f.hide_label,
+                    same_as=f.same_as,
                 )
             )
         sections = [

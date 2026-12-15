@@ -1,6 +1,8 @@
 """Same as another box: a box that prints what another box of the template prints, for
 a value the Word template has under several tags (an appellant's name in ten places, as
-AppellantName, AppellantName2...). The judge answers once; it is not on their form."""
+AppellantName, AppellantName2...). One repeating a question is on the judge's form too,
+starting with the answer to that question, which they can change; left empty, it prints
+what that question's box prints. One repeating a box BenchNotes fills is not on it."""
 
 from __future__ import annotations
 
@@ -31,6 +33,7 @@ HEARING_TYPES = cl.by_id(
                     "parts": [{"id": "description", "name": "Hearing description", "tag": "HD", "kind": "long_text"}],
                     "items": [
                         {"id": "cvp", "title": "Video (CVP)", "values": {"description": "By **video**."}},
+                        {"id": "paper", "title": "On the papers", "values": {"description": "On the papers."}},
                     ],
                 }
             ]
@@ -117,12 +120,53 @@ def test_a_same_as_box_is_empty_when_its_box_is():
     assert "DirectionsAgain" not in texts
 
 
-def test_the_judge_is_not_asked_for_a_same_as_box():
-    fields = _fields()
-    asked = [f.tag for f in fields if f.type not in t.NOT_ASKED]
-    assert asked == ["AppealNumber", "AppellantName", "HearingType", "Directions"]
-    _, problems = t.check_values(fields, {**ANSWERS, "AppellantName2": "Someone else"}, HEARING_TYPES)
-    assert problems == ["“AppellantName2” is not a field of this template."]
+def test_a_copy_of_a_question_is_on_the_judges_form_as_that_question():
+    asked = {f.tag: f for f in t.asked_fields(_fields())}
+
+    assert list(asked) == [
+        "AppealNumber",
+        "AppellantName",
+        "HearingType",
+        "Directions",
+        "AppellantName2",
+        "NameAgain",
+        "TypeAgain",
+        "DirectionsAgain",
+    ]  # not DescriptionAgain: BenchNotes fills the box it repeats
+    again = asked["TypeAgain"]
+    assert (again.label, again.type, again.content_list, again.same_as) == (
+        "TypeAgain",
+        "dropdown",
+        "hearings",
+        "HearingType",
+    )
+    assert again.required is False  # left empty, it prints what HearingType prints
+    assert asked["DirectionsAgain"].type == "long_text"
+
+
+def test_a_copy_of_a_question_prints_the_judges_own_answer_to_it():
+    texts = _texts(
+        {
+            **ANSWERS,
+            "AppellantName2": "Someone else",
+            "TypeAgain": "paper",
+            "DirectionsAgain": "No directions.",
+        }
+    )
+
+    assert texts["AppellantName"] == "A B C"
+    assert texts["AppellantName2"] == "Someone else"
+    assert texts["NameAgain"] == "A B C"  # not answered: the same as its question
+    assert (texts["HearingType"], texts["TypeAgain"]) == ("Video (CVP)", "On the papers")
+    assert texts["DirectionsAgain"] == [t.BoxParagraph(text="No directions.")]
+
+
+def test_a_copy_of_a_question_is_checked_as_that_question():
+    _, problems = t.check_values(_fields(), {**ANSWERS, "TypeAgain": "gone", "DescriptionAgain": "x"}, HEARING_TYPES)
+    assert problems == [
+        "“DescriptionAgain” is not a field of this template.",
+        "“TypeAgain” has a choice that is not one of its options.",
+    ]
 
 
 def _problems(*fields: t.TemplateField) -> list[str]:

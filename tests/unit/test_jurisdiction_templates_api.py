@@ -497,6 +497,34 @@ def test_a_question_can_be_shown_without_its_title(as_admin, as_et_judge):
     assert not any(f["hide_label"] for f in available["fields"])
 
 
+def test_a_copy_of_a_question_is_on_the_judges_form(as_admin, as_et_judge):
+    """A Same as another box box repeating a question: judges see that question under the
+    box's title, starting with the answer given there, which they can change."""
+    template = upload(as_admin).json()
+    body = complete(template)
+    body["fields"] = [
+        {"tag": "Party2Title", "label": "Their title", "type": "same_as", "same_as": "Party1Title"}
+        if f["tag"] == "Party2Title"
+        else f
+        for f in body["fields"]
+    ]
+    saved = as_admin.put(f"/api/admin/jurisdictions/ET/templates/{template['id']}", json=body)
+    assert saved.status_code == 200, saved.json()
+
+    (available,) = as_et_judge.get("/api/jurisdictions/templates").json()
+    fields = {f["tag"]: f for f in available["fields"]}
+    assert fields["Party2Title"] == {
+        **fields["Party1Title"],
+        "tag": "Party2Title",
+        "label": "Their title",
+        "required": False,
+        "same_as": "Party1Title",
+    }
+    assert fields["Party1Title"]["same_as"] is None
+    sample = as_admin.get(f"/api/admin/jurisdictions/ET/templates/{template['id']}/form").json()
+    assert sample["fields"] == available["fields"]
+
+
 def test_a_field_starts_only_with_what_benchnotes_knows(as_admin):
     template = upload(as_admin).json()
     body = complete(template)
@@ -591,9 +619,11 @@ def document_year() -> int:
     return datetime.now(UTC).year
 
 
-def test_a_box_set_same_as_another_prints_its_answer_and_is_not_asked(as_admin, as_et_judge, stored):
+def test_a_box_set_same_as_another_prints_its_answer_unless_the_judge_changes_it(as_admin, as_et_judge, stored):
     """A value the Word template has under two tags (Party1, and Party1Again further down):
-    the admin sets the second Same as the first; the judge answers once, and both print it."""
+    the admin sets the second Same as the first. The judge's form shows it too, starting
+    with the first's answer: left as it is, both print that answer; changed, it prints
+    the judge's own."""
     data = make_template([*JUDGMENT, ["Signed for ", Sdt("Party1Again")]])
     template = upload(as_admin, data=data, name="Same as.docx").json()
     body = complete(template)
@@ -606,13 +636,18 @@ def test_a_box_set_same_as_another_prints_its_answer_and_is_not_asked(as_admin, 
     assert {f["tag"]: f.get("same_as") for f in saved.json()["fields"]}["Party1Again"] == "Party1"
 
     (available,) = as_et_judge.get("/api/jurisdictions/templates").json()
-    assert "Party1Again" not in {f["tag"] for f in available["fields"]}
+    again = {f["tag"]: f for f in available["fields"]}["Party1Again"]
+    assert (again["type"], again["required"], again["same_as"]) == ("text", False, "Party1")
 
-    response = as_et_judge.post("/api/live-transcription/submission", json=_submission(template["id"], VALUES))
-    assert response.status_code == 200, response.text
-    text = document_text(stored[response.json()["document_blob_path"]])
-    assert "A Smith (Claimant)" in text
-    assert text[-1] == "Signed for A Smith"
+    def last_line(values: dict) -> str:
+        response = as_et_judge.post("/api/live-transcription/submission", json=_submission(template["id"], values))
+        assert response.status_code == 200, response.text
+        text = document_text(stored[response.json()["document_blob_path"]])
+        assert "A Smith (Claimant)" in text
+        return text[-1]
+
+    assert last_line(VALUES) == "Signed for A Smith"  # left empty: the same as Party1
+    assert last_line({**VALUES, "Party1Again": "B Jones"}) == "Signed for B Jones"
 
 
 def test_judge_in_written_text_prints_the_name_the_judge_chose(as_admin, as_et_judge, stored):
@@ -2140,6 +2175,41 @@ def test_a_legal_framework_a_draft_chose_stays(jurisdiction_db, admin_app, et):
     assert chosen.status_code == 409
     assert "has chosen this item" in chosen.json()["detail"]
     assert as_ltm().delete(f"{FRAMEWORKS}/wages").status_code == 204
+
+
+def test_an_item_a_draft_chose_in_a_copy_of_a_question_stays(jurisdiction_db, admin_app, et):
+    """The answer to a copy of a question on a list (Same as another box) is a choice from
+    that list too: its document cannot be made without the item."""
+    as_ltm, lst, items = _hearing_list_setup(jurisdiction_db, admin_app, et)
+    as_admin = _admin_of(jurisdiction_db, admin_app, "ET", et)
+    template = upload(as_admin(), data=HEARING_TEMPLATE).json()
+    body = complete(template)
+    body["fields"] = [
+        {"tag": "Reference", "label": "Reference", "type": "same_as", "same_as": "HearingType"}
+        if f["tag"] == "Reference"
+        else f
+        for f in body["fields"]
+    ]
+    saved = as_admin().put(f"/api/admin/jurisdictions/ET/templates/{template['id']}", json=body).json()
+    with Session(jurisdiction_db) as session:
+        judge = add_user(jurisdiction_db, "judge@et.test")
+        session.add(
+            LiveTranscriptDraft(
+                user_id=judge.id,
+                jurisdiction_id=et.id,
+                transcript={},
+                form_data={
+                    "template": {
+                        "id": saved["id"],
+                        "values": {"HearingType": items["In person"], "Reference": items["Video (CVP)"]},
+                    }
+                },
+            )
+        )
+        session.commit()
+    url = f"{LISTS}/{lst['id']}/items"
+    assert as_ltm().delete(f"{url}/{items['Video (CVP)']}").status_code == 409
+    assert as_ltm().delete(f"{url}/{items['In person']}").status_code == 409
 
 
 def test_only_a_drafts_answers_from_the_list_keep_its_items(jurisdiction_db, admin_app, et):
