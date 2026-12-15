@@ -903,6 +903,9 @@ def box_text(fields: list[TemplateField], values: dict[str, Value], context: Fil
     fields = modernise(fields)
     by_tag = {f.tag: f for f in fields}
     texts: dict[str, BoxContent] = {}
+    # Copies the judge answered: they print their own answer, even one with nothing to
+    # print, never their question's.
+    answered: set[str] = set()
     for f in fields:
         content: BoxContent | None
         if f.type == "written":
@@ -917,13 +920,14 @@ def box_text(fields: list[TemplateField], values: dict[str, Value], context: Fil
             if asked is None or _empty(values.get(f.tag)):
                 continue  # below, once the box it repeats has its content
             # The judge's own answer to the copy of a question on their form.
+            answered.add(f.tag)
             content = _answer_print(asked, values.get(f.tag), context)
         else:
             content = _answer_print(f, values.get(f.tag), context)
         if content and (not isinstance(content, str) or content.strip()):
             texts[f.tag] = content
     for f in fields:
-        if f.type == "same_as" and f.tag not in texts and f.same_as in texts:
+        if f.type == "same_as" and f.tag not in answered and f.same_as in texts:
             texts[f.tag] = copy.deepcopy(texts[f.same_as])
     return texts
 
@@ -976,9 +980,10 @@ def _chosen_for(
         return None
     if not (box.every_question and question.content_list):
         return values.get(question.tag)
+    # A copy of a question on the list (asked_copy) chooses from it too.
     return [
         item
-        for q in fields
+        for q in asked_fields(fields)
         if q.type in LIST_TYPES and q.content_list == question.content_list
         for item in _chosen(q, values.get(q.tag))
     ]

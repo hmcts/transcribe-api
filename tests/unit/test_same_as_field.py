@@ -34,6 +34,7 @@ HEARING_TYPES = cl.by_id(
                     "items": [
                         {"id": "cvp", "title": "Video (CVP)", "values": {"description": "By **video**."}},
                         {"id": "paper", "title": "On the papers", "values": {"description": "On the papers."}},
+                        {"id": "none", "title": "No hearing", "values": {}},
                     ],
                 }
             ]
@@ -167,6 +168,59 @@ def test_a_copy_of_a_question_is_checked_as_that_question():
         "“DescriptionAgain” is not a field of this template.",
         "“TypeAgain” has a choice that is not one of its options.",
     ]
+
+
+def _fill(fields: list[t.TemplateField], values: dict[str, t.Value]) -> dict[str, t.BoxContent]:
+    kept, problems = t.check_values(fields, values, HEARING_TYPES)
+    assert problems == []
+    return t.box_text(
+        fields,
+        kept,
+        t.FillContext(
+            jurisdiction_name="IAC test",
+            year=2026,
+            dictated_texts=t.dictated_texts(fields, None, ["The appeal is allowed."], ""),
+            lists=HEARING_TYPES,
+        ),
+    )
+
+
+def _lines(content: t.BoxContent | None) -> list[str]:
+    assert isinstance(content, list)
+    return [p.text for p in content]
+
+
+def test_a_copy_answered_with_nothing_to_print_does_not_print_its_questions_answer():
+    fields = [
+        t.TemplateField(tag="Type", label="Type", type="dropdown", content_list="hearings", part="description"),
+        _same_as("TypeAgain", "Type"),
+        t.TemplateField(tag="JudgmentText", label="Judgment text", type="dictated"),
+    ]
+
+    texts = _fill(fields, {"Type": "cvp", "TypeAgain": "none"})
+
+    assert _lines(texts["Type"]) == ["By video."]
+    assert "TypeAgain" not in texts  # "No hearing" has no description: nothing, not "By video."
+
+
+def test_a_box_printing_every_question_on_a_list_counts_a_copys_choice():
+    fields = [
+        t.TemplateField(tag="Type", label="Type", type="dropdown", content_list="hearings"),
+        _same_as("TypeAgain", "Type"),
+        t.TemplateField(
+            tag="Descriptions",
+            label="Descriptions",
+            type="from_list",
+            question="Type",
+            part="description",
+            every_question=True,
+        ),
+        t.TemplateField(tag="JudgmentText", label="Judgment text", type="dictated"),
+    ]
+
+    texts = _fill(fields, {"Type": "cvp", "TypeAgain": "paper"})
+
+    assert _lines(texts["Descriptions"]) == ["By video.", "On the papers."]
 
 
 def _problems(*fields: t.TemplateField) -> list[str]:
