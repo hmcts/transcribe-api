@@ -112,7 +112,7 @@ from transcribe_api.domain.models_recording import (
     merge_dialogue_entries,
 )
 from transcribe_api.runtime.blob_recording import AsyncAzureBlobManager
-from transcribe_api.runtime.db_recording import get_session
+from transcribe_api.runtime.db_recording import get_engine, get_session
 from transcribe_api.runtime.security_events import (
     AUDIO,
     DELETE,
@@ -2932,6 +2932,15 @@ def _hearing_to_ask_about(
     return hearing_assistant.Transcript(segments, tuple(missing))
 
 
+def _read_to_ask_about(
+    hearing_id: UUID, current_user: AuthenticatedUser, jurisdiction: ActiveJurisdiction, announcements: bool
+) -> hearing_assistant.Transcript:
+    """The hearing, read in a session of its own that the reading thread closes: a request cancelled meanwhile
+    stops waiting for the read, but never closes the session under it."""
+    with Session(get_engine()) as session:
+        return _hearing_to_ask_about(session, hearing_id, current_user, jurisdiction, announcements)
+
+
 async def _ndjson(events: AsyncIterator[dict[str, object]]) -> AsyncGenerator[bytes]:
     async with aclosing(events):
         async for event in events:
@@ -2960,7 +2969,6 @@ class _AnswerStream(StreamingResponse):
 async def ask_about_hearing(
     request: Request,
     hearing_id: UUID,
-    session: Session = Depends(get_session),
     current_user: AuthenticatedUser = Depends(_asking),
     jurisdiction: ActiveJurisdiction = Depends(_recording_jurisdiction),
     announcements: bool = Depends(_announcements_on),
@@ -2974,16 +2982,11 @@ async def ask_about_hearing(
     The answer streams as newline-delimited JSON: ``{"type": "text", "text": ...}`` pieces of the answer,
     which cites passages as [n]; then ``{"type": "sources", "sources": [...]}``, the passages it cited in the
     order it first cited them, each with its number ``n``, ``kind`` "segment", day, segment, time, speaker
-    and text; then ``{"type": "done"}``. An answer that is cut short, empty or fails ends with ``{"type": "error",
+    and text (a long segment's comes in passages of up to 1,500 characters, each with the segment's time); then ``{"type": "done"}``. An answer that is cut short, empty or fails ends with ``{"type": "error",
     "message": ...}`` instead. Nothing is kept, and a caller who goes away stops the model."""
     question = await _question_in(request)
-    try:
-        transcript = await asyncio.to_thread(
-            _hearing_to_ask_about, session, hearing_id, current_user, jurisdiction, announcements
-        )
-    finally:
-        # An answer can stream for minutes: the connection goes back to the pool before it starts.
-        await asyncio.to_thread(session.close)
+    # Its connection is back in the pool before an answer that can stream for minutes.
+    transcript = await asyncio.to_thread(_read_to_ask_about, hearing_id, current_user, jurisdiction, announcements)
     return _AnswerStream(_ndjson(hearing_assistant.answer(question, transcript)))
 
 

@@ -13,10 +13,12 @@ from litellm import ContentPolicyViolationError
 from tests.unit.recording.unit.model_stream_helpers import LONG_PIECE, SPOKEN, FakeStream, fake_model, litellm_stream
 from transcribe_api.domain import hearing_assistant
 from transcribe_api.domain.hearing_assistant import (
+    MAX_PASSAGE_CHARS,
     Passage,
     Segment,
     Selection,
     Transcript,
+    _as_data,
     _size,
     cited,
     clock,
@@ -154,6 +156,83 @@ def test_the_passages_as_the_model_reads_them_fit_the_budget(said, speaker):
     written = user["content"].split("<passages>\n", 1)[1].split("\n</passages>", 1)[0].splitlines()
     assert 0 < len(written) < len(segments)
     assert sum(len(line) + 1 for line in written) <= 600
+
+
+def test_a_segment_too_long_for_one_passage_is_given_as_passages_cut_between_sentences():
+    said = "The appellant said the lorry left the port at dawn. " * 100
+    long = _segment(1, said, speaker="Counsel")
+
+    passages = passages_for("lorry", Transcript([long])).passages
+
+    assert len(passages) > 1
+    assert all(len(_as_data(p.segment.text)) <= MAX_PASSAGE_CHARS for p in passages)
+    assert all(p.segment.text.endswith("dawn.") for p in passages)
+    assert " ".join(p.segment.text for p in passages) == said.strip()
+    assert {(p.segment.segment_id, p.segment.start_time, p.segment.speaker) for p in passages} == {
+        ("seg_1", 10.0, "Counsel")
+    }
+
+
+async def test_a_match_in_a_segment_longer_than_the_budget_is_answered_from_it_not_as_not_found(model):
+    weather = "Then the witness was asked about the weather that morning. " * 300
+    merged = _segment(2, f"{weather}The date discrepancy came up here. {weather}")
+    segments = [_segment(1, "good morning"), merged, _segment(3, "thank you")]
+    assert _size(merged) > hearing_assistant.PASSAGE_BUDGET_CHARS
+
+    passages = passages_for("Where was the discrepancy raised?", Transcript(segments)).passages
+    events = await _events("Where was the discrepancy raised?", segments)
+
+    assert [p.segment.segment_id for p in passages] == ["seg_2"]
+    assert "The date discrepancy came up here." in passages[0].segment.text
+    assert len(model.calls) == 1
+    assert events[0] != {"type": "text", "text": hearing_assistant.NOT_FOUND}
+
+
+def test_a_passage_with_no_sentence_to_end_at_is_cut_between_words_or_else_within_one():
+    words = "lorry " * 600
+    word = "x" * (2 * MAX_PASSAGE_CHARS + 10)
+
+    by_words = passages_for("lorry", Transcript([_segment(1, words)])).passages
+    within = passages_for("lorry", Transcript([_segment(1, word)])).passages
+
+    assert " ".join(p.segment.text for p in by_words) == words.strip()
+    assert all(p.segment.text.endswith("lorry") for p in by_words)
+    assert "".join(p.segment.text for p in within) == word
+    assert [len(p.segment.text) for p in within] == [MAX_PASSAGE_CHARS, MAX_PASSAGE_CHARS, 10]
+
+
+@pytest.mark.parametrize(
+    ("said", "first"),
+    [
+        pytest.param(
+            f"{'x' * 800}. {'x' * (MAX_PASSAGE_CHARS - 803)}. {'x' * 700}",
+            f"{'x' * 800}. {'x' * (MAX_PASSAGE_CHARS - 803)}.",
+            id="a sentence",
+        ),
+        pytest.param(f"a {'x' * (MAX_PASSAGE_CHARS - 2)} {'y' * 10}", f"a {'x' * (MAX_PASSAGE_CHARS - 2)}", id="a word"),
+    ],
+)
+def test_a_passage_full_just_where_a_sentence_or_a_word_ends_is_cut_there(said, first):
+    passages = passages_for("lorry", Transcript([_segment(1, said)])).passages
+
+    assert passages[0].segment.text == first
+
+
+def test_a_sentence_that_ends_early_in_a_passage_does_not_cut_it_short():
+    passages = passages_for("lorry", Transcript([_segment(1, "Yes. " + "lorry " * 600)])).passages
+
+    assert passages[0].segment.text.startswith("Yes. lorry")
+    assert len(passages[0].segment.text) > MAX_PASSAGE_CHARS - len("lorry ")
+
+
+def test_a_passage_is_cut_to_its_length_as_the_model_reads_it():
+    said = "<lorry> " * 400
+
+    passages = passages_for("lorry", Transcript([_segment(1, said)])).passages
+
+    assert len(passages) > 1
+    assert all(len(_as_data(p.segment.text)) <= MAX_PASSAGE_CHARS for p in passages)
+    assert " ".join(p.segment.text for p in passages) == said.strip()
 
 
 # What the model is told --------------------------------------------------------------------------------

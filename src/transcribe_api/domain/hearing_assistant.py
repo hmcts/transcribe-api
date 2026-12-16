@@ -27,7 +27,8 @@ import unicodedata
 from collections import Counter
 from collections.abc import AsyncIterator
 from contextlib import aclosing
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from itertools import accumulate
 from uuid import UUID
 
 from hmcts_otel import ai_feature
@@ -38,6 +39,7 @@ from transcribe_api.documents.llm.llm_client import LLMModel, azure_acompletion
 logger = logging.getLogger(__name__)
 
 PASSAGE_BUDGET_CHARS = 24_000
+MAX_PASSAGE_CHARS = 1_500
 MAX_QUESTION_CHARS = 500
 MAX_ANSWER_TOKENS = 600
 # How long the model may send nothing before the answer is given up, well inside Front Door's wait.
@@ -71,6 +73,7 @@ BEST = "These are only the passages of the hearing's transcript that best match 
 
 # What a passage's line adds to its day, speaker and text: "[1234] ", ", 12:02:09, ", ": " and a newline.
 _LABEL_CHARS = 22
+_ESCAPES = str.maketrans({"<": "&lt;", ">": "&gt;"})
 _WORD = re.compile(r"[^\W_]+")
 # Left out when words are compared, as the page's transcript search leaves them: accents, soft hyphens, joiners.
 _UNCOMPARED = re.compile("[\u0300-\u036f\u00ad\u200c\u200d\u2060\ufeff]")
@@ -123,12 +126,37 @@ class Selection:
 
 
 def passages_for(question: str, transcript: Transcript, budget: int = PASSAGE_BUDGET_CHARS) -> Selection:
-    """The passages to answer ``question`` from, in hearing order, numbered from 1."""
-    segments = transcript.segments
+    """The passages to answer ``question`` from, in hearing order, numbered from 1: whole segments, and pieces of
+    any too long for one passage, so that every match can be given."""
+    segments = [piece for segment in transcript.segments for piece in _pieces(segment)]
     complete = sum(_size(segment) for segment in segments) <= budget
     chosen = segments if complete else _best_that_fit(question, segments, budget)
     passages = [Passage(number, segment) for number, segment in enumerate(chosen, start=1)]
     return Selection(passages, complete, transcript.missing)
+
+
+def _pieces(segment: Segment) -> list[Segment]:
+    text = _one_line(segment.text)
+    if len(_as_data(text)) <= MAX_PASSAGE_CHARS:
+        return [segment]
+    pieces: list[Segment] = []
+    while len(_as_data(text)) > MAX_PASSAGE_CHARS:
+        head = _head(text)
+        pieces.append(replace(segment, text=head))
+        text = text[len(head) :].lstrip()
+    return [*pieces, replace(segment, text=text)]
+
+
+def _head(text: str) -> str:
+    """As much of the start of ``text`` as makes one passage, as the model reads it: cut after a sentence that
+    ends in its second half, else between words, else within a word."""
+    sizes = accumulate(len(char.translate(_ESCAPES)) for char in text)
+    fits = next(at for at, size in enumerate(sizes) if size > MAX_PASSAGE_CHARS)
+    sentence = max(text.rfind(f"{end} ", 0, fits + 1) for end in ".?!")
+    if sentence >= fits // 2:
+        return text[: sentence + 1]
+    word = text.rfind(" ", 0, fits + 1)
+    return text[:word] if word > 0 else text[:fits]
 
 
 def _size(segment: Segment) -> int:
@@ -169,7 +197,7 @@ def _one_line(text: str) -> str:
 
 
 def _as_data(text: str) -> str:
-    return _one_line(text).replace("<", "&lt;").replace(">", "&gt;")
+    return _one_line(text).translate(_ESCAPES)
 
 
 def _told(selection: Selection) -> str:

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import threading
 from contextlib import nullcontext
 from datetime import UTC, datetime, timedelta
 from uuid import UUID, uuid4
@@ -22,6 +23,7 @@ from sqlmodel import Session
 from tests.unit.jurisdiction_fixtures import IAC_JURISDICTION_ID
 from tests.unit.recording.unit.async_upload_helpers import USER_ID, add_job, new_engine
 from tests.unit.recording.unit.model_stream_helpers import LONG_PIECE, SPOKEN, FakeStream, fake_model
+from transcribe_api.api import routes_recording
 from transcribe_api.api.app import create_app
 from transcribe_api.api.routes_recording import _announcements_on, limiter
 from transcribe_api.domain import hearing_assistant
@@ -30,7 +32,6 @@ from transcribe_api.domain.auth.auth_models_recording import AuthenticatedUser
 from transcribe_api.domain.auth.dependencies_recording import get_current_user
 from transcribe_api.domain.models_recording import Hearing, JobStatus, User
 from transcribe_api.runtime import settings_dictation
-from transcribe_api.runtime.db_recording import get_session
 
 OTHER_USER = UUID("00000000-0000-4000-8000-0000000000b2")
 OTHER_JURISDICTION = UUID("00000000-0000-4000-8000-0000000000c3")
@@ -60,7 +61,7 @@ def model(monkeypatch):
 
 
 @pytest.fixture
-def client(engine):
+def client(engine, monkeypatch):
     limiter.reset()
     app = create_app()
     user = AuthenticatedUser(
@@ -68,12 +69,7 @@ def client(engine):
         ctx=Context("IAC", "Judge"),
     )
     app.dependency_overrides[get_current_user] = lambda: user
-
-    def session():
-        with Session(engine) as s:
-            yield s
-
-    app.dependency_overrides[get_session] = session
+    monkeypatch.setattr(routes_recording, "get_engine", lambda: engine)
     return TestClient(app, raise_server_exceptions=False)
 
 
@@ -125,13 +121,15 @@ async def _served(
     stalled: bool = False,
     send_fails: bool = False,
     cancelled: bool = False,
+    cancelled_once: threading.Event | None = None,
     headers: tuple[tuple[bytes, bytes], ...] = (),
 ) -> list[dict]:
     """What ``app`` sends when called as uvicorn calls it (ASGI 2.3): ``request`` arrives, then the caller
     goes away, at once or once a piece of the answer has been sent. ``stalled``: the caller stops reading
     then, so sending the piece never finishes. With ``send_fails`` or ``cancelled`` the caller stays, and
     sending the piece fails, as a send through middleware can (uvicorn's own returns quietly once the caller
-    has gone), or the server cancels the request while the piece is being sent."""
+    has gone), or the server cancels the request while the piece is being sent. ``cancelled_once``: the server
+    cancels the request once this is set."""
     sent: list[dict] = []
     a_piece = asyncio.Event()
     path = f"/api/v1/hearings/{hearing_id}/ask"
@@ -173,6 +171,9 @@ async def _served(
     served = asyncio.ensure_future(app(scope, receive, send))
     if cancelled:
         await a_piece.wait()
+        served.cancel()
+    if cancelled_once is not None:
+        await asyncio.to_thread(cancelled_once.wait, 5)
         served.cancel()
     await asyncio.wait_for(served, timeout=10)
     return sent
@@ -399,6 +400,44 @@ async def test_however_the_response_ends_the_call_to_the_model_is_closed(
         await _served(client.app, hearing_id, [question], **ending)
 
     assert model.stream.closed
+
+
+async def test_a_request_cancelled_while_the_hearing_is_read_leaves_the_read_its_session(
+    client, engine, model, switched_on, monkeypatch
+):
+    hearing_id = _hearing(engine)
+    _day(engine, hearing_id, [_entry(1, SPOKEN)])
+    reading, go_on, closed = threading.Event(), threading.Event(), threading.Event()
+    in_use: list[bool] = []
+    read = routes_recording._hearing_to_ask_about
+
+    def held(session, *args):
+        close = session.close
+
+        def recorded_close() -> None:
+            in_use.append(reading.is_set())
+            close()
+            closed.set()
+
+        session.close = recorded_close
+        reading.set()
+        go_on.wait(5)
+        try:
+            return read(session, *args)
+        finally:
+            reading.clear()
+
+    monkeypatch.setattr(routes_recording, "_hearing_to_ask_about", held)
+    question = {"type": "http.request", "body": json.dumps({"question": QUESTION}).encode(), "more_body": False}
+
+    with pytest.raises(asyncio.CancelledError):
+        await _served(client.app, hearing_id, [question], cancelled_once=reading)
+    go_on.set()
+    await asyncio.to_thread(closed.wait, 5)
+
+    assert in_use == [False]
+    assert engine.pool.checkedout() == 0
+    assert model.calls == []
 
 
 async def test_a_question_not_received_in_full_is_refused(client, engine, model, switched_on):
