@@ -437,10 +437,12 @@ async def test_the_answer_streams_its_text_then_the_passages_it_cites(model):
                     "n": 2,
                     "kind": "segment",
                     "day_id": str(DAY_1),
+                    "day": "Day 1",
                     "segment_id": "seg_2",
                     "start_time": 20.0,
                     "speaker": "Speaker 1",
                     "text": SPOKEN,
+                    "check_words": False,
                 }
             ],
         },

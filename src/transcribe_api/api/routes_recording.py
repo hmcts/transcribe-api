@@ -657,6 +657,17 @@ def _progress(job: SpeechBatchJob, parts: dict[UUID, PartCounts] | None) -> JobP
     )
 
 
+def _review_threshold() -> float:
+    """The confidence (0-1) below which a section still needs review.
+
+    LOW_CONFIDENCE_THRESHOLD lets ops tune the review-highlighting cutoff per environment (e.g. via Key
+    Vault) without a code change; unset (the common case) falls back to the code default. An explicit None
+    check, so an intentional 0.0 (flag nothing) is honoured rather than treated as unset. Settings validates
+    the 0-1 range."""
+    configured = get_settings().LOW_CONFIDENCE_THRESHOLD
+    return configured if configured is not None else DEFAULT_CONFIDENCE_THRESHOLD
+
+
 def _to_response(
     job: SpeechBatchJob,
     *,
@@ -668,16 +679,9 @@ def _to_response(
     accuracy = None
     needs_review = None
     if entries is not None:
-        # LOW_CONFIDENCE_THRESHOLD lets ops tune the review-highlighting
-        # cutoff per environment (e.g. via Key Vault) without a code change;
-        # unset (the common case) falls back to the code default. Use an
-        # explicit None check so an intentional 0.0 (flag nothing) is honoured
-        # rather than treated as unset. Settings validates the 0-1 range.
-        configured = get_settings().LOW_CONFIDENCE_THRESHOLD
-        threshold = configured if configured is not None else DEFAULT_CONFIDENCE_THRESHOLD
         summary = compute_accuracy(
             entries,
-            confidence_threshold=threshold,
+            confidence_threshold=_review_threshold(),
             baseline_transcript=job.baseline_transcript,
         )
         accuracy = AccuracyResponse(
@@ -2912,6 +2916,7 @@ def _hearing_to_ask_about(
         _assert_job_owner(each, current_user, "transcript", "read")
     segments: list[hearing_assistant.Segment] = []
     missing: list[str] = []
+    threshold = _review_threshold()
     with audited("transcript.view", current_user.id, hearing_id, "hearing") as audit:
         read: list[str] = []
         for each, place in zip(days, places_of(days), strict=True):
@@ -2923,7 +2928,15 @@ def _hearing_to_ask_about(
                 continue
             read.append(str(each.id))
             segments += [
-                hearing_assistant.Segment(each.id, name, entry.id, entry.start_time, entry.speaker, text)
+                hearing_assistant.Segment(
+                    each.id,
+                    name,
+                    entry.id,
+                    entry.start_time,
+                    entry.speaker,
+                    text,
+                    check_words=(confidence := entry.review_confidence()) is not None and confidence < threshold,
+                )
                 for entry in entries
                 if entry.kind != ANNOUNCEMENT and (text := entry.effective_text().strip())
             ]
@@ -2997,8 +3010,9 @@ async def ask_about_hearing(
 
     The answer streams as newline-delimited JSON: ``{"type": "text", "text": ...}`` pieces of the answer,
     which cites passages as [n]; then ``{"type": "sources", "sources": [...]}``, the passages it cited in the
-    order it first cited them, each with its number ``n``, ``kind`` "segment", day, segment, time, speaker
-    and text (a long segment's comes in passages of up to 1,500 characters, each with the segment's time);
+    order it first cited them, each with its number ``n``, ``kind`` "segment", day (its id, and its name as
+    the page gives it), segment, time, speaker, text, and ``check_words``, whether the segment still needs
+    review (a long segment's comes in passages of up to 1,500 characters, each with the segment's time);
     then ``{"type": "done"}``. An answer that is cut short, empty or fails ends with ``{"type": "error",
     "message": ...}`` instead. Nothing is kept, and a caller who goes away stops the model."""
     question = await _question_in(request)

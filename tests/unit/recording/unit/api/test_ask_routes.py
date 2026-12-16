@@ -34,6 +34,7 @@ from transcribe_api.domain.auth.auth_models_recording import AuthenticatedUser
 from transcribe_api.domain.auth.dependencies_recording import get_current_user
 from transcribe_api.domain.models_recording import Hearing, JobStatus, User
 from transcribe_api.runtime import settings_dictation
+from transcribe_api.runtime.settings_recording import get_settings
 
 OTHER_USER = UUID("00000000-0000-4000-8000-0000000000b2")
 OTHER_JURISDICTION = UUID("00000000-0000-4000-8000-0000000000c3")
@@ -227,10 +228,12 @@ def test_the_answer_streams_from_every_day_of_the_hearing(
                     "n": 2,
                     "kind": "segment",
                     "day_id": str(day_1.id),
+                    "day": "Day 1",
                     "segment_id": "seg_2",
                     "start_time": 2.0,
                     "speaker": "Speaker 1",
                     "text": SPOKEN,
+                    "check_words": False,
                 }
             ],
         },
@@ -307,6 +310,49 @@ def test_days_are_named_as_the_page_names_them(client, engine, model, switched_o
     assert "[1] Day 1, recording 1, 0:01, Speaker 1: Good morning.\n" in told
     assert "[2] Day 1, recording 2, 0:01, Speaker 1: Good afternoon.\n" in told
     assert "[3] Day 2, 0:01, Speaker 1: Day two begins.\n" in told
+
+
+def test_each_source_names_its_day_and_says_whether_its_words_still_need_checking(client, engine, model, switched_on):
+    hearing_id = _hearing(engine)
+    _day(
+        engine,
+        hearing_id,
+        [
+            _entry(1, "Heard clearly."),
+            _entry(2, "Heard faintly.", confidence=0.4),
+            _entry(3, "Heard faintly, then accepted.", confidence=0.4, accepted=True),
+            _entry(4, "Heard faintly.", confidence=0.4, corrected_text="Heard faintly, then corrected."),
+        ],
+    )
+    _day(engine, hearing_id, [_entry(1, "Heard faintly on day two.", confidence=0.4)], created=T0 + timedelta(days=1))
+    model.stream = FakeStream(["All of it [1][2][3][4][5]."])
+
+    (sources,) = [event["sources"] for event in _events(_ask(client, hearing_id)) if event["type"] == "sources"]
+
+    assert [(source["day"], source["segment_id"], source["check_words"]) for source in sources] == [
+        ("Day 1", "seg_1", False),
+        ("Day 1", "seg_2", True),
+        ("Day 1", "seg_3", False),
+        ("Day 1", "seg_4", False),
+        ("Day 2", "seg_1", True),
+    ]
+
+
+def test_words_need_checking_below_the_threshold_set_for_the_environment(
+    client, engine, model, switched_on, monkeypatch
+):
+    monkeypatch.setenv("LOW_CONFIDENCE_THRESHOLD", "0.95")
+    get_settings.cache_clear()
+    hearing_id = _hearing(engine)
+    _day(engine, hearing_id, [_entry(1, "Heard well enough.", confidence=0.95), _entry(2, "Heard less well.")])
+    model.stream = FakeStream(["It was [1][2]."])
+
+    try:
+        (sources,) = [event["sources"] for event in _events(_ask(client, hearing_id)) if event["type"] == "sources"]
+    finally:
+        get_settings.cache_clear()
+
+    assert [source["check_words"] for source in sources] == [False, True]
 
 
 def test_announcements_are_read_as_speech_while_they_are_not_recognised(client, engine, model, switched_on):
