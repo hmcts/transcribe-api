@@ -19,6 +19,7 @@ from urllib.parse import urlparse
 from uuid import UUID, uuid4, uuid5
 
 import aiofiles
+import anyio
 from fastapi import (
     APIRouter,
     Body,
@@ -41,10 +42,10 @@ from slowapi.util import get_remote_address
 from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import object_session
 from sqlmodel import Session
-from starlette.background import BackgroundTask
 from starlette.datastructures import UploadFile as StarletteUploadFile
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.requests import ClientDisconnect
+from starlette.types import Receive, Scope, Send
 
 from transcribe_api.domain import feature_flags, hearing_assistant
 from transcribe_api.domain.audit_recording import (
@@ -2937,8 +2938,21 @@ async def _ndjson(events: AsyncIterator[dict[str, object]]) -> AsyncGenerator[by
             yield json.dumps(event, ensure_ascii=False).encode() + b"\n"
 
 
-async def _close(body: AsyncGenerator[bytes]) -> None:
-    await body.aclose()
+class _AnswerStream(StreamingResponse):
+    """An answer as newline-delimited JSON. However the response ends, finished, abandoned, failed or
+    cancelled, the answer and its call to the model end with it."""
+
+    def __init__(self, body: AsyncGenerator[bytes]) -> None:
+        super().__init__(body, media_type="application/x-ndjson", headers={"Cache-Control": "no-store"})
+        self._body = body
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            # Shielded: a cancelled response must still close the call to the model.
+            with anyio.CancelScope(shield=True):
+                await self._body.aclose()
 
 
 @router.post("/hearings/{hearing_id}/ask", response_class=StreamingResponse, openapi_extra=_ASK_BODY)
@@ -2960,7 +2974,7 @@ async def ask_about_hearing(
     The answer streams as newline-delimited JSON: ``{"type": "text", "text": ...}`` pieces of the answer,
     which cites passages as [n]; then ``{"type": "sources", "sources": [...]}``, the passages it cited in the
     order it first cited them, each with its number ``n``, ``kind`` "segment", day, segment, time, speaker
-    and text; then ``{"type": "done"}``. An answer that is cut short or fails ends with ``{"type": "error",
+    and text; then ``{"type": "done"}``. An answer that is cut short, empty or fails ends with ``{"type": "error",
     "message": ...}`` instead. Nothing is kept, and a caller who goes away stops the model."""
     question = await _question_in(request)
     try:
@@ -2970,14 +2984,7 @@ async def ask_about_hearing(
     finally:
         # An answer can stream for minutes: the connection goes back to the pool before it starts.
         await asyncio.to_thread(session.close)
-    body = _ndjson(hearing_assistant.answer(question, transcript))
-    return StreamingResponse(
-        body,
-        media_type="application/x-ndjson",
-        headers={"Cache-Control": "no-store"},
-        # However the response ends, the answer and its call to the model end with it.
-        background=BackgroundTask(_close, body),
-    )
+    return _AnswerStream(_ndjson(hearing_assistant.answer(question, transcript)))
 
 
 @router.patch(

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from contextlib import nullcontext
 from datetime import UTC, datetime, timedelta
 from uuid import UUID, uuid4
 
@@ -122,11 +123,15 @@ async def _served(
     *,
     gone_after_a_piece: bool = False,
     stalled: bool = False,
+    send_fails: bool = False,
+    cancelled: bool = False,
     headers: tuple[tuple[bytes, bytes], ...] = (),
 ) -> list[dict]:
     """What ``app`` sends when called as uvicorn calls it (ASGI 2.3): ``request`` arrives, then the caller
     goes away, at once or once a piece of the answer has been sent. ``stalled``: the caller stops reading
-    then, so sending the piece never finishes."""
+    then, so sending the piece never finishes. With ``send_fails`` or ``cancelled`` the caller stays, and
+    sending the piece fails, as a send through middleware can (uvicorn's own returns quietly once the caller
+    has gone), or the server cancels the request while the piece is being sent."""
     sent: list[dict] = []
     a_piece = asyncio.Event()
     path = f"/api/v1/hearings/{hearing_id}/ask"
@@ -134,15 +139,20 @@ async def _served(
     async def receive() -> dict:
         if request:
             return request.pop(0)
+        if send_fails or cancelled:
+            await asyncio.Event().wait()
         if gone_after_a_piece:
             await a_piece.wait()
         return {"type": "http.disconnect"}
 
     async def send(message: dict) -> None:
+        a_piece_of_body = message["type"] == "http.response.body" and bool(message.get("body"))
+        if a_piece_of_body and send_fails:
+            raise OSError("the connection broke")
         sent.append(message)
-        if message["type"] == "http.response.body" and message.get("body"):
+        if a_piece_of_body:
             a_piece.set()
-            if stalled:
+            if stalled or cancelled:
                 await asyncio.Event().wait()
 
     scope = {
@@ -160,7 +170,11 @@ async def _served(
         "headers": [(b"host", b"testserver"), (b"content-type", b"application/octet-stream"), *headers],
         "state": {},
     }
-    await asyncio.wait_for(app(scope, receive, send), timeout=10)
+    served = asyncio.ensure_future(app(scope, receive, send))
+    if cancelled:
+        await a_piece.wait()
+        served.cancel()
+    await asyncio.wait_for(served, timeout=10)
     return sent
 
 
@@ -356,8 +370,16 @@ async def test_a_caller_who_goes_away_stops_the_answer_and_the_model(client, eng
     assert model.stream.closed
 
 
-async def test_a_caller_who_stops_reading_and_goes_away_stops_the_model(
-    client, engine, model, switched_on, monkeypatch
+@pytest.mark.parametrize(
+    ("ending", "raised"),
+    [
+        pytest.param({"gone_after_a_piece": True, "stalled": True}, None, id="the caller stops reading and goes"),
+        pytest.param({"send_fails": True}, OSError, id="sending a piece fails"),
+        pytest.param({"cancelled": True}, asyncio.CancelledError, id="the server cancels the request"),
+    ],
+)
+async def test_however_the_response_ends_the_call_to_the_model_is_closed(
+    client, engine, model, switched_on, monkeypatch, ending, raised
 ):
     hearing_id = _hearing(engine)
     _day(engine, hearing_id, [_entry(1, SPOKEN)])
@@ -373,9 +395,9 @@ async def test_a_caller_who_stops_reading_and_goes_away_stops_the_model(
     monkeypatch.setattr(hearing_assistant, "answer", kept)
     question = {"type": "http.request", "body": json.dumps({"question": QUESTION}).encode(), "more_body": False}
 
-    sent = await _served(client.app, hearing_id, [question], gone_after_a_piece=True, stalled=True)
+    with pytest.raises(raised) if raised else nullcontext():
+        await _served(client.app, hearing_id, [question], **ending)
 
-    assert sent[0]["status"] == 200
     assert model.stream.closed
 
 

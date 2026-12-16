@@ -71,7 +71,6 @@ BEST = "These are only the passages of the hearing's transcript that best match 
 
 # What a passage's line adds to its day, speaker and text: "[1234] ", ", 12:02:09, ", ": " and a newline.
 _LABEL_CHARS = 22
-_MAX_CITED_RANGE = 20
 _WORD = re.compile(r"[^\W_]+")
 # Left out when words are compared, as the page's transcript search leaves them: accents, soft hyphens, joiners.
 _UNCOMPARED = re.compile("[\u0300-\u036f\u00ad\u200c\u200d\u2060\ufeff]")
@@ -133,7 +132,7 @@ def passages_for(question: str, transcript: Transcript, budget: int = PASSAGE_BU
 
 
 def _size(segment: Segment) -> int:
-    return len(segment.day) + len(segment.speaker) + len(segment.text) + _LABEL_CHARS
+    return len(segment.day) + len(_as_data(segment.speaker)) + len(_as_data(segment.text)) + _LABEL_CHARS
 
 
 def _terms(text: str) -> set[str]:
@@ -197,13 +196,14 @@ def messages_for(question: str, selection: Selection) -> list[dict[str, str]]:
 
 def cited(answer: str, passages: list[Passage]) -> list[Passage]:
     """The passages ``answer`` cites, in the order it first cites them, as [3], [3][7], [3, 7], [3; 7] or [3-5].
-    A number it wasn't given is ignored."""
+    A number it wasn't given is ignored, as is any part of a range beyond the passages it was given."""
     given = {passage.number: passage for passage in passages}
     found: dict[int, Passage] = {}
     for citation in _CITATION.finditer(answer):
         for first, last in _CITED.findall(citation.group(1)):
             start, end = int(first), int(last or first)
-            for number in range(start, end + 1) if 0 <= end - start <= _MAX_CITED_RANGE else (start, end):
+            numbers = [number for number in given if start <= number <= end] if start <= end else (start, end)
+            for number in numbers:
                 if number in given:
                     found.setdefault(number, given[number])
     return list(found.values())
@@ -229,8 +229,9 @@ def _without_the_model(text: str) -> list[dict[str, object]]:
 async def answer(question: str, transcript: Transcript) -> AsyncIterator[dict[str, object]]:
     """The answer to ``question`` from a hearing's ``transcript``: pieces of its text, then the passages it
     cites, then done. An answer the model doesn't finish ends with an error instead: cut off at
-    ``MAX_ANSWER_TOKENS``, stopped by a content filter, quiet for ``QUIET_SECONDS``, or failed, when the
-    model's message is not passed on, as it could quote the hearing. Closing this closes the call to the model."""
+    ``MAX_ANSWER_TOKENS``, stopped by a content filter, quiet for ``QUIET_SECONDS``, ended with nothing
+    said or no reason given, or failed, when the model's message is not passed on, as it could quote the
+    hearing. Closing this closes the call to the model."""
     if not transcript.segments:
         for event in _without_the_model(NOTHING_TO_SEARCH):
             yield event
@@ -273,6 +274,8 @@ async def answer(question: str, transcript: Transcript) -> AsyncIterator[dict[st
                         if len(unsent) >= MIN_PIECE_CHARS:
                             yield {"type": "text", "text": unsent}
                             unsent = ""
+                # For a stream Azure ends without a reason, litellm makes up "stop"; it keeps the reason Azure gave.
+                finish = getattr(stream, "received_finish_reason", finish)
     except ContentPolicyViolationError:
         logger.warning("Ask about this hearing: a content filter refused the question")
         failed = FILTERED
@@ -285,11 +288,12 @@ async def answer(question: str, transcript: Transcript) -> AsyncIterator[dict[st
         failed = COULD_NOT_FINISH
     if unsent:
         yield {"type": "text", "text": unsent}
-    if failed is None and finish in ("length", "content_filter"):
-        logger.warning("Ask about this hearing: the answer was cut short (%s)", finish)
-        failed = TOO_LONG if finish == "length" else FILTERED
+    text = "".join(said)
+    if failed is None and (finish != "stop" or not text.strip()):
+        logger.warning("Ask about this hearing: the answer isn't whole (finish %s, %d characters)", finish, len(text))
+        failed = {"length": TOO_LONG, "content_filter": FILTERED}.get(finish or "", COULD_NOT_FINISH)
     if failed is not None:
         yield {"type": "error", "message": failed}
         return
-    yield {"type": "sources", "sources": [_source(passage) for passage in cited("".join(said), selection.passages)]}
+    yield {"type": "sources", "sources": [_source(passage) for passage in cited(text, selection.passages)]}
     yield {"type": "done"}

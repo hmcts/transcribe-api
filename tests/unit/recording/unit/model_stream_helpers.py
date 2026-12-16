@@ -4,9 +4,13 @@ call that returns them."""
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime
 from types import SimpleNamespace
 
 from hmcts_otel import current_ai_feature
+from litellm import CustomStreamWrapper
+from litellm.litellm_core_utils.litellm_logging import Logging
+from openai.types.chat import ChatCompletionChunk
 
 from transcribe_api.domain import hearing_assistant
 
@@ -53,6 +57,43 @@ class FakeStream:
 
     async def aclose(self) -> None:
         self.closed = True
+
+
+def litellm_stream(pieces: list[str], *, finish: str | None) -> CustomStreamWrapper:
+    """The model's answer in ``pieces`` as Azure sends it, ending with ``finish`` (None: Azure gives no
+    reason) and then the usage, read through litellm's own stream wrapper, as Ask reads it."""
+
+    def chunk(**fields) -> ChatCompletionChunk:
+        return ChatCompletionChunk.model_validate(
+            {"id": "chatcmpl-1", "object": "chat.completion.chunk", "created": 0, "model": "gpt-4o", **fields}
+        )
+
+    async def azure():
+        for piece in pieces:
+            yield chunk(choices=[{"index": 0, "delta": {"content": piece}, "finish_reason": None}])
+        if finish is not None:
+            yield chunk(choices=[{"index": 0, "delta": {}, "finish_reason": finish}])
+        yield chunk(choices=[], usage={"prompt_tokens": 9, "completion_tokens": 3, "total_tokens": 12})
+
+    logging_obj = Logging(
+        model="gpt-4o",
+        messages=[{"role": "user", "content": "q"}],
+        stream=True,
+        call_type="acompletion",
+        start_time=datetime.now(),
+        litellm_call_id="ask-test",
+        function_id="ask-test",
+    )
+    logging_obj.update_environment_variables(
+        model="gpt-4o", user=None, optional_params={}, litellm_params={}, custom_llm_provider="azure"
+    )
+    return CustomStreamWrapper(
+        completion_stream=azure(),
+        model="gpt-4o",
+        logging_obj=logging_obj,
+        custom_llm_provider="azure",
+        stream_options={"include_usage": True},
+    )
 
 
 def fake_model(monkeypatch) -> SimpleNamespace:

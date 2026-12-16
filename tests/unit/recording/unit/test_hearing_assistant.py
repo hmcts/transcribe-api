@@ -10,7 +10,7 @@ from uuid import UUID
 import pytest
 from litellm import ContentPolicyViolationError
 
-from tests.unit.recording.unit.model_stream_helpers import LONG_PIECE, SPOKEN, FakeStream, fake_model
+from tests.unit.recording.unit.model_stream_helpers import LONG_PIECE, SPOKEN, FakeStream, fake_model, litellm_stream
 from transcribe_api.domain import hearing_assistant
 from transcribe_api.domain.hearing_assistant import (
     Passage,
@@ -138,8 +138,15 @@ def test_the_budget_counts_each_passage_as_the_model_reads_it():
     assert passages_for("lorry", Transcript(long_names), budget=2 * len("lorry") + 10).passages == []
 
 
-def test_the_passages_as_the_model_reads_them_fit_the_budget():
-    segments = [_segment(n, f"the lorry was seen at the port on day {n}") for n in range(1, 40)]
+@pytest.mark.parametrize(
+    ("said", "speaker"),
+    [
+        ("the lorry was seen at the port on day {n}", "Counsel"),
+        ("the <lorry> was seen <at> the <port> on day {n}", "<b><i>Counsel</i></b>"),
+    ],
+)
+def test_the_passages_as_the_model_reads_them_fit_the_budget(said, speaker):
+    segments = [_segment(n, said.format(n=n), speaker=speaker) for n in range(1, 40)]
 
     selection = passages_for("lorry", Transcript(segments), budget=600)
     _, user = messages_for("lorry", selection)
@@ -219,7 +226,12 @@ def test_a_time_reads_as_the_player_shows_it(seconds, shown):
         ("All of it [1-3], then [2\u20133].", [1, 2, 3]),
         ("All of it [1\u20143].", [1, 2, 3]),
         ("Some of it [2\u22123].", [2, 3]),
-        ("Everything [1-999].", [1]),
+        ("Everything [1-999].", [1, 2, 3]),
+        ("Past the end [2-5].", [2, 3]),
+        ("Before the start [0-2].", [1, 2]),
+        ("None of it [5-9].", []),
+        ("Backwards [3-1].", [3, 1]),
+        ("Backwards from past the end [9-2].", [2]),
         ("Not a citation: [x] or [].", []),
     ],
 )
@@ -227,6 +239,12 @@ def test_an_answer_cites_the_passages_it_names_in_the_order_it_first_names_them(
     passages = [Passage(n, _segment(n, f"text {n}")) for n in (1, 2, 3)]
 
     assert [p.number for p in cited(answer, passages)] == numbers
+
+
+def test_a_range_of_passages_it_was_given_is_cited_in_full_however_long():
+    passages = [Passage(n, _segment(n, f"text {n}")) for n in range(1, 31)]
+
+    assert [p.number for p in cited("Throughout [2-24].", passages)] == list(range(2, 25))
 
 
 # The answer --------------------------------------------------------------------------------------------
@@ -298,7 +316,10 @@ async def test_a_longer_hearing_with_nothing_to_search_for_is_answered_without_t
 
 @pytest.mark.parametrize(
     ("finish", "message"),
-    [("length", hearing_assistant.TOO_LONG), ("content_filter", hearing_assistant.FILTERED)],
+    [
+        ("length", hearing_assistant.TOO_LONG),
+        ("content_filter", hearing_assistant.FILTERED),
+    ],
 )
 async def test_an_answer_the_model_cut_short_ends_with_an_error_not_as_if_complete(model, finish, message):
     model.stream = FakeStream([LONG_PIECE, "spoke [1] and"], finish=finish)
@@ -310,6 +331,32 @@ async def test_an_answer_the_model_cut_short_ends_with_an_error_not_as_if_comple
         {"type": "text", "text": "spoke [1] and"},
         {"type": "error", "message": message},
     ]
+
+
+@pytest.mark.parametrize(
+    ("finish", "ending"),
+    [
+        ("stop", {"type": "done"}),
+        ("length", {"type": "error", "message": hearing_assistant.TOO_LONG}),
+        (None, {"type": "error", "message": hearing_assistant.COULD_NOT_FINISH}),
+    ],
+)
+async def test_an_answer_ends_as_azure_ended_it_though_litellm_says_stop_for_no_reason(model, finish, ending):
+    model.stream = litellm_stream([LONG_PIECE, "spoke [1] and"], finish=finish)
+
+    events = await _events("What was said?", [_segment(1, SPOKEN)])
+
+    assert events[-1] == ending
+
+
+@pytest.mark.parametrize("pieces", [[], ["", "  "]])
+async def test_an_answer_with_nothing_in_it_ends_with_an_error_not_as_if_complete(model, pieces):
+    model.stream = FakeStream(pieces)
+
+    events = await _events("What was said?", [_segment(1, SPOKEN)])
+
+    assert events[-1] == {"type": "error", "message": hearing_assistant.COULD_NOT_FINISH}
+    assert [event["type"] for event in events if event["type"] != "text"] == ["error"]
 
 
 async def test_a_question_a_content_filter_refuses_is_not_one_to_try_again(monkeypatch, caplog):
