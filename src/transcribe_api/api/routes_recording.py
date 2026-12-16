@@ -7,6 +7,7 @@ import mimetypes
 import re
 import socket
 import tempfile
+import threading
 import unicodedata
 from collections import Counter
 from collections.abc import AsyncGenerator, AsyncIterator
@@ -2899,11 +2900,12 @@ def _hearing_to_ask_about(
     current_user: AuthenticatedUser,
     jurisdiction: ActiveJurisdiction,
     announcements: bool,
+    abandoned: threading.Event,
 ) -> hearing_assistant.Transcript:
     """The caller's hearing as Ask reads it: every day's transcript in order, as the Judge sees it, without
     the automated announcements, and the days with none yet. Each day's transcript is read on its own and let
     go before the next, as together they can be large. One ``transcript.view`` of the hearing, ``via`` ask,
-    names the days read."""
+    names the days read: cancelled, if the caller went (``abandoned``) while they were read."""
     _own_hearing(session, hearing_id, current_user, jurisdiction, "transcript.view", TRANSCRIPT, READ)
     days = days_of(session, hearing_id, transcripts=False)
     for each in days:
@@ -2929,16 +2931,28 @@ def _hearing_to_ask_about(
             audit.detail.update({"via": "ask", "job_ids": read})
         else:
             audit.skip()
+        if abandoned.is_set():
+            raise asyncio.CancelledError
     return hearing_assistant.Transcript(segments, tuple(missing))
 
 
 def _read_to_ask_about(
-    hearing_id: UUID, current_user: AuthenticatedUser, jurisdiction: ActiveJurisdiction, announcements: bool
+    hearing_id: UUID,
+    current_user: AuthenticatedUser,
+    jurisdiction: ActiveJurisdiction,
+    announcements: bool,
+    abandoned: threading.Event,
 ) -> hearing_assistant.Transcript:
     """The hearing, read in a session of its own that the reading thread closes: a request cancelled meanwhile
-    stops waiting for the read, but never closes the session under it."""
-    with Session(get_engine()) as session:
-        return _hearing_to_ask_about(session, hearing_id, current_user, jurisdiction, announcements)
+    stops waiting for the read, but never closes the session under it. A read that fails once no one is
+    waiting for it is logged here, as nothing else will."""
+    try:
+        with Session(get_engine()) as session:
+            return _hearing_to_ask_about(session, hearing_id, current_user, jurisdiction, announcements, abandoned)
+    except Exception as exc:
+        if abandoned.is_set():
+            logger.warning("Ask about this hearing: a read no one was waiting for failed (%s)", type(exc).__name__)
+        raise
 
 
 async def _ndjson(events: AsyncIterator[dict[str, object]]) -> AsyncGenerator[bytes]:
@@ -2982,11 +2996,19 @@ async def ask_about_hearing(
     The answer streams as newline-delimited JSON: ``{"type": "text", "text": ...}`` pieces of the answer,
     which cites passages as [n]; then ``{"type": "sources", "sources": [...]}``, the passages it cited in the
     order it first cited them, each with its number ``n``, ``kind`` "segment", day, segment, time, speaker
-    and text (a long segment's comes in passages of up to 1,500 characters, each with the segment's time); then ``{"type": "done"}``. An answer that is cut short, empty or fails ends with ``{"type": "error",
+    and text (a long segment's comes in passages of up to 1,500 characters, each with the segment's time);
+    then ``{"type": "done"}``. An answer that is cut short, empty or fails ends with ``{"type": "error",
     "message": ...}`` instead. Nothing is kept, and a caller who goes away stops the model."""
     question = await _question_in(request)
-    # Its connection is back in the pool before an answer that can stream for minutes.
-    transcript = await asyncio.to_thread(_read_to_ask_about, hearing_id, current_user, jurisdiction, announcements)
+    abandoned = threading.Event()
+    try:
+        # Its connection is back in the pool before an answer that can stream for minutes.
+        transcript = await asyncio.to_thread(
+            _read_to_ask_about, hearing_id, current_user, jurisdiction, announcements, abandoned
+        )
+    except asyncio.CancelledError:
+        abandoned.set()
+        raise
     return _AnswerStream(_ndjson(hearing_assistant.answer(question, transcript)))
 
 

@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
+import time
 from uuid import UUID
 
 import pytest
@@ -209,7 +211,9 @@ def test_a_passage_with_no_sentence_to_end_at_is_cut_between_words_or_else_withi
             f"{'x' * 800}. {'x' * (MAX_PASSAGE_CHARS - 803)}.",
             id="a sentence",
         ),
-        pytest.param(f"a {'x' * (MAX_PASSAGE_CHARS - 2)} {'y' * 10}", f"a {'x' * (MAX_PASSAGE_CHARS - 2)}", id="a word"),
+        pytest.param(
+            f"a {'x' * (MAX_PASSAGE_CHARS - 2)} {'y' * 10}", f"a {'x' * (MAX_PASSAGE_CHARS - 2)}", id="a word"
+        ),
     ],
 )
 def test_a_passage_full_just_where_a_sentence_or_a_word_ends_is_cut_there(said, first):
@@ -233,6 +237,14 @@ def test_a_passage_is_cut_to_its_length_as_the_model_reads_it():
     assert len(passages) > 1
     assert all(len(_as_data(p.segment.text)) <= MAX_PASSAGE_CHARS for p in passages)
     assert " ".join(p.segment.text for p in passages) == said.strip()
+
+
+def test_the_rest_of_a_segment_that_just_fits_once_a_passage_is_cut_off_is_one_passage():
+    first, rest = "a" * 999 + ".", "b" * MAX_PASSAGE_CHARS
+
+    passages = passages_for("lorry", Transcript([_segment(1, f"{first} {rest}")])).passages
+
+    assert [p.segment.text for p in passages] == [first, rest]
 
 
 # What the model is told --------------------------------------------------------------------------------
@@ -513,3 +525,19 @@ async def test_stopping_the_answer_closes_the_call_to_the_model(model):
     await answer.aclose()
 
     assert model.stream.closed
+
+
+def test_a_long_segment_is_cut_in_one_pass_over_it():
+    """Each passage is found in the next 1,501 characters and the size left is counted down as it goes, so 16
+    times the text takes about 16 times as long to cut, where reading the rest again for each would take 256."""
+
+    def fastest(text: str) -> float:
+        segment = _segment(1, text)
+        best = math.inf
+        for _ in range(3):
+            started = time.perf_counter()
+            hearing_assistant._pieces(segment)
+            best = min(best, time.perf_counter() - started)
+        return best
+
+    assert fastest("<" * 320_000) / fastest("<" * 20_000) < 64

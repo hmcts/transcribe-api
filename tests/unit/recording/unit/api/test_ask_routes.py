@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import threading
 from contextlib import nullcontext
 from datetime import UTC, datetime, timedelta
@@ -438,6 +439,68 @@ async def test_a_request_cancelled_while_the_hearing_is_read_leaves_the_read_its
     assert in_use == [False]
     assert engine.pool.checkedout() == 0
     assert model.calls == []
+
+
+def _held_reads(monkeypatch, *, fails: bool = False):
+    """The read held inside its audit, once it has begun, until ``go_on``; ``done`` once it has ended."""
+    reading, go_on, done = threading.Event(), threading.Event(), threading.Event()
+    entries = routes_recording._to_dialogue_entries
+    read = routes_recording._read_to_ask_about
+
+    def held(*args, **kwargs):
+        reading.set()
+        go_on.wait(5)
+        if fails:
+            raise RuntimeError("the database went away")
+        return entries(*args, **kwargs)
+
+    def then_done(*args):
+        try:
+            return read(*args)
+        finally:
+            done.set()
+
+    monkeypatch.setattr(routes_recording, "_to_dialogue_entries", held)
+    monkeypatch.setattr(routes_recording, "_read_to_ask_about", then_done)
+    return reading, go_on, done
+
+
+async def test_a_read_the_caller_leaves_is_audited_as_cancelled_not_as_a_view(
+    client, engine, model, switched_on, audit_capture, monkeypatch
+):
+    hearing_id = _hearing(engine)
+    _day(engine, hearing_id, [_entry(1, SPOKEN)])
+    reading, go_on, done = _held_reads(monkeypatch)
+    question = {"type": "http.request", "body": json.dumps({"question": QUESTION}).encode(), "more_body": False}
+
+    with pytest.raises(asyncio.CancelledError):
+        await _served(client.app, hearing_id, [question], cancelled_once=reading)
+    go_on.set()
+    await asyncio.to_thread(done.wait, 5)
+
+    (view,) = _rows(audit_capture, "transcript.view")
+    assert (view["outcome"], view["object_id"], view["detail"]["reason"]) == ("failed", hearing_id, "cancelled")
+    assert model.calls == []
+
+
+async def test_a_read_that_fails_once_the_caller_has_left_is_logged(
+    client, engine, model, switched_on, monkeypatch, caplog
+):
+    hearing_id = _hearing(engine)
+    _day(engine, hearing_id, [_entry(1, SPOKEN)])
+    reading, go_on, done = _held_reads(monkeypatch, fails=True)
+    question = {"type": "http.request", "body": json.dumps({"question": QUESTION}).encode(), "more_body": False}
+
+    with caplog.at_level(logging.WARNING, logger=routes_recording.__name__):
+        with pytest.raises(asyncio.CancelledError):
+            await _served(client.app, hearing_id, [question], cancelled_once=reading)
+        go_on.set()
+        await asyncio.to_thread(done.wait, 5)
+
+    assert [record.getMessage() for record in caplog.records if record.name == routes_recording.__name__] == [
+        "Ask about this hearing: a read no one was waiting for failed (RuntimeError)"
+    ]
+    assert engine.pool.checkedout() == 0
 
 
 async def test_a_question_not_received_in_full_is_refused(client, engine, model, switched_on):

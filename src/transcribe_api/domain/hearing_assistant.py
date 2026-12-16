@@ -137,14 +137,21 @@ def passages_for(question: str, transcript: Transcript, budget: int = PASSAGE_BU
 
 def _pieces(segment: Segment) -> list[Segment]:
     text = _one_line(segment.text)
-    if len(_as_data(text)) <= MAX_PASSAGE_CHARS:
+    left = len(text.translate(_ESCAPES))
+    if left <= MAX_PASSAGE_CHARS:
         return [segment]
     pieces: list[Segment] = []
-    while len(_as_data(text)) > MAX_PASSAGE_CHARS:
-        head = _head(text)
+    start = 0
+    while left > MAX_PASSAGE_CHARS:
+        # A passage is never longer than MAX_PASSAGE_CHARS characters, so each is found in that many and one more.
+        head = _head(text[start : start + MAX_PASSAGE_CHARS + 1])
         pieces.append(replace(segment, text=head))
-        text = text[len(head) :].lstrip()
-    return [*pieces, replace(segment, text=text)]
+        start += len(head)
+        left -= len(head.translate(_ESCAPES))
+        if text.startswith(" ", start):
+            start += 1
+            left -= 1
+    return [*pieces, replace(segment, text=text[start:])]
 
 
 def _head(text: str) -> str:
