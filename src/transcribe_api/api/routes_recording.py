@@ -32,18 +32,21 @@ from fastapi import (
     UploadFile,
 )
 from fastapi.exceptions import RequestValidationError
+from fastapi.responses import StreamingResponse
 from hmcts_otel import Journey, StageHandle, journey, record_event, stage
 from hmcts_otel import conventions as c
-from pydantic import BaseModel, Field, StringConstraints, field_validator
+from pydantic import BaseModel, Field, StringConstraints, ValidationError, field_validator
 from slowapi import Limiter
 from slowapi.util import get_remote_address
 from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import object_session
 from sqlmodel import Session
+from starlette.background import BackgroundTask
 from starlette.datastructures import UploadFile as StarletteUploadFile
 from starlette.exceptions import HTTPException as StarletteHTTPException
+from starlette.requests import ClientDisconnect
 
-from transcribe_api.domain import feature_flags
+from transcribe_api.domain import feature_flags, hearing_assistant
 from transcribe_api.domain.audit_recording import (
     AuditAction,
     AuditRecord,
@@ -61,6 +64,7 @@ from transcribe_api.domain.auth.authorisation import public_endpoint
 from transcribe_api.domain.auth.context import context_of
 from transcribe_api.domain.auth.dependencies_recording import get_active_jurisdiction, require_permission
 from transcribe_api.domain.hearings import (
+    DayPlace,
     HearingRecord,
     date_named_in,
     day_count,
@@ -2822,6 +2826,158 @@ async def get_hearing(
         else:
             audit.skip()
     return HearingResponse(**_hearing_fields(hearing, days), days=responses)
+
+
+HEARING_ASSISTANT_DISABLED = "hearing_assistant_disabled"
+ASK_CONTENT_TYPE = "application/octet-stream"
+_ASK_CONTENT_TYPES = (ASK_CONTENT_TYPE, "application/json")
+MAX_ASK_BODY_BYTES = 4 * 1024
+QUESTION_TOO_LONG = "The question is too long."
+
+
+class AskRequest(BaseModel):
+    question: Annotated[
+        str, StringConstraints(strip_whitespace=True, min_length=1, max_length=hearing_assistant.MAX_QUESTION_CHARS)
+    ]
+
+
+# The body is read by hand (its type and size first), so FastAPI is told what it is.
+_ASK_BODY = {
+    "requestBody": {
+        "required": True,
+        "description": "The question as JSON.",
+        "content": {content_type: {"schema": AskRequest.model_json_schema()} for content_type in _ASK_CONTENT_TYPES},
+    }
+}
+
+
+async def _asking(
+    current_user: AuthenticatedUser = Depends(require_permission("recording.own")),
+) -> AuthenticatedUser:
+    """The caller, once Ask about this hearing is switched on (the flag hearing_assistant, DIAAT-531): 403
+    ``hearing_assistant_disabled`` otherwise, before the rate limit counts the call."""
+    if not await asyncio.to_thread(feature_flags.is_hearing_assistant_enabled):
+        raise HTTPException(
+            status_code=403,
+            detail={"code": HEARING_ASSISTANT_DISABLED, "message": "Ask about this hearing is switched off."},
+        )
+    return current_user
+
+
+async def _question_in(request: Request) -> str:
+    content_type = (request.headers.get("content-type") or "").split(";")[0].strip().lower()
+    if content_type not in _ASK_CONTENT_TYPES:
+        raise HTTPException(status_code=415, detail=f"Send the question as {ASK_CONTENT_TYPE}.")
+    declared = request.headers.get("content-length", "")
+    if declared.isdigit() and int(declared) > MAX_ASK_BODY_BYTES:
+        raise HTTPException(status_code=413, detail=QUESTION_TOO_LONG)
+    body = bytearray()
+    try:
+        async for chunk in request.stream():
+            body += chunk
+            if len(body) > MAX_ASK_BODY_BYTES:
+                raise HTTPException(status_code=413, detail=QUESTION_TOO_LONG)
+    except ClientDisconnect:
+        raise HTTPException(status_code=400, detail="The question was not received in full.") from None
+    try:
+        return AskRequest.model_validate_json(bytes(body)).question
+    except ValidationError as exc:
+        errors = exc.errors(include_url=False, include_input=False, include_context=False)
+        raise RequestValidationError([{**error, "loc": ("body", *error["loc"])} for error in errors]) from None
+
+
+def _day_name(place: DayPlace) -> str:
+    """A day as the page names it: Day 2, or Day 2, recording 1 when it shares its date."""
+    name = f"Day {place.hearing_day_number}"
+    return f"{name}, recording {place.recording_number}" if place.recordings_on_day > 1 else name
+
+
+def _hearing_to_ask_about(
+    session: Session,
+    hearing_id: UUID,
+    current_user: AuthenticatedUser,
+    jurisdiction: ActiveJurisdiction,
+    announcements: bool,
+) -> hearing_assistant.Transcript:
+    """The caller's hearing as Ask reads it: every day's transcript in order, as the Judge sees it, without
+    the automated announcements, and the days with none yet. Each day's transcript is read on its own and let
+    go before the next, as together they can be large. One ``transcript.view`` of the hearing, ``via`` ask,
+    names the days read."""
+    _own_hearing(session, hearing_id, current_user, jurisdiction, "transcript.view", TRANSCRIPT, READ)
+    days = days_of(session, hearing_id, transcripts=False)
+    for each in days:
+        _assert_job_owner(each, current_user, "transcript", "read")
+    segments: list[hearing_assistant.Segment] = []
+    missing: list[str] = []
+    with audited("transcript.view", current_user.id, hearing_id, "hearing") as audit:
+        read: list[str] = []
+        for each, place in zip(days, places_of(days), strict=True):
+            name = _day_name(place)
+            entries = _to_dialogue_entries(each, announcements=announcements)
+            session.expire(each, ["dialogue_entries"])
+            if entries is None:
+                missing.append(name)
+                continue
+            read.append(str(each.id))
+            segments += [
+                hearing_assistant.Segment(each.id, name, entry.id, entry.start_time, entry.speaker, text)
+                for entry in entries
+                if entry.kind != ANNOUNCEMENT and (text := entry.effective_text().strip())
+            ]
+        if read:
+            audit.detail.update({"via": "ask", "job_ids": read})
+        else:
+            audit.skip()
+    return hearing_assistant.Transcript(segments, tuple(missing))
+
+
+async def _ndjson(events: AsyncIterator[dict[str, object]]) -> AsyncGenerator[bytes]:
+    async with aclosing(events):
+        async for event in events:
+            yield json.dumps(event, ensure_ascii=False).encode() + b"\n"
+
+
+async def _close(body: AsyncGenerator[bytes]) -> None:
+    await body.aclose()
+
+
+@router.post("/hearings/{hearing_id}/ask", response_class=StreamingResponse, openapi_extra=_ASK_BODY)
+@limiter.limit("20/hour;100/day")
+async def ask_about_hearing(
+    request: Request,
+    hearing_id: UUID,
+    session: Session = Depends(get_session),
+    current_user: AuthenticatedUser = Depends(_asking),
+    jurisdiction: ActiveJurisdiction = Depends(_recording_jurisdiction),
+    announcements: bool = Depends(_announcements_on),
+) -> StreamingResponse:
+    """Ask about one of the caller's hearings (DIAAT-531), while the flag hearing_assistant is on. The body is
+    ``{"question": ...}``, at most 500 characters, as JSON sent as application/octet-stream: Front Door's
+    WAF reads a JSON body and blocks free text that looks like code. Plain JSON is accepted for tests and
+    tools; any other type is 415, a body over 4 KiB 413, one not received in full 400. 404 for a hearing
+    that isn't the caller's. A Judge may ask 20 questions an hour and 100 a day (429).
+
+    The answer streams as newline-delimited JSON: ``{"type": "text", "text": ...}`` pieces of the answer,
+    which cites passages as [n]; then ``{"type": "sources", "sources": [...]}``, the passages it cited in the
+    order it first cited them, each with its number ``n``, ``kind`` "segment", day, segment, time, speaker
+    and text; then ``{"type": "done"}``. An answer that is cut short or fails ends with ``{"type": "error",
+    "message": ...}`` instead. Nothing is kept, and a caller who goes away stops the model."""
+    question = await _question_in(request)
+    try:
+        transcript = await asyncio.to_thread(
+            _hearing_to_ask_about, session, hearing_id, current_user, jurisdiction, announcements
+        )
+    finally:
+        # An answer can stream for minutes: the connection goes back to the pool before it starts.
+        await asyncio.to_thread(session.close)
+    body = _ndjson(hearing_assistant.answer(question, transcript))
+    return StreamingResponse(
+        body,
+        media_type="application/x-ndjson",
+        headers={"Cache-Control": "no-store"},
+        # However the response ends, the answer and its call to the model end with it.
+        background=BackgroundTask(_close, body),
+    )
 
 
 @router.patch(

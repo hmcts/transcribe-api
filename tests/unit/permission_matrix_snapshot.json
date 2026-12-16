@@ -325,6 +325,9 @@
   "POST /api/user/reset-onboarding": [
     "app.access"
   ],
+  "POST /api/v1/hearings/{hearing_id}/ask": [
+    "recording.own"
+  ],
   "POST /api/v1/jobs": [
     "recording.upload"
   ],
