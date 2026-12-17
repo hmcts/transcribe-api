@@ -47,6 +47,7 @@ from starlette.datastructures import UploadFile as StarletteUploadFile
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.requests import ClientDisconnect
 from starlette.types import Receive, Scope, Send
+from uwotm8 import convert_american_to_british_spelling
 
 from transcribe_api.domain import feature_flags, hearing_assistant
 from transcribe_api.domain.audit_recording import (
@@ -2928,15 +2929,7 @@ def _hearing_to_ask_about(
                 continue
             read.append(str(each.id))
             segments += [
-                hearing_assistant.Segment(
-                    each.id,
-                    name,
-                    entry.id,
-                    entry.start_time,
-                    entry.speaker,
-                    text,
-                    check_words=(confidence := entry.review_confidence()) is not None and confidence < threshold,
-                )
+                _segment_to_ask_about(each.id, name, entry, text, threshold)
                 for entry in entries
                 if entry.kind != ANNOUNCEMENT and (text := entry.effective_text().strip())
             ]
@@ -2947,6 +2940,44 @@ def _hearing_to_ask_about(
         if abandoned.is_set():
             raise asyncio.CancelledError
     return hearing_assistant.Transcript(segments, tuple(missing))
+
+
+def _segment_to_ask_about(
+    day_id: UUID, day: str, entry: DialogueEntry, text: str, threshold: float
+) -> hearing_assistant.Segment:
+    """An entry as Ask reads it, saying whether it still needs review, and if so, which words were unsure."""
+    check_words = (confidence := entry.review_confidence()) is not None and confidence < threshold
+    unsure = _unsure_words(entry, text, threshold) if check_words else ()
+    return hearing_assistant.Segment(
+        day_id, day, entry.id, entry.start_time, entry.speaker, text, check_words=check_words, unsure_words=unsure
+    )
+
+
+def _unsure_words(entry: DialogueEntry, text: str, threshold: float) -> tuple[str, ...]:
+    """The words the page marks as unsure in ``entry``, as ``text`` shows them, each once: none once its whole text
+    is edited, and none a correction has replaced."""
+    if entry.corrected_text is not None:
+        return ()
+    corrected = {
+        i
+        for correction in entry.word_corrections or ()
+        for i in range(correction.start_word_index, correction.end_word_index + 1)
+    }
+    return tuple(
+        dict.fromkeys(
+            _as_shown(word.text, text)
+            for i, word in enumerate(entry.words or ())
+            if word.confidence < threshold and i not in corrected
+        )
+    )
+
+
+def _as_shown(word: str, text: str) -> str:
+    """A recognised ``word`` as ``text`` shows it, where it's there: Azure gives each word's confidence for the word
+    as recognised (lower case, no punctuation, numbers spelt out, US spelling), and only the text is formatted."""
+    british = convert_american_to_british_spelling(word)
+    shown = re.search(rf"(?<!\w){re.escape(british)}(?!\w)", text, re.IGNORECASE)
+    return shown.group(0) if shown else word
 
 
 def _read_to_ask_about(
@@ -3014,7 +3045,10 @@ async def ask_about_hearing(
     the page gives it), segment, time, speaker, text, and ``check_words``, whether the segment still needs
     review (a long segment's comes in passages of up to 1,500 characters, each with the segment's time);
     then ``{"type": "done"}``. An answer that is cut short, empty or fails ends with ``{"type": "error",
-    "message": ...}`` instead. Nothing is kept, and a caller who goes away stops the model."""
+    "message": ...}`` instead. An answer that is for the judge to decide, about the law, or not found starts
+    with ``{"type": "tag", "tag": ...}`` (``for_you_to_decide``, ``outside_this_hearing``, ``not_found``); one
+    that cites no passage ends with that tag and ``{"type": "replace", "text": ...}``, what to show instead of
+    the text sent. Nothing is kept, and a caller who goes away stops the model."""
     question = await _question_in(request)
     abandoned = threading.Event()
     try:

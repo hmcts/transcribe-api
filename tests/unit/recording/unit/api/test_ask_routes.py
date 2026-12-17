@@ -32,7 +32,7 @@ from transcribe_api.domain.auth import app_token
 from transcribe_api.domain.auth.app_token import Context
 from transcribe_api.domain.auth.auth_models_recording import AuthenticatedUser
 from transcribe_api.domain.auth.dependencies_recording import get_current_user
-from transcribe_api.domain.models_recording import Hearing, JobStatus, User
+from transcribe_api.domain.models_recording import DialogueEntry, Hearing, JobStatus, User, WordCorrection, WordInfo
 from transcribe_api.runtime import settings_dictation
 from transcribe_api.runtime.settings_recording import get_settings
 
@@ -353,6 +353,88 @@ def test_words_need_checking_below_the_threshold_set_for_the_environment(
         get_settings.cache_clear()
 
     assert [source["check_words"] for source in sources] == [False, True]
+
+
+def test_which_words_need_checking_names_the_words_recognised_with_low_confidence(client, engine, model, switched_on):
+    hearing_id = _hearing(engine)
+    words = [
+        {"text": text, "start_time": 1.0 + n / 10, "end_time": 1.1 + n / 10, "confidence": confidence}
+        for n, (text, confidence) in enumerate([("ms", 0.9), ("rowan", 0.38), ("is", 0.65), ("here", 0.6)])
+    ]
+    _day(
+        engine,
+        hearing_id,
+        [
+            _entry(1, "Ms Rowan is here.", confidence=0.5, words=words),
+            _entry(2, "Ms Rowan is here.", confidence=0.5, words=words, accepted=True),
+        ],
+    )
+
+    events = _events(_ask(client, hearing_id, "Which words need checking?"))
+
+    assert events[0] == {
+        "type": "text",
+        "text": '1 passage has words we weren\'t sure about:\n- "Rowan", "here": Speaker 1 at 0:01 [1]',
+    }
+    assert model.calls == []
+
+
+@pytest.mark.parametrize(
+    ("recognised", "text", "named"),
+    [
+        (["rowan", "hale"], "Ms Rowan and Mr Hale, sir.", ("Rowan", "Hale")),
+        (["the", "rota", "the"], "The rota and the pay.", ("The", "rota")),
+        (["color"], "The colour of the van.", ("colour",)),
+        (["twenty", "three"], "It was 23 minutes.", ("twenty", "three")),
+        (["mar"], "Ms Marsh is here.", ("mar",)),
+    ],
+)
+def test_the_words_to_check_are_named_as_the_text_shows_them_where_it_does_each_once(recognised, text, named):
+    words = [WordInfo(text=word, start_time=1.0, end_time=1.5, confidence=0.3) for word in recognised]
+    entry = DialogueEntry(
+        id="seg_1", speaker="Judge", text=text, start_time=1.0, end_time=1.5, confidence=0.3, words=words
+    )
+
+    segment = routes_recording._segment_to_ask_about(USER_ID, "Day 1", entry, text, 0.65)
+
+    assert segment.unsure_words == named
+
+
+def test_a_section_reviewed_since_has_no_words_to_check_whatever_their_confidence():
+    words = [WordInfo(text="Rowan", start_time=1.0, end_time=1.5, confidence=0.38)]
+    reviewed = DialogueEntry(
+        id="seg_1", speaker="Judge", text="Rowan", start_time=1.0, end_time=1.5, confidence=0.38, words=words
+    )
+
+    for entry in (
+        reviewed.model_copy(update={"accepted": True}),
+        reviewed.model_copy(update={"corrected_text": "Rowan"}),
+    ):
+        segment = routes_recording._segment_to_ask_about(USER_ID, "Day 1", entry, "Rowan", 0.65)
+        assert (segment.check_words, segment.unsure_words) == (False, ())
+
+
+def test_a_section_still_to_review_names_only_the_words_the_page_marks_as_unsure():
+    words = [WordInfo(text=word, start_time=1.0, end_time=1.5, confidence=0.3) for word in ("kestrel", "lane")]
+    merged = DialogueEntry(
+        id="seg_1",
+        speaker="Judge",
+        text="kestrel lane",
+        start_time=1.0,
+        end_time=1.5,
+        confidence=0.3,
+        words=words,
+        merged=True,
+        unreviewed_confidence=0.3,
+    )
+    word_corrected = merged.model_copy(
+        update={"word_corrections": [WordCorrection(start_word_index=0, end_word_index=0, text="Kessel")]}
+    )
+    text_corrected = merged.model_copy(update={"corrected_text": "Kessel lane"})
+
+    for entry, named in ((merged, ("kestrel", "lane")), (word_corrected, ("lane",)), (text_corrected, ())):
+        segment = routes_recording._segment_to_ask_about(USER_ID, "Day 1", entry, entry.effective_text(), 0.65)
+        assert (segment.check_words, segment.unsure_words) == (True, named)
 
 
 def test_announcements_are_read_as_speech_while_they_are_not_recognised(client, engine, model, switched_on):
