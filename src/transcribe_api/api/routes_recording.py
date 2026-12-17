@@ -49,6 +49,7 @@ from starlette.requests import ClientDisconnect
 from starlette.types import Receive, Scope, Send
 from uwotm8 import convert_american_to_british_spelling
 
+from transcribe_api.api.routes_dictation import get_speech_token
 from transcribe_api.domain import feature_flags, hearing_assistant
 from transcribe_api.domain.audit_recording import (
     AuditAction,
@@ -3060,6 +3061,15 @@ async def ask_about_hearing(
         abandoned.set()
         raise
     return _AnswerStream(_ndjson(hearing_assistant.answer(question, transcript)))
+
+
+@router.get("/ask/speech-token")
+async def ask_speech_token(current_user: AuthenticatedUser = Depends(_asking)) -> dict[str, str]:
+    """A token for asking by voice (DIAAT-536), while the flag hearing_assistant is on: what ``GET
+    /api/get-speech-token`` gives dictation, for a Judge whether or not dictation is on, so the question box
+    uses the same speech service, and the microphone and its errors behave as dictation's do. 403
+    ``hearing_assistant_disabled`` while Ask is off; 500 if Speech isn't configured or the token can't be had."""
+    return await get_speech_token(current_user=current_user)
 
 
 @router.patch(

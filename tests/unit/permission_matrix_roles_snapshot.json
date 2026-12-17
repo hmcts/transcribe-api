@@ -169,6 +169,9 @@
     "JurisdictionAdministrator",
     "JurisdictionSuperAdministrator"
   ],
+  "GET /api/v1/ask/speech-token": [
+    "Judge"
+  ],
   "GET /api/v1/hearings": [
     "Judge"
   ],

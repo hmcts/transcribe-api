@@ -190,6 +190,7 @@ the shared routes.)
 | `PATCH` | `/api/v1/hearings/{hearing_id}/case-reference` | `recording.own` | Judge |
 | `DELETE` | `/api/v1/hearings/{hearing_id}` | `recording.own` | Judge |
 | `POST` | `/api/v1/hearings/{hearing_id}/ask` | `recording.own` | Judge |
+| `GET` | `/api/v1/ask/speech-token` | `recording.own` | Judge |
 | `GET` | `/api/v1/hearings/{hearing_id}/history` | `recording.audit.read` | Judge (the owner) |
 | `GET` | `/health` | (exempt: public) | - |
 
