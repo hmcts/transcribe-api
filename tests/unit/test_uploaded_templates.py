@@ -1643,3 +1643,46 @@ def test_other_on_a_content_list_prints_after_its_items_in_every_part():
     texts = t.box_text([question, content], kept, _ctx(lists))
     assert texts["Issues"] == "Refugee Convention, Statelessness"
     assert [p.text for p in texts["Content"]] == ["The Convention text.", "Statelessness"]
+
+
+# DIAAT-525: options of up to 400 characters ---------------------------------------
+
+
+def test_an_option_can_be_up_to_400_characters_on_either_choice():
+    box = t.Box(key="Fees", label="Fee award", kind="text", options=[])
+    dictated = t.Box(key="JudgmentText", label="Judgment text", kind="text", options=[])
+    longest, longer = "x" * t.MAX_OPTION_LENGTH, "y" * (t.MAX_OPTION_LENGTH + 1)
+    text = t.TemplateField(tag="JudgmentText", label="Judgment text", type="dictated", required=False)
+    for kind in ("dropdown", "multi_select"):
+        fees = t.TemplateField(tag="Fees", label="Fee award", type=kind, options=[longest, " " + longer + " "])
+        assert fees.options == [longest, longer]
+        assert t.field_problems([box, dictated], [fees, text]) == [
+            "Option 2 of “Fee award” is 401 characters: an option can be up to 400."
+        ]
+        fees = fees.model_copy(update={"options": [longest]})
+        assert t.field_problems([box, dictated], [fees, text]) == []
+
+
+def test_an_empty_option_is_still_refused():
+    with pytest.raises(ValueError, match="Each option must have some text."):
+        t.TemplateField(tag="Fees", label="Fee award", type="dropdown", options=["A", "  "])
+
+
+def test_written_text_can_depend_on_an_option_of_400_characters():
+    longest = "x" * t.MAX_OPTION_LENGTH
+    rule = t.AnswerRule(field="Fees", answer=longest, text="Costs follow.")
+    fees = t.TemplateField(tag="Fees", label="Fee award", type="dropdown", options=[longest])
+    written = t.TemplateField(tag="Costs", label="Costs", type="written", required=False, rules=[rule])
+    text = t.TemplateField(tag="JudgmentText", label="Judgment text", type="dictated", required=False)
+    boxes = [t.Box(key=k, label=k, kind="text", options=[]) for k in ("Fees", "Costs", "JudgmentText")]
+    assert t.field_problems(boxes, [fees, written, text]) == []
+
+
+def test_an_uploaded_word_dropdown_with_a_longer_item_is_kept_as_a_draft_to_fix():
+    longer = "z" * (t.MAX_OPTION_LENGTH + 1)
+    data = make_template(
+        [[Sdt("Fees", "Fee award", kind="dropdown", options=["Short", longer])], [Sdt("JudgmentText", "Judgment text")]]
+    )
+    boxes = t.find_boxes(data)
+    fields = [t.propose_field(b) for b in boxes]
+    assert "Option 2 of “Fee award” is 401 characters: an option can be up to 400." in t.field_problems(boxes, fields)

@@ -82,6 +82,7 @@ def _legal_frameworks(jurisdiction_id, *frameworks: dict) -> None:
     others = [lst for lst in content.get("lists", []) if lst.get("id") != "legal_frameworks"]
     save_document_content(jurisdiction_id, {**content, "lists": [frameworks_list, *others]})
 
+
 TEMPLATE = make_template(JUDGMENT)
 OPTIONAL = ("Party2", "Party2Title", "Party2Rep")
 
@@ -222,6 +223,40 @@ def test_a_field_cannot_be_added_and_a_dropdown_needs_options(as_admin):
         "“Reference” needs at least one option, or a content list to choose from.",
         "“Costs” (Costs) is not a box in the template: fields cannot be added.",
     ]
+
+
+def test_a_choices_options_can_be_up_to_400_characters(as_admin, as_et_judge):
+    """DIAAT-525: an option with the full standard wording (the IAC's fee awards) saves,
+    on Choose one and Choose several; a longer one is refused, saying which."""
+    template = upload(as_admin).json()
+    path = f"/api/admin/jurisdictions/ET/templates/{template['id']}"
+    longest = "A fee award is made " + "x" * 380
+    assert len(longest) == 400
+    body = complete(template)
+    body["fields"] = [
+        {**f, "type": "multi_select", "options": [longest, "No fee award"]} if f["tag"] == "Reference" else f
+        for f in body["fields"]
+    ]
+    body["fields"] = [
+        {**f, "options": ["Claimant", longest]} if f["tag"] == "Party1Title" else f for f in body["fields"]
+    ]
+
+    saved = as_admin.put(path, json=body)
+
+    assert saved.status_code == 200, saved.text
+    stored = {f["tag"]: f["options"] for f in saved.json()["fields"]}
+    assert stored["Reference"] == [longest, "No fee award"]
+    assert stored["Party1Title"] == ["Claimant", longest]
+    (available,) = as_et_judge.get("/api/jurisdictions/templates").json()
+    offered = {f["tag"]: [o["value"] for o in f["options"]] for f in available["fields"]}
+    assert offered["Party1Title"] == ["Claimant", longest]
+
+    body["version"] = saved.json()["version"]
+    body["fields"] = [
+        {**f, "options": ["Claimant", longest + "y"]} if f["tag"] == "Party1Title" else f for f in body["fields"]
+    ]
+    detail = as_admin.put(path, json=body).json()["detail"]
+    assert detail["problems"] == ["Option 2 of “Party1Title” is 401 characters: an option can be up to 400."]
 
 
 def test_the_admin_relabels_retypes_and_reorders_fields_and_switches_it_on(as_admin):
@@ -425,7 +460,9 @@ def _enabled_template(as_admin, **changes) -> dict:
 
 
 def test_judges_see_an_enabled_template_with_the_fields_they_fill(jurisdiction_db, as_admin, as_et_judge, et):
-    _legal_frameworks(et.id, {"id": "unfair", "title": "Unfair dismissal"}, {"id": "wages", "title": "Unlawful deductions"})
+    _legal_frameworks(
+        et.id, {"id": "unfair", "title": "Unfair dismissal"}, {"id": "wages", "title": "Unlawful deductions"}
+    )
     draft = upload(as_admin).json()
     assert as_et_judge.get("/api/jurisdictions/templates").json() == []  # not enabled
 
@@ -2025,7 +2062,10 @@ def _hearing_list_setup(jurisdiction_db, admin_app, et):
     text, rooms = (p["id"] for p in lst["parts"])
     assert [p["tag"] for p in lst["parts"]] == ["HearingText", "Rooms"]
     items = {}
-    for title, wording in (("Video (CVP)", "The hearing was by **video**."), ("In person", "The hearing was in person.")):
+    for title, wording in (
+        ("Video (CVP)", "The hearing was by **video**."),
+        ("In person", "The hearing was in person."),
+    ):
         added = as_ltm().post(f"{LISTS}/{lst['id']}/items", json={"title": title, "values": {text: wording, rooms: []}})
         assert added.status_code == 201, added.text
         items[title] = added.json()["id"]
