@@ -63,6 +63,7 @@ NOTHING_TO_LOOK_FOR = (
 )
 OUTSIDE = "I can only answer from this hearing's transcript, so I can't give legal guidance."
 ALL_CHECKED = "Every word we weren't sure about has been checked."
+MAX_WORDS_TO_CHECK = 20
 COULD_NOT_FINISH = "The answer couldn't be finished. Try again."
 TOO_LONG = "The answer was too long to finish. Ask about something narrower."
 FILTERED = "A content filter stopped this answer, so it can't be given here."
@@ -364,11 +365,21 @@ def _asks_which_words_to_check(question: str) -> bool:
 
 
 def _words_to_check(transcript: Transcript) -> list[dict[str, object]]:
-    """Each segment with words we weren't sure about, as the page lists them to review, each cited."""
+    """How many segments have words we weren't sure about, as the page counts them to review, and the
+    first ``MAX_WORDS_TO_CHECK`` of them, each cited."""
     to_check = [segment for segment in transcript.segments if segment.check_words]
     if not to_check:
         return _without_the_model(ALL_CHECKED)
     several_days = len({segment.day_id for segment in transcript.segments}) > 1
+    if len(to_check) == 1:
+        heading = "1 passage has words we weren't sure about:"
+    elif len(to_check) <= MAX_WORDS_TO_CHECK:
+        heading = f"{len(to_check)} passages have words we weren't sure about:"
+    else:
+        heading = (
+            f"{len(to_check)} passages have words we weren't sure about. These are the first {MAX_WORDS_TO_CHECK}:"
+        )
+    to_check = to_check[:MAX_WORDS_TO_CHECK]
     passages = [Passage(n, _pieces(segment)[0]) for n, segment in enumerate(to_check, start=1)]
     lines = []
     for passage, segment in zip(passages, to_check, strict=True):
@@ -376,7 +387,7 @@ def _words_to_check(transcript: Transcript) -> list[dict[str, object]]:
         when = f"{clock(segment.start_time)} on {segment.day}" if several_days else clock(segment.start_time)
         lines.append(f"- {unsure + ': ' if unsure else ''}{segment.speaker} at {when} [{passage.number}]")
     return [
-        {"type": "text", "text": "These have words we weren't sure about:\n" + "\n".join(lines)},
+        {"type": "text", "text": heading + "\n" + "\n".join(lines)},
         {"type": "sources", "sources": [_source(passage) for passage in passages]},
         {"type": "done"},
     ]

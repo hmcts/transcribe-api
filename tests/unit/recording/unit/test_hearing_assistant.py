@@ -787,7 +787,7 @@ async def test_which_words_need_checking_is_answered_without_the_model_from_what
 
     assert events[0] == {
         "type": "text",
-        "text": "These have words we weren't sure about:\n"
+        "text": "2 passages have words we weren't sure about:\n"
         '- "Rowan", "Hale": Speaker 1 at 0:20 on Day 1 [1]\n'
         "- Speaker 2 at 0:30 on Day 2 [2]",
     }
@@ -802,7 +802,25 @@ async def test_which_words_need_checking_is_answered_without_the_model_from_what
 async def test_which_words_need_checking_names_no_day_in_a_hearing_of_one(model):
     events = await _events("Which words need checking?", [_to_check(1, "The rota changed.", "rota")])
 
-    assert events[0]["text"] == 'These have words we weren\'t sure about:\n- "rota": Speaker 2 at 0:10 [1]'
+    assert events[0]["text"] == '1 passage has words we weren\'t sure about:\n- "rota": Speaker 2 at 0:10 [1]'
+
+
+@pytest.mark.parametrize(
+    ("count", "heading"),
+    [
+        (20, "20 passages have words we weren't sure about:"),
+        (21, "21 passages have words we weren't sure about. These are the first 20:"),
+    ],
+)
+async def test_which_words_need_checking_says_how_many_and_lists_no_more_than_the_first_20(model, count, heading):
+    segments = [_to_check(n, f"Passage {n}.") for n in range(1, count + 1)]
+
+    events = await _events("Which words need checking?", segments)
+
+    lines = events[0]["text"].split("\n")
+    assert lines[0] == heading
+    assert lines[1:] == [f"- Speaker {n % 2 + 1} at {n // 6}:{n * 10 % 60:02d} [{n}]" for n in range(1, 21)]
+    assert [source["segment_id"] for source in events[1]["sources"]] == [f"seg_{n}" for n in range(1, 21)]
 
 
 async def test_which_words_need_checking_says_when_every_one_has_been_checked(model):

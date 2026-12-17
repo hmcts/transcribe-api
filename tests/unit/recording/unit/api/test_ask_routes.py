@@ -374,7 +374,7 @@ def test_which_words_need_checking_names_the_words_recognised_with_low_confidenc
 
     assert events[0] == {
         "type": "text",
-        "text": 'These have words we weren\'t sure about:\n- "Rowan", "here": Speaker 1 at 0:01 [1]',
+        "text": '1 passage has words we weren\'t sure about:\n- "Rowan", "here": Speaker 1 at 0:01 [1]',
     }
     assert model.calls == []
 
