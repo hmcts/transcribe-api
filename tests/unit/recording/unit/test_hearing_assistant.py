@@ -68,7 +68,32 @@ def test_a_hearing_that_fits_goes_to_the_model_whole_numbered_in_order():
     assert [(p.number, p.segment) for p in selection.passages] == [(1, segments[0]), (2, segments[1])]
 
 
-def test_a_longer_hearing_sends_the_passages_with_the_questions_rarest_words_in_hearing_order():
+def test_a_longer_hearing_sends_the_passages_with_the_questions_rarest_words_and_the_replies_in_hearing_order():
+    segments = [
+        _segment(1, "the tribunal sat at ten"),
+        _segment(2, "the appellant crossed the border in a lorry"),
+        _segment(3, "the weather was cold"),
+        _segment(4, "a lorry driver gave evidence"),
+        _segment(5, "he was believed"),
+        _segment(6, "the tribunal rose"),
+    ]
+
+    selection = passages_for(
+        "When did the appellant travel by lorry?",
+        Transcript(segments),
+        budget=sum(_size(segment) for segment in segments[1:5]),
+    )
+
+    assert not selection.complete
+    assert [(p.number, p.segment.segment_id) for p in selection.passages] == [
+        (1, "seg_2"),
+        (2, "seg_3"),
+        (3, "seg_4"),
+        (4, "seg_5"),
+    ]
+
+
+def test_the_reply_to_the_best_match_is_given_before_a_weaker_match():
     segments = [
         _segment(1, "the tribunal sat at ten"),
         _segment(2, "the appellant crossed the border in a lorry"),
@@ -76,14 +101,39 @@ def test_a_longer_hearing_sends_the_passages_with_the_questions_rarest_words_in_
         _segment(4, "a lorry driver gave evidence"),
     ]
 
-    selection = passages_for(
-        "When did the appellant travel by lorry?",
-        Transcript(segments),
-        budget=_size(segments[1]) + _size(segments[3]),
-    )
+    assert _picked("When did the appellant travel by lorry?", segments, 2, 3) == ["seg_2", "seg_3"]
 
-    assert not selection.complete
-    assert [(p.number, p.segment.segment_id) for p in selection.passages] == [(1, "seg_2"), (2, "seg_4")]
+
+@pytest.mark.parametrize(
+    ("speakers", "given"),
+    [
+        (["Judge", "Ms Ashby", "Ms Ashby", "Ms Ashby", "Ms Ashby", "Judge"], ["seg_1", "seg_2"]),
+        (["Judge", "Judge", "Ms Ashby", "Ms Ashby", "Ms Ashby", "Judge"], ["seg_1", "seg_2", "seg_3"]),
+        (["Judge", "Judge", "Judge", "Judge", "Judge", "Judge"], ["seg_1", "seg_2", "seg_3", "seg_4"]),
+    ],
+)
+def test_after_a_match_comes_what_follows_to_the_first_thing_someone_else_says_and_no_more_than_three(speakers, given):
+    texts = ["I will list the issues as follows", "the invoice", "the rota", "the van", "the pay", "the end"]
+    segments = [
+        _segment(n, text, speaker=speaker)
+        for n, (text, speaker) in enumerate(zip(texts, speakers, strict=True), start=1)
+    ]
+    budget = sum(_size(segment) for segment in segments[:5])
+
+    selection = passages_for("Which issues?", Transcript(segments), budget=budget)
+
+    assert [p.segment.segment_id for p in selection.passages] == given
+
+
+def test_a_match_given_as_the_reply_to_another_takes_its_room_once():
+    segments = [
+        _segment(1, "the lorry was late"),
+        _segment(2, "the lorry was red"),
+        _segment(3, "the weather was cold"),
+        _segment(4, "the road was icy"),
+    ]
+
+    assert _picked("Which lorry?", segments, 1, 2, 3) == ["seg_1", "seg_2", "seg_3"]
 
 
 def test_the_words_of_a_question_count_but_not_how_it_is_asked():
@@ -184,7 +234,7 @@ async def test_a_match_in_a_segment_longer_than_the_budget_is_answered_from_it_n
     passages = passages_for("Where was the discrepancy raised?", Transcript(segments)).passages
     events = await _events("Where was the discrepancy raised?", segments)
 
-    assert [p.segment.segment_id for p in passages] == ["seg_2"]
+    assert {p.segment.segment_id for p in passages} == {"seg_2"}
     assert "The date discrepancy came up here." in passages[0].segment.text
     assert len(model.calls) == 1
     assert events[0] != {"type": "text", "text": hearing_assistant.NOT_FOUND}

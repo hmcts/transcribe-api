@@ -40,6 +40,8 @@ logger = logging.getLogger(__name__)
 
 PASSAGE_BUDGET_CHARS = 24_000
 MAX_PASSAGE_CHARS = 1_500
+# The passages given after one that matches a question, when the whole hearing doesn't fit.
+FOLLOWING_PASSAGES = 3
 MAX_QUESTION_CHARS = 500
 MAX_ANSWER_TOKENS = 600
 # How long the model may send nothing before the answer is given up, well inside Front Door's wait.
@@ -182,14 +184,27 @@ def _best_that_fit(question: str, segments: list[Segment], budget: int) -> list[
     rarity = {term: math.log(1 + len(segments) / count) for term, count in holding.items()}
     scores = [sum(rarity[term] for term in found) for found in found_in]
     ranked = sorted((i for i, score in enumerate(scores) if score > 0), key=lambda i: (-scores[i], i))
-    picked: list[int] = []
+    picked: set[int] = set()
     used = 0
-    for i in ranked:
-        size = _size(segments[i])
-        if used + size <= budget:
-            picked.append(i)
-            used += size
+    for match in ranked:
+        # With each match, best first, what's said after it until someone else speaks, and the first thing they say:
+        # a question asked in the hearing is answered there, and "as follows" is followed.
+        for i in [match, *_following(match, segments)]:
+            size = _size(segments[i])
+            if i not in picked and used + size <= budget:
+                picked.add(i)
+                used += size
     return [segments[i] for i in sorted(picked)]
+
+
+def _following(match: int, segments: list[Segment]) -> list[int]:
+    """The passages after ``match``, to the first by another speaker, no more than ``FOLLOWING_PASSAGES``."""
+    following: list[int] = []
+    for i in range(match + 1, min(match + 1 + FOLLOWING_PASSAGES, len(segments))):
+        following.append(i)
+        if segments[i].speaker != segments[match].speaker:
+            break
+    return following
 
 
 def clock(seconds: float) -> str:
