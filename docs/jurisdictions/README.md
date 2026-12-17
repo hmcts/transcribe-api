@@ -142,6 +142,12 @@ Details form; their document is the template with its boxes filled.
   prints after the options or items chosen, in the question's box, in `{{Tag}}`, and in
   a From a list box whatever part it prints (a long text part: its own paragraph). It
   is stored only when set, and the judge's form gets it as `other`.
+- **Deleting** (DIAAT-528): only a draft template can be deleted. One judges can choose,
+  live or in test, is refused (409 `template_not_draft`, with its `stage`): "This template
+  is currently live and cannot be deleted. Please change its status to Draft before
+  attempting to delete it." Move it back to draft first. The stage is checked under the
+  template's lock, so one that goes live meanwhile is not deleted. The admin area asks
+  for confirmation, naming the template and its jurisdiction, before it deletes one.
 - **Saving** is refused (400 `template_not_ready`) until every box has a complete field;
   `problems` names each box or field. Only then can it be enabled for judges.
 - **A required Legal issues question** keeps a template a draft while its jurisdiction

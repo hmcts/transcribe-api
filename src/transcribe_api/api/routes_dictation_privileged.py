@@ -587,6 +587,7 @@ JURISDICTION_NOT_READY = "jurisdiction_not_ready"
 TEMPLATE_NOT_READY = "template_not_ready"
 SIGN_OFF_REQUIRED = "sign_off_required"
 TEMPLATE_VALUES_INVALID = "template_values_invalid"
+TEMPLATE_NOT_DRAFT = "template_not_draft"
 
 
 @contextmanager
@@ -604,6 +605,10 @@ def _admin_errors():
         raise HTTPException(
             status_code=400,
             detail={"code": TEMPLATE_VALUES_INVALID, "message": str(exc), "problems": exc.problems},
+        ) from None
+    except jurisdiction_templates.TemplateNotDraftError as exc:  # DIAAT-528: live or in test
+        raise HTTPException(
+            status_code=409, detail={"code": TEMPLATE_NOT_DRAFT, "message": str(exc), "stage": exc.stage}
         ) from None
     except jurisdictions_admin.NotReadyError as exc:  # DIAAT-345: what is missing
         raise HTTPException(
@@ -1213,7 +1218,8 @@ def admin_delete_template(
     template_id: UUID,
     admin_user: User = Depends(_TEMPLATE_ADMIN),
 ) -> None:
-    """Delete a template. Documents already made from it are kept."""
+    """Delete a template. Documents already made from it are kept. Only a draft: one that is
+    live or in test is refused (409 ``template_not_draft``, DIAAT-528)."""
     assert_jurisdiction_in_scope(admin_user, code)
     _admin_session_run(lambda s: jurisdiction_templates.delete_template(s, code, template_id))
     _audit_template_change("template.delete", admin_user, code, str(template_id), {})

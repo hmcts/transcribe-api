@@ -424,8 +424,20 @@ def _enabled_template(as_admin, **changes) -> dict:
     ).json()
 
 
+def _to_draft(as_admin, template: dict) -> dict:
+    """Move a template back to draft, as an admin must before deleting it (DIAAT-528)."""
+    moved = as_admin.put(
+        f"/api/admin/jurisdictions/ET/templates/{template['id']}",
+        json=complete(template, stage="draft", sign_off=None),
+    )
+    assert moved.status_code == 200, moved.text
+    return moved.json()
+
+
 def test_judges_see_an_enabled_template_with_the_fields_they_fill(jurisdiction_db, as_admin, as_et_judge, et):
-    _legal_frameworks(et.id, {"id": "unfair", "title": "Unfair dismissal"}, {"id": "wages", "title": "Unlawful deductions"})
+    _legal_frameworks(
+        et.id, {"id": "unfair", "title": "Unfair dismissal"}, {"id": "wages", "title": "Unlawful deductions"}
+    )
     draft = upload(as_admin).json()
     assert as_et_judge.get("/api/jurisdictions/templates").json() == []  # not enabled
 
@@ -1773,15 +1785,17 @@ def test_a_template_with_no_history_yet_can_still_be_finished_once_deleted(
     jurisdiction_db, as_admin, as_et_judge, stored
 ):
     """DIAAT-339 AC3: one not saved since before the history began (DIAAT-348) is
-    recorded as it was when it is deleted."""
+    recorded as it was at its next change: since DIAAT-528, moving it back to draft, which
+    it must be before it is deleted."""
     template = _enabled_template(as_admin)
+    started = _offered(as_et_judge)
     with Session(jurisdiction_db) as session:
         for version in session.exec(select(SettingVersion)).all():
             session.delete(version)
         session.commit()
-    started = _offered(as_et_judge)
 
-    assert as_admin.delete(f"/api/admin/jurisdictions/ET/templates/{template['id']}").status_code == 204
+    draft = _to_draft(as_admin, template)
+    assert as_admin.delete(f"/api/admin/jurisdictions/ET/templates/{draft['id']}").status_code == 204
 
     response = _finish(as_et_judge, started)
     assert response.status_code == 200, response.text
@@ -1859,7 +1873,7 @@ def test_a_finished_document_stays_as_it_was_made(jurisdiction_db, as_admin, as_
     document_path = response.json()["document_blob_path"]
     made = stored[document_path]
 
-    changed = _change_the_template(as_admin, template)
+    changed = _to_draft(as_admin, _change_the_template(as_admin, template))
     assert as_admin.delete(f"/api/admin/jurisdictions/ET/templates/{changed['id']}").status_code == 204
 
     assert stored[document_path] == made
@@ -1907,14 +1921,9 @@ def test_a_template_switched_off_cannot_be_picked_but_its_drafts_can_be_finished
     """AC3."""
     template = _enabled_template(as_admin)
     started = _offered(as_et_judge)
-    if switch_off == "draft":
-        off = as_admin.put(
-            f"/api/admin/jurisdictions/ET/templates/{template['id']}",
-            json=complete(template, stage="draft", sign_off=None),
-        )
-        assert off.status_code == 200, off.text
-    else:
-        assert as_admin.delete(f"/api/admin/jurisdictions/ET/templates/{template['id']}").status_code == 204
+    off = _to_draft(as_admin, template)
+    if switch_off == "delete":  # only once it is a draft (DIAAT-528)
+        assert as_admin.delete(f"/api/admin/jurisdictions/ET/templates/{off['id']}").status_code == 204
 
     assert as_et_judge.get("/api/jurisdictions/templates").json() == []
     new = as_et_judge.post("/api/live-transcription/submission", json=_submission(template["id"], VALUES))
@@ -2255,3 +2264,32 @@ def test_only_a_drafts_answers_from_the_list_keep_its_items(jurisdiction_db, adm
     url = f"{LISTS}/{lst['id']}/items"
     assert as_ltm().delete(f"{url}/{items['In person']}").status_code == 409
     assert as_ltm().delete(f"{url}/{items['Video (CVP)']}").status_code == 204
+
+
+# DIAAT-528: only a draft can be deleted -------------------------------------------
+
+
+@pytest.mark.parametrize("stage", ["live", "test"])
+def test_a_template_judges_can_choose_cannot_be_deleted(as_admin, stage):
+    template = _enabled_template(as_admin, stage=stage)
+    assert template["stage"] == stage
+    path = f"/api/admin/jurisdictions/ET/templates/{template['id']}"
+
+    refused = as_admin.delete(path)
+
+    assert refused.status_code == 409
+    detail = refused.json()["detail"]
+    assert (detail["code"], detail["stage"]) == ("template_not_draft", stage)
+    now = "currently live" if stage == "live" else "in test, so its test group can choose it"
+    assert detail["message"] == (
+        f"This template is {now} and cannot be deleted. Please change its status to Draft"
+        " before attempting to delete it."
+    )
+    assert [t["id"] for t in as_admin.get("/api/admin/jurisdictions/ET/templates").json()] == [template["id"]]
+
+
+def test_a_template_moved_back_to_draft_can_be_deleted(as_admin):
+    template = _to_draft(as_admin, _enabled_template(as_admin))
+
+    assert as_admin.delete(f"/api/admin/jurisdictions/ET/templates/{template['id']}").status_code == 204
+    assert as_admin.get("/api/admin/jurisdictions/ET/templates").json() == []
