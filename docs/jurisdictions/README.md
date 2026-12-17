@@ -134,6 +134,14 @@ Details form; their document is the template with its boxes filled.
   Hearing Details form, and on the admin's sample form, without its title (`hide_label`).
   It is still asked, required or not, and fills its box as before; screen readers still
   read its title. It is stored only when set.
+- **"Other"** (DIAAT-526): a Choose one or Choose several question, on typed options or
+  a content list, can also offer "Other" (`other`), for the judge to type their own
+  answer (a hearing location not on the list). What they type is the answer itself:
+  Choose one's text, or one more entry in Choose several's (one only, up to 200
+  characters). A question without it still refuses an answer not among its options. It
+  prints after the options or items chosen, in the question's box, in `{{Tag}}`, and in
+  a From a list box whatever part it prints (a long text part: its own paragraph). It
+  is stored only when set, and the judge's form gets it as `other`.
 - **Saving** is refused (400 `template_not_ready`) until every box has a complete field;
   `problems` names each box or field. Only then can it be enabled for judges.
 - **A required Legal issues question** keeps a template a draft while its jurisdiction
