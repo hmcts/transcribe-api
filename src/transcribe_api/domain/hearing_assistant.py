@@ -190,17 +190,23 @@ def _best_that_fit(question: str, segments: list[Segment], budget: int) -> list[
         # With each match, best first, what's said after it until someone else speaks, and the first thing they say:
         # a question asked in the hearing is answered there, and "as follows" is followed.
         for i in [match, *_following(match, segments)]:
+            if i in picked:
+                continue
             size = _size(segments[i])
-            if i not in picked and used + size <= budget:
-                picked.add(i)
-                used += size
+            if used + size > budget:
+                break
+            picked.add(i)
+            used += size
     return [segments[i] for i in sorted(picked)]
 
 
 def _following(match: int, segments: list[Segment]) -> list[int]:
-    """The passages after ``match``, to the first by another speaker, no more than ``FOLLOWING_PASSAGES``."""
+    """The passages after ``match`` on its day, to the first by another speaker, no more than
+    ``FOLLOWING_PASSAGES``."""
     following: list[int] = []
     for i in range(match + 1, min(match + 1 + FOLLOWING_PASSAGES, len(segments))):
+        if segments[i].day_id != segments[match].day_id:
+            break
         following.append(i)
         if segments[i].speaker != segments[match].speaker:
             break

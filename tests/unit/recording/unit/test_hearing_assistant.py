@@ -136,6 +136,36 @@ def test_a_match_given_as_the_reply_to_another_takes_its_room_once():
     assert _picked("Which lorry?", segments, 1, 2, 3) == ["seg_1", "seg_2", "seg_3"]
 
 
+def test_a_reply_is_not_given_without_the_match_it_follows():
+    segments = [
+        _segment(1, "the lorry " + "was delayed at the port " * 60, speaker="Judge"),
+        _segment(2, "Yes, that's right.", speaker="Ms Ashby"),
+        _segment(3, "the lorry came at six", speaker="Ms Ashby"),
+    ]
+
+    assert _picked("When did the lorry come?", segments, 3) == ["seg_3"]
+
+
+def test_the_replies_stop_at_the_first_that_does_not_fit():
+    segments = [
+        _segment(1, "And the lorry?", speaker="Judge"),
+        _segment(2, "I ask because " + "the port was closed " * 40, speaker="Judge"),
+        _segment(3, "Yes.", speaker="Ms Ashby"),
+    ]
+
+    assert _picked("Which lorry?", segments, 1, 3) == ["seg_1"]
+
+
+def test_the_reply_to_the_last_thing_said_on_a_day_is_not_taken_from_the_next():
+    segments = [
+        _segment(1, "the lorry was late", speaker="Judge"),
+        _segment(2, "Good morning.", speaker="Clerk", day=DAY_2, named="Day 2"),
+        _segment(3, "Please sit down.", speaker="Clerk", day=DAY_2, named="Day 2"),
+    ]
+
+    assert _picked("Which lorry?", segments, 1, 2) == ["seg_1"]
+
+
 def test_the_words_of_a_question_count_but_not_how_it_is_asked():
     segments = [_segment(1, "what did they say about it then"), _segment(2, "the appellant left")]
 
