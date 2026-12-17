@@ -123,6 +123,31 @@ def test_a_list_renamed_and_its_parts_changed_are_told():
     ]
 
 
+def test_a_new_order_of_parts_is_told_by_their_names():
+    lst = copy.deepcopy(HEARINGS)
+    lst["parts"].append({"id": "notes", "name": "Notes", "tag": "Notes", "kind": "lines"})
+    turned = copy.deepcopy(lst)
+    turned["parts"].reverse()
+    assert h.changes(_wording(lst), _wording(turned)) == [
+        {
+            **_entry("Order of parts", ["Description", "Notes"], ["Notes", "Description"]),
+            "item_id": None,
+            "item_title": None,
+        }
+    ]
+
+
+def test_a_part_removed_keeps_the_text_each_item_held_in_it():
+    without = copy.deepcopy(HEARINGS)
+    without["parts"] = []
+    without["items"][0]["values"] = {}
+    found = h.changes(_wording(HEARINGS), _wording(without))
+    assert [(e["item_title"], e["change"], e["field"], e["before"], e["after"]) for e in found] == [
+        (None, "deleted", "Part", "Description (long text, Word tag HearingDescription)", None),
+        ("Face to face", "changed", "Description", "In person.", None),
+    ]
+
+
 def test_a_list_deleted_keeps_what_its_items_held():
     found = h.changes(_wording(HEARINGS), {"lists": []})
     assert [(e["change"], e["field"], e["before"], e["after"]) for e in found] == [

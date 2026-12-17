@@ -93,9 +93,9 @@ def _whole_item(entries: _Entries, lst: ContentList, item: Item, change: Change)
         entries.add(lst, "Retired", None if added else True, True if added else None, change=change, item=item)
 
 
-def _changed_item(entries: _Entries, lst: ContentList, was: Item, now: Item, shared: list[Part]) -> None:
+def _changed_item(entries: _Entries, lst: ContentList, was: Item, now: Item, parts: list[Part]) -> None:
     entries.add(lst, "Title", was.title, now.title, item=now)
-    for part in shared:
+    for part in parts:
         entries.add(lst, part.name, was.values.get(part.id), now.values.get(part.id), item=now)
     if was.retired != now.retired:
         entries.add(lst, "Retired", was.retired, now.retired, item=now)
@@ -111,12 +111,20 @@ def _changed_list(entries: _Entries, was: ContentList, now: ContentList) -> None
             entries.add(now, "Part", None, _part_text(part), change="added")
         else:
             entries.add(now, "Part", _part_text(before), _part_text(part))
-    for part in was.parts:
-        if part.id not in new_parts:
-            entries.add(now, "Part", _part_text(part), None, change="deleted")
-    # An item's text is compared for the parts it had and still has: a part added has
-    # none yet, and a part removed is told once, above.
-    shared = [p for p in now.parts if p.id in old_parts]
+    removed = [p for p in was.parts if p.id not in new_parts]
+    for part in removed:
+        entries.add(now, "Part", _part_text(part), None, change="deleted")
+    kept = [p.id for p in now.parts if p.id in old_parts]
+    if [p.id for p in was.parts if p.id in new_parts] != kept:
+        entries.add(
+            now,
+            "Order of parts",
+            [p.name for p in was.parts if p.id in new_parts],
+            [p.name for p in now.parts if p.id in old_parts],
+        )
+    # An item's text is compared for every part it had or has: a removed part's text
+    # goes with it (content_lists.update_list), so it is kept here, against None.
+    parts = [*now.parts, *removed]
     old_items = {i.id: i for i in was.items}
     new_items = {i.id: i for i in now.items}
     kept_before = [i.title for i in was.items if i.id in new_items]
@@ -128,7 +136,7 @@ def _changed_list(entries: _Entries, was: ContentList, now: ContentList) -> None
         if before_item is None:
             _whole_item(entries, now, item, "added")
         else:
-            _changed_item(entries, now, before_item, item, shared)
+            _changed_item(entries, now, before_item, item, parts)
     for item in was.items:
         if item.id not in new_items:
             _whole_item(entries, was, item, "deleted")

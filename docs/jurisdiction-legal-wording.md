@@ -119,7 +119,9 @@ text, lines, or yes/no for retired). It is worked out from the wording as it was
 is saved, under the save's lock and in its transaction, so it is committed with the save or
 not at all. A save that changes nothing, or is refused, adds nothing. Names are kept as
 they were when saved: a later rename or delete adds a save and never changes an earlier
-one, and nothing is ever removed. An item or list deleted keeps everything it held.
+one, and nothing is ever removed. An item or list deleted keeps everything it held, and
+a part removed keeps the text each item held in it. A new order of items or parts is told
+by their names.
 
 `GET /api/admin/document-content/history?before=&limit=` -> 200
 `{"saves": [{"number", "saved_at", "saved_by": {"id", "email", "name"} | null, "changes":
