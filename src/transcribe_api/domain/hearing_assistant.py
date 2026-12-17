@@ -102,6 +102,9 @@ class Segment:
     start_time: float
     speaker: str
     text: str
+    check_words: bool = False
+    """Whether it still needs review: words in it were recognised with low confidence, and no one has
+    corrected or accepted it since."""
 
 
 @dataclass(frozen=True)
@@ -271,10 +274,12 @@ def _source(passage: Passage) -> dict[str, object]:
         "n": passage.number,
         "kind": "segment",
         "day_id": str(segment.day_id),
+        "day": segment.day,
         "segment_id": segment.segment_id,
         "start_time": segment.start_time,
         "speaker": segment.speaker,
         "text": segment.text,
+        "check_words": segment.check_words,
     }
 
 
