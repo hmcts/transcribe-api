@@ -29,6 +29,7 @@ from transcribe_api.domain.models_dictation import (
     DocumentContent,
     Jurisdiction,
     JurisdictionTemplate,
+    LegalTextChange,
     LiveTranscriptDraft,
     MinuteVersion,
     RoleAssignment,
@@ -51,6 +52,7 @@ JURISDICTION_TABLES = [
     Jurisdiction.__table__,
     JurisdictionTemplate.__table__,
     SettingVersion.__table__,  # DIAAT-348
+    LegalTextChange.__table__,  # DIAAT-527
     TemplateFile.__table__,
     RoleAssignment.__table__,
     AccessRequest.__table__,

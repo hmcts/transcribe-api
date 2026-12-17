@@ -37,6 +37,9 @@
   "GET /api/admin/access-requests": [
     "access.approve"
   ],
+  "GET /api/admin/document-content/history": [
+    "legal_text.manage"
+  ],
   "GET /api/admin/document-content/lists": [
     "legal_text.manage"
   ],
