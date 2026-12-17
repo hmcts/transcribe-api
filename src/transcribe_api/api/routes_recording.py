@@ -3064,11 +3064,15 @@ async def ask_about_hearing(
 
 
 @router.get("/ask/speech-token")
-async def ask_speech_token(current_user: AuthenticatedUser = Depends(_asking)) -> dict[str, str]:
+async def ask_speech_token(
+    current_user: AuthenticatedUser = Depends(_asking),
+    jurisdiction: ActiveJurisdiction = Depends(_recording_jurisdiction),
+) -> dict[str, str]:
     """A token for asking by voice (DIAAT-536), while the flag hearing_assistant is on: what ``GET
     /api/get-speech-token`` gives dictation, for a Judge whether or not dictation is on, so the question box
     uses the same speech service, and the microphone and its errors behave as dictation's do. 403
-    ``hearing_assistant_disabled`` while Ask is off; 500 if Speech isn't configured or the token can't be had."""
+    ``hearing_assistant_disabled`` while Ask is off; 404 in a jurisdiction without hearing recordings, as asking
+    is; 500 if Speech isn't configured or the token can't be had."""
     return await get_speech_token(current_user=current_user)
 
 
