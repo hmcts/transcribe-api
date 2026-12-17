@@ -134,6 +134,12 @@ Details form; their document is the template with its boxes filled.
   Hearing Details form, and on the admin's sample form, without its title (`hide_label`).
   It is still asked, required or not, and fills its box as before; screen readers still
   read its title. It is stored only when set.
+- **Option length** (DIAAT-525): each option typed on a Choose one or Choose several
+  question can be up to 400 characters (`MAX_OPTION_LENGTH`), room for standard wording
+  such as the IAC's fee award options. A longer one is a problem naming the question
+  and option ("Option 2 of “Fee award” is 452 characters: an option can be up to
+  400."), so the template cannot be saved for judges; an upload whose Word dropdown has
+  one is kept as a draft to fix. A written text paragraph can depend on any of them.
 - **"Other"** (DIAAT-526): a Choose one or Choose several question, on typed options or
   a content list, can also offer "Other" (`other`), for the judge to type their own
   answer (a hearing location not on the list). What they type is the answer itself:

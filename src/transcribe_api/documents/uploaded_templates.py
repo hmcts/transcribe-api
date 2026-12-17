@@ -339,6 +339,11 @@ FIELD_TYPES: tuple[str, ...] = FieldType.__args__  # type: ignore[attr-defined]
 # Choose one (dropdown) and Choose several (multi_select): options typed on the
 # template, or the items of one of the jurisdiction's content lists.
 LIST_TYPES = ("dropdown", "multi_select")
+# The longest typed option (DIAAT-525): room for standard wording, such as the IAC's
+# fee award options. Checked with the other problems (field_problems), so the admin is
+# told which question and option, and an upload whose Word dropdown has a longer one is
+# kept as a draft to fix.
+MAX_OPTION_LENGTH = 400
 # Not asked of the judge: BenchNotes fills them.
 NOT_ASKED = ("written", "from_list", "dictated", "same_as", "benchnotes")
 BenchNotesSource = Literal["jurisdiction", "year", "legal_framework", "answer_text"]
@@ -373,7 +378,8 @@ class AnswerRule(BaseModel):
 
     # Empty: printed always.
     field: str = Field(default="", max_length=200)
-    answer: str = Field(default="", max_length=200)
+    # An option's text, or a list item's id, "yes" or "no".
+    answer: str = Field(default="", max_length=MAX_OPTION_LENGTH)
     text: str = Field(default="", max_length=10000)
 
 
@@ -440,8 +446,8 @@ class TemplateField(BaseModel):
     @classmethod
     def _clean_options(cls, options: list[str]) -> list[str]:
         cleaned = [o.strip() for o in options]
-        if any(not o or len(o) > 200 for o in cleaned):
-            msg = "Each option must be 1 to 200 characters."
+        if any(not o for o in cleaned):
+            msg = "Each option must have some text."
             raise ValueError(msg)
         return cleaned
 
@@ -626,6 +632,12 @@ def field_problems(boxes: list[Box], fields: list[TemplateField]) -> list[str]:
             problems.append(f"“{f.label}” needs at least one option, or a content list to choose from.")
         if f.type in LIST_TYPES and len(set(f.options)) != len(f.options):
             problems.append(f"“{f.label}” has the same option twice.")
+        if f.type in LIST_TYPES and not f.content_list:
+            problems.extend(
+                f"Option {number} of “{f.label}” is {len(o)} characters: an option can be up to {MAX_OPTION_LENGTH}."
+                for number, o in enumerate(f.options, start=1)
+                if len(o) > MAX_OPTION_LENGTH
+            )
         if f.type == "from_list":
             question = by_tag.get(f.question or "")
             if question is None or question.type not in LIST_TYPES or not question.content_list:
@@ -818,7 +830,7 @@ def _has_answer(question: TemplateField, value: Value, answer: str) -> bool:
 
 MAX_TEXT_LENGTH = 5000
 MAX_LONG_TEXT_LENGTH = 50_000
-# What the judge types for "Other" (DIAAT-526): as long as an option.
+# What the judge types for "Other" (DIAAT-526).
 MAX_OTHER_LENGTH = 200
 Value = str | bool | list[str] | None
 
