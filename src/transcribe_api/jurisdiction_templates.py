@@ -109,6 +109,19 @@ class TemplateValuesError(AdminError):
         super().__init__("The hearing details do not fit the template. " + " ".join(problems))
 
 
+class TemplateNotDraftError(AdminError):
+    """A template judges can choose (test or live) cannot be deleted (DIAAT-528): it must
+    be moved back to draft first. ``stage`` is the one it is in."""
+
+    def __init__(self, stage: str) -> None:
+        self.stage = stage
+        now = "currently live" if stage == STAGE_LIVE else "in test, so its test group can choose it"
+        super().__init__(
+            f"This template is {now} and cannot be deleted. Please change its status to Draft"
+            " before attempting to delete it."
+        )
+
+
 def boxes_of(row: JurisdictionTemplate) -> list[Box]:
     return [Box.from_record(b) for b in row.boxes]
 
@@ -476,8 +489,13 @@ def _with_own_lists(
 
 def delete_template(session: Session, code: str, template_id: UUID) -> str:
     """Delete a template. Its history is kept, with it as it was last (catch_up), so a
-    judge's draft started with it can still be finished (DIAAT-339)."""
+    judge's draft started with it can still be finished (DIAAT-339). Only a draft
+    (DIAAT-528): one judges can choose, live or in test, is refused (TemplateNotDraftError)
+    until it is moved back to draft, checked under the row's lock so a change of stage
+    meanwhile is seen."""
     row = _template(session, code, template_id, lock=True)
+    if row.stage != STAGE_DRAFT:
+        raise TemplateNotDraftError(row.stage)
     name = row.name
     setting_history.catch_up(session, row)
     session.delete(row)

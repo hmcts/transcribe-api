@@ -151,7 +151,7 @@ the shared routes.)
 | `PUT` | `/api/admin/jurisdictions/{code}/templates/{template_id}` | `templates.manage` | JA |
 | `GET` | `/api/admin/jurisdictions/{code}/templates/{template_id}/form` | `templates.manage` | JA |
 | `POST` | `/api/admin/jurisdictions/{code}/templates/{template_id}/preview` | `templates.manage` | JA |
-| `DELETE` | `/api/admin/jurisdictions/{code}/templates/{template_id}` | `templates.manage` | JA |
+| `DELETE` | `/api/admin/jurisdictions/{code}/templates/{template_id}` | `templates.manage` (a draft only: 409 `template_not_draft` otherwise, DIAAT-528) | JA |
 | `GET` | `/api/admin/jurisdictions/{code}/wording` | `jurisdiction.wording.edit` | JSA |
 | `PUT` | `/api/admin/jurisdictions/{code}/wording` | `jurisdiction.wording.edit` | JSA |
 | `POST` | `/api/telemetry` | `app.access` | Judge, LTM, JA, JSA |
