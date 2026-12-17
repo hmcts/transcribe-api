@@ -1574,3 +1574,72 @@ def test_new_settings_are_stored_only_when_set_and_only_for_their_type():
     }
     assert "content_list" not in dictated.stored()
     assert question.stored()["content_list"] == own.id
+
+
+# DIAAT-526: "Other", the judge's own answer to a choice ---------------------------
+
+
+def _ctx(lists=None):
+    return t.FillContext(jurisdiction_name="IAC", year=2026, dictated_texts={}, lists=lists or {})
+
+
+_LOCATIONS = ["Taylor House", "Field House"]
+
+
+def test_other_is_kept_only_when_set_and_only_on_a_choice():
+    one = t.TemplateField(tag="Location", label="Location", type="dropdown", options=_LOCATIONS, other=True)
+    text = t.TemplateField(tag="Name", label="Name", other=True)
+    assert one.stored()["other"] is True
+    assert "other" not in t.TemplateField(tag="L", label="L", type="dropdown", options=["A"]).stored()
+    normalised = t.normalise_fields([one, text])
+    assert [f.other for f in normalised] == [True, False]
+    assert "other" not in normalised[1].stored()
+
+
+def test_a_choice_offering_other_takes_the_judges_own_text():
+    one = t.TemplateField(tag="Location", label="Location", type="dropdown", options=_LOCATIONS, other=True)
+    several = t.TemplateField(tag="Seen", label="Seen", type="multi_select", options=["Bundle", "Skeleton"], other=True)
+    values = {"Location": " Hatton Cross ", "Seen": ["Skeleton", " A letter "]}
+    kept, problems = t.check_values([one, several], values, {})
+    assert problems == []
+    assert kept == {"Location": "Hatton Cross", "Seen": ["Skeleton", "A letter"]}
+    texts = t.box_text([one, several], kept, _ctx())
+    # Typed options in the admin's order, the judge's own after them.
+    assert texts == {"Location": "Hatton Cross", "Seen": "Skeleton, A letter"}
+    # The predefined options are as before.
+    kept, problems = t.check_values([one], {"Location": "Field House"}, {})
+    assert (kept, problems) == ({"Location": "Field House"}, [])
+
+
+def test_a_choice_without_other_still_refuses_an_answer_not_offered():
+    one = t.TemplateField(tag="Location", label="Location", type="dropdown", options=_LOCATIONS)
+    several = t.TemplateField(tag="Seen", label="Seen", type="multi_select", options=["Bundle"])
+    _, problems = t.check_values([one, several], {"Location": "Hatton Cross", "Seen": ["Bundle", "Letter"]}, {})
+    assert problems == [
+        "“Location” has a choice that is not one of its options.",
+        "“Seen” has a choice that is not one of its options.",
+    ]
+
+
+def test_other_takes_one_answer_of_the_judges_own_within_limits():
+    several = t.TemplateField(tag="Seen", label="Seen", type="multi_select", options=["Bundle"], other=True)
+    one = t.TemplateField(tag="Location", label="Location", type="dropdown", options=_LOCATIONS, other=True)
+    _, problems = t.check_values([several, one], {"Seen": ["A", "B"], "Location": "x" * (t.MAX_OTHER_LENGTH + 1)}, {})
+    assert problems == ["“Seen” can have only one answer of your own.", "“Location”: your own answer is too long."]
+    _, problems = t.check_values([several], {"Seen": ["Bundle", "  "]}, {})
+    assert problems == ["Enter your own answer for “Seen”, or choose one of its options."]
+
+
+def test_other_on_a_content_list_prints_after_its_items_in_every_part():
+    lists = _frameworks({"f1": "Refugee Convention", "f2": "Article 8"}, {"f1": "The Convention text."})
+    question = t.TemplateField(
+        tag="Issues", label="Issues", type="multi_select", content_list=cl.LEGAL_FRAMEWORKS, other=True
+    )
+    content = t.TemplateField(
+        tag="Content", label="Content", type="from_list", required=False, question="Issues", part="content"
+    )
+    kept, problems = t.check_values([question, content], {"Issues": ["Statelessness", "f1"]}, lists)
+    assert problems == []
+    texts = t.box_text([question, content], kept, _ctx(lists))
+    assert texts["Issues"] == "Refugee Convention, Statelessness"
+    assert [p.text for p in texts["Content"]] == ["The Convention text.", "Statelessness"]

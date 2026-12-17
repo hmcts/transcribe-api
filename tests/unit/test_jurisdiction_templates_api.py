@@ -497,6 +497,23 @@ def test_a_question_can_be_shown_without_its_title(as_admin, as_et_judge):
     assert not any(f["hide_label"] for f in available["fields"])
 
 
+def test_a_choice_can_offer_other_on_the_judges_form(as_admin, as_et_judge):
+    """DIAAT-526: a Choose one question offering "Other" is saved with it and tells the
+    judge's form; every other field is saved as before, for the previous release."""
+    template = upload(as_admin).json()
+    body = complete(template)
+    body["fields"] = [{**f, "other": True} if f["tag"] == "Party1Title" else f for f in body["fields"]]
+    saved = as_admin.put(f"/api/admin/jurisdictions/ET/templates/{template['id']}", json=body).json()
+
+    stored = {f["tag"]: f for f in saved["fields"]}
+    assert stored["Party1Title"]["other"] is True
+    assert "other" not in stored["Reference"]
+    (available,) = as_et_judge.get("/api/jurisdictions/templates").json()
+    offered = {f["tag"]: f["other"] for f in available["fields"]}
+    assert offered["Party1Title"] is True
+    assert offered["Reference"] is False
+
+
 def test_a_copy_of_a_question_is_on_the_judges_form(as_admin, as_et_judge):
     """A Same as another box box repeating a question: judges see that question under the
     box's title, starting with the answer given there, which they can change."""
