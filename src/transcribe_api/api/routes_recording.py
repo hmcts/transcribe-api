@@ -47,6 +47,7 @@ from starlette.datastructures import UploadFile as StarletteUploadFile
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.requests import ClientDisconnect
 from starlette.types import Receive, Scope, Send
+from uwotm8 import convert_american_to_british_spelling
 
 from transcribe_api.domain import feature_flags, hearing_assistant
 from transcribe_api.domain.audit_recording import (
@@ -2946,10 +2947,22 @@ def _segment_to_ask_about(
 ) -> hearing_assistant.Segment:
     """An entry as Ask reads it, saying whether it still needs review, and if so, which words were unsure."""
     check_words = (confidence := entry.review_confidence()) is not None and confidence < threshold
-    unsure = tuple(word.text for word in entry.words or () if word.confidence < threshold) if check_words else ()
+    unsure = (
+        tuple(dict.fromkeys(_as_shown(word.text, text) for word in entry.words or () if word.confidence < threshold))
+        if check_words
+        else ()
+    )
     return hearing_assistant.Segment(
         day_id, day, entry.id, entry.start_time, entry.speaker, text, check_words=check_words, unsure_words=unsure
     )
+
+
+def _as_shown(word: str, text: str) -> str:
+    """A recognised ``word`` as ``text`` shows it, where it's there: Azure gives each word's confidence for the word
+    as recognised (lower case, no punctuation, numbers spelt out, US spelling), and only the text is formatted."""
+    british = convert_american_to_british_spelling(word)
+    shown = re.search(rf"(?<!\w){re.escape(british)}(?!\w)", text, re.IGNORECASE)
+    return shown.group(0) if shown else word
 
 
 def _read_to_ask_about(

@@ -359,7 +359,7 @@ def test_which_words_need_checking_names_the_words_recognised_with_low_confidenc
     hearing_id = _hearing(engine)
     words = [
         {"text": text, "start_time": 1.0 + n / 10, "end_time": 1.1 + n / 10, "confidence": confidence}
-        for n, (text, confidence) in enumerate([("Ms", 0.9), ("Rowan", 0.38), ("is", 0.65), ("here", 0.6)])
+        for n, (text, confidence) in enumerate([("ms", 0.9), ("rowan", 0.38), ("is", 0.65), ("here", 0.6)])
     ]
     _day(
         engine,
@@ -377,6 +377,27 @@ def test_which_words_need_checking_names_the_words_recognised_with_low_confidenc
         "text": '1 passage has words we weren\'t sure about:\n- "Rowan", "here": Speaker 1 at 0:01 [1]',
     }
     assert model.calls == []
+
+
+@pytest.mark.parametrize(
+    ("recognised", "text", "named"),
+    [
+        (["rowan", "hale"], "Ms Rowan and Mr Hale, sir.", ("Rowan", "Hale")),
+        (["the", "rota", "the"], "The rota and the pay.", ("The", "rota")),
+        (["color"], "The colour of the van.", ("colour",)),
+        (["twenty", "three"], "It was 23 minutes.", ("twenty", "three")),
+        (["mar"], "Ms Marsh is here.", ("mar",)),
+    ],
+)
+def test_the_words_to_check_are_named_as_the_text_shows_them_where_it_does_each_once(recognised, text, named):
+    words = [WordInfo(text=word, start_time=1.0, end_time=1.5, confidence=0.3) for word in recognised]
+    entry = DialogueEntry(
+        id="seg_1", speaker="Judge", text=text, start_time=1.0, end_time=1.5, confidence=0.3, words=words
+    )
+
+    segment = routes_recording._segment_to_ask_about(USER_ID, "Day 1", entry, text, 0.65)
+
+    assert segment.unsure_words == named
 
 
 def test_a_section_reviewed_since_has_no_words_to_check_whatever_their_confidence():
