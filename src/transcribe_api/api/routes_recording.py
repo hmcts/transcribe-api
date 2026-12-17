@@ -2947,13 +2947,28 @@ def _segment_to_ask_about(
 ) -> hearing_assistant.Segment:
     """An entry as Ask reads it, saying whether it still needs review, and if so, which words were unsure."""
     check_words = (confidence := entry.review_confidence()) is not None and confidence < threshold
-    unsure = (
-        tuple(dict.fromkeys(_as_shown(word.text, text) for word in entry.words or () if word.confidence < threshold))
-        if check_words
-        else ()
-    )
+    unsure = _unsure_words(entry, text, threshold) if check_words else ()
     return hearing_assistant.Segment(
         day_id, day, entry.id, entry.start_time, entry.speaker, text, check_words=check_words, unsure_words=unsure
+    )
+
+
+def _unsure_words(entry: DialogueEntry, text: str, threshold: float) -> tuple[str, ...]:
+    """The words the page marks as unsure in ``entry``, as ``text`` shows them, each once: none once its whole text
+    is edited, and none a correction has replaced."""
+    if entry.corrected_text is not None:
+        return ()
+    corrected = {
+        i
+        for correction in entry.word_corrections or ()
+        for i in range(correction.start_word_index, correction.end_word_index + 1)
+    }
+    return tuple(
+        dict.fromkeys(
+            _as_shown(word.text, text)
+            for i, word in enumerate(entry.words or ())
+            if word.confidence < threshold and i not in corrected
+        )
     )
 
 

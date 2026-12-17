@@ -665,14 +665,18 @@ async def test_an_answer_for_the_judge_to_decide_is_tagged_and_its_marker_taken_
     assert events[-1] == {"type": "done"}
 
 
-async def test_an_answer_for_the_judge_to_decide_is_kept_with_no_passage_bearing_on_it(model):
-    model.stream = FakeStream(["#decide\nWhether he is credible is for you to decide, so I won't give a view."])
+async def test_an_answer_for_the_judge_to_decide_that_cites_no_passage_is_replaced_by_set_words(model, caplog):
+    model.stream = FakeStream(["#decide\nHe isn't credible: his dates changed."])
 
     events = await _events("Is he credible?", [_segment(1, SPOKEN)])
 
-    assert events[0] == {"type": "tag", "tag": "for_you_to_decide"}
-    assert events[-2:] == [{"type": "sources", "sources": []}, {"type": "done"}]
-    assert not any(event["type"] == "replace" for event in events)
+    assert [event for event in events if event["type"] == "tag"] == [{"type": "tag", "tag": "for_you_to_decide"}]
+    assert events[-3:] == [
+        {"type": "replace", "text": hearing_assistant.NOTHING_BEARS_ON_IT},
+        {"type": "sources", "sources": []},
+        {"type": "done"},
+    ]
+    assert "dates" not in caplog.text
 
 
 @pytest.mark.parametrize(
@@ -694,7 +698,7 @@ async def test_an_answer_for_the_judge_to_decide_is_kept_with_no_passage_bearing
         ),
     ],
 )
-async def test_an_answer_outside_the_hearing_or_not_in_it_is_given_in_set_words_and_the_model_left(
+async def test_an_answer_outside_the_hearing_or_not_in_it_is_given_in_set_words_and_the_rest_read_unsaid(
     model, pieces, tag, message
 ):
     model.stream = FakeStream(pieces)
@@ -707,7 +711,43 @@ async def test_an_answer_outside_the_hearing_or_not_in_it_is_given_in_set_words_
         {"type": "sources", "sources": []},
         {"type": "done"},
     ]
+    # Read to its end, usage included, so the call's tokens are counted.
+    assert model.stream.sent == len(model.stream.chunks)
+    assert set(model.stream.features) == {"hearing_ask"}
+
+
+async def test_the_set_words_for_an_answer_outside_the_hearing_go_before_the_rest_of_the_model_is_read(model):
+    model.stream = FakeStream(["#outside\n", "Section 82 says [1]."], hold_after=1)
+    answer = hearing_assistant.answer("What does section 82 say?", Transcript([_segment(1, SPOKEN)]))
+
+    assert await anext(answer) == {"type": "tag", "tag": "outside_this_hearing"}
+    assert await anext(answer) == {"type": "text", "text": hearing_assistant.OUTSIDE}
+    await answer.aclose()
+
     assert model.stream.closed
+
+
+async def test_an_answer_outside_the_hearing_whose_rest_fails_is_still_given(model):
+    model.stream = FakeStream(["#outside\n", "Section 82 says [1]."], fail_after=2)
+
+    events = await _events("What does section 82 say?", [_segment(1, SPOKEN)])
+
+    assert events == [
+        {"type": "tag", "tag": "outside_this_hearing"},
+        {"type": "text", "text": hearing_assistant.OUTSIDE},
+        {"type": "sources", "sources": []},
+        {"type": "done"},
+    ]
+
+
+@pytest.mark.parametrize("marker", ["#DEC\u0130DE", "#dec\u0131de"])
+async def test_a_marker_in_a_case_that_folds_unusually_is_still_read(model, marker):
+    model.stream = FakeStream([f"{marker}\n{DECIDING}"])
+
+    events = await _events("Is the appellant credible?", [_segment(1, SPOKEN)])
+
+    assert events[0] == {"type": "tag", "tag": "for_you_to_decide"}
+    assert events[-1] == {"type": "done"}
 
 
 @pytest.mark.parametrize("start", ["#decided at dawn [1].", "#1 was at dawn [1].", "#\ndawn [1].", "Dawn #decide [1]."])
@@ -832,6 +872,34 @@ async def test_which_words_need_checking_says_when_every_one_has_been_checked(mo
         {"type": "done"},
     ]
     assert model.calls == []
+
+
+@pytest.mark.parametrize(
+    ("missing", "said"),
+    [
+        (("Day 2",), "Day 2 has no transcript yet, so it isn't counted."),
+        (("Day 2", "Day 3"), "These have no transcript yet, so they aren't counted: Day 2; Day 3."),
+    ],
+)
+async def test_which_words_need_checking_says_which_days_have_no_transcript_yet(model, missing, said):
+    checked = await _events("Which words need checking?", [_segment(1, "Good morning.")], missing)
+    to_check = await _events("Which words need checking?", [_to_check(1, "The rota changed.", "rota")], missing)
+
+    assert checked[0] == {"type": "text", "text": f"{hearing_assistant.ALL_CHECKED} {said}"}
+    assert to_check[0]["text"].split("\n")[1:] == ['- "rota": Speaker 2 at 0:10 [1]', said]
+
+
+async def test_which_words_need_checking_cites_the_piece_of_a_long_passage_that_shows_the_word(model):
+    long = "Morning. " * 200 + "The Kestrel arrived late."
+    within = "Kites flew. " * 150 + "A kite fell."
+    segments = [_to_check(1, long, "Kestrel"), _to_check(2, long, "kite"), _to_check(3, within, "kite")]
+
+    events = await _events("Which words need checking?", segments)
+
+    first, second, third = events[1]["sources"]
+    assert "Kestrel" in first["text"] and len(first["text"]) <= hearing_assistant.MAX_PASSAGE_CHARS
+    assert second["text"].startswith("Morning.")
+    assert third["text"].endswith("A kite fell.")
 
 
 async def test_a_question_about_checking_words_that_isnt_which_need_checking_goes_to_the_model(model):

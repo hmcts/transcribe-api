@@ -32,7 +32,7 @@ from transcribe_api.domain.auth import app_token
 from transcribe_api.domain.auth.app_token import Context
 from transcribe_api.domain.auth.auth_models_recording import AuthenticatedUser
 from transcribe_api.domain.auth.dependencies_recording import get_current_user
-from transcribe_api.domain.models_recording import DialogueEntry, Hearing, JobStatus, User, WordInfo
+from transcribe_api.domain.models_recording import DialogueEntry, Hearing, JobStatus, User, WordCorrection, WordInfo
 from transcribe_api.runtime import settings_dictation
 from transcribe_api.runtime.settings_recording import get_settings
 
@@ -412,6 +412,29 @@ def test_a_section_reviewed_since_has_no_words_to_check_whatever_their_confidenc
     ):
         segment = routes_recording._segment_to_ask_about(USER_ID, "Day 1", entry, "Rowan", 0.65)
         assert (segment.check_words, segment.unsure_words) == (False, ())
+
+
+def test_a_section_still_to_review_names_only_the_words_the_page_marks_as_unsure():
+    words = [WordInfo(text=word, start_time=1.0, end_time=1.5, confidence=0.3) for word in ("kestrel", "lane")]
+    merged = DialogueEntry(
+        id="seg_1",
+        speaker="Judge",
+        text="kestrel lane",
+        start_time=1.0,
+        end_time=1.5,
+        confidence=0.3,
+        words=words,
+        merged=True,
+        unreviewed_confidence=0.3,
+    )
+    word_corrected = merged.model_copy(
+        update={"word_corrections": [WordCorrection(start_word_index=0, end_word_index=0, text="Kessel")]}
+    )
+    text_corrected = merged.model_copy(update={"corrected_text": "Kessel lane"})
+
+    for entry, named in ((merged, ("kestrel", "lane")), (word_corrected, ("lane",)), (text_corrected, ())):
+        segment = routes_recording._segment_to_ask_about(USER_ID, "Day 1", entry, entry.effective_text(), 0.65)
+        assert (segment.check_words, segment.unsure_words) == (True, named)
 
 
 def test_announcements_are_read_as_speech_while_they_are_not_recognised(client, engine, model, switched_on):

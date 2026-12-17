@@ -63,6 +63,10 @@ NOTHING_TO_LOOK_FOR = (
 )
 OUTSIDE = "I can only answer from this hearing's transcript, so I can't give legal guidance."
 ALL_CHECKED = "Every word we weren't sure about has been checked."
+NOTHING_BEARS_ON_IT = (
+    "That's for you to decide, so I won't give a view. I couldn't find anything in this hearing's transcript that "
+    "bears on it."
+)
 MAX_WORDS_TO_CHECK = 20
 COULD_NOT_FINISH = "The answer couldn't be finished. Try again."
 TOO_LONG = "The answer was too long to finish. Ask about something narrower."
@@ -117,8 +121,11 @@ class Tag(StrEnum):
 
 
 # The marker line the model starts an answer with to tag it, and the tags whose answer is in set words.
-_MARKERS = {"#decide": Tag.FOR_YOU_TO_DECIDE, "#outside": Tag.OUTSIDE_THIS_HEARING, "#not-found": Tag.NOT_FOUND}
-_MARKER = re.compile(r"\s*(#decide|#outside|#not-found)(?![\w-])[^\S\n]*\n?", re.IGNORECASE)
+_MARKERS = ("#decide", "#outside", "#not-found")
+_MARKER = re.compile(
+    r"\s*(?:(?P<decide>#decide)|(?P<outside>#outside)|(?P<not_found>#not-found))(?![\w-])[^\S\n]*\n?", re.IGNORECASE
+)
+_TAGS = {"decide": Tag.FOR_YOU_TO_DECIDE, "outside": Tag.OUTSIDE_THIS_HEARING, "not_found": Tag.NOT_FOUND}
 _IN_SET_WORDS = (Tag.OUTSIDE_THIS_HEARING, Tag.NOT_FOUND)
 
 # "Which words need checking?", as the panel suggests it and as a judge might put it.
@@ -321,6 +328,10 @@ def _source(passage: Passage) -> dict[str, object]:
     }
 
 
+def _in_set_words(tag: Tag, question: str) -> str:
+    return OUTSIDE if tag is Tag.OUTSIDE_THIS_HEARING else not_found(question)
+
+
 def _without_the_model(text: str, tag: Tag | None = None) -> list[dict[str, object]]:
     tagged = [{"type": "tag", "tag": tag.value}] if tag else []
     return [*tagged, {"type": "text", "text": text}, {"type": "sources", "sources": []}, {"type": "done"}]
@@ -354,7 +365,7 @@ def _opening(said: str, *, ended: bool) -> tuple[Tag | None, str] | None:
     after it. None while it could still be one."""
     marked = _MARKER.match(said)
     if marked and (marked.end() < len(said) or said.endswith("\n") or ended):
-        return _MARKERS[marked.group(1).casefold()], said[marked.end() :]
+        return _TAGS[marked.lastgroup or ""], said[marked.end() :]
     if not ended and (marked or any(marker.startswith(said.lstrip().casefold()) for marker in _MARKERS)):
         return None
     return None, said
@@ -368,8 +379,9 @@ def _words_to_check(transcript: Transcript) -> list[dict[str, object]]:
     """How many segments have words we weren't sure about, as the page counts them to review, and the
     first ``MAX_WORDS_TO_CHECK`` of them, each cited."""
     to_check = [segment for segment in transcript.segments if segment.check_words]
+    not_counted = _not_counted(transcript.missing)
     if not to_check:
-        return _without_the_model(ALL_CHECKED)
+        return _without_the_model(f"{ALL_CHECKED} {not_counted}" if not_counted else ALL_CHECKED)
     several_days = len({segment.day_id for segment in transcript.segments}) > 1
     if len(to_check) == 1:
         heading = "1 passage has words we weren't sure about:"
@@ -380,17 +392,36 @@ def _words_to_check(transcript: Transcript) -> list[dict[str, object]]:
             f"{len(to_check)} passages have words we weren't sure about. These are the first {MAX_WORDS_TO_CHECK}:"
         )
     to_check = to_check[:MAX_WORDS_TO_CHECK]
-    passages = [Passage(n, _pieces(segment)[0]) for n, segment in enumerate(to_check, start=1)]
+    passages = [Passage(n, _piece_to_check(segment)) for n, segment in enumerate(to_check, start=1)]
     lines = []
     for passage, segment in zip(passages, to_check, strict=True):
         unsure = ", ".join(f'"{word}"' for word in segment.unsure_words)
         when = f"{clock(segment.start_time)} on {segment.day}" if several_days else clock(segment.start_time)
         lines.append(f"- {unsure + ': ' if unsure else ''}{segment.speaker} at {when} [{passage.number}]")
+    if not_counted:
+        lines.append(not_counted)
     return [
         {"type": "text", "text": heading + "\n" + "\n".join(lines)},
         {"type": "sources", "sources": [_source(passage) for passage in passages]},
         {"type": "done"},
     ]
+
+
+def _piece_to_check(segment: Segment) -> Segment:
+    """The piece of ``segment`` that shows the first of its words to check, so its source does, else its first."""
+    pieces = _pieces(segment)
+    for word in segment.unsure_words:
+        shown = re.compile(rf"(?<!\w){re.escape(word)}(?!\w)", re.IGNORECASE)
+        for piece in pieces:
+            if shown.search(piece.text):
+                return piece
+    return pieces[0]
+
+
+def _not_counted(missing: tuple[str, ...]) -> str:
+    if len(missing) == 1:
+        return f"{missing[0]} has no transcript yet, so it isn't counted."
+    return f"These have no transcript yet, so they aren't counted: {'; '.join(missing)}." if missing else ""
 
 
 async def answer(question: str, transcript: Transcript) -> AsyncIterator[dict[str, object]]:
@@ -416,6 +447,7 @@ async def answer(question: str, transcript: Transcript) -> AsyncIterator[dict[st
     opening: str | None = ""
     tag: Tag | None = None
     unsent = ""
+    given_in_set_words = False
     finish: str | None = None
     failed: str | None = None
     try:
@@ -437,7 +469,7 @@ async def answer(question: str, transcript: Transcript) -> AsyncIterator[dict[st
                         chunk = await asyncio.wait_for(anext(stream), QUIET_SECONDS)
                     except StopAsyncIteration:
                         break
-                    if not chunk.choices:
+                    if not chunk.choices or given_in_set_words:
                         continue
                     choice = chunk.choices[0]
                     finish = choice.finish_reason or finish
@@ -451,7 +483,11 @@ async def answer(question: str, transcript: Transcript) -> AsyncIterator[dict[st
                         tag, content = start
                         opening = None
                         if tag in _IN_SET_WORDS:
-                            break
+                            # Given now, and the rest read unsaid: a call closed early has its tokens counted nowhere.
+                            yield {"type": "tag", "tag": tag.value}
+                            yield {"type": "text", "text": _in_set_words(tag, question)}
+                            given_in_set_words = True
+                            continue
                         if tag is not None:
                             yield {"type": "tag", "tag": tag.value}
                     if content:
@@ -472,13 +508,17 @@ async def answer(question: str, transcript: Transcript) -> AsyncIterator[dict[st
             getattr(exc, "status_code", None),
         )
         failed = COULD_NOT_FINISH
+    if given_in_set_words:
+        yield {"type": "sources", "sources": []}
+        yield {"type": "done"}
+        return
     if opening is not None and failed is None:
         # Ended while the start could still be a marker line: a marker with nothing after it, or a few characters.
         tag, rest = _opening(opening, ended=True) or (None, opening)
         said.append(rest)
         unsent += rest
     if tag in _IN_SET_WORDS:
-        for event in _without_the_model(OUTSIDE if tag is Tag.OUTSIDE_THIS_HEARING else not_found(question), tag):
+        for event in _without_the_model(_in_set_words(tag, question), tag):
             yield event
         return
     if unsent:
@@ -491,13 +531,15 @@ async def answer(question: str, transcript: Transcript) -> AsyncIterator[dict[st
         yield {"type": "error", "message": failed}
         return
     sources = cited(text, selection.passages)
-    if not sources and tag is None:
-        # Never an answer from nothing: one that cites no passage is replaced by the one for nothing found.
+    if not sources:
         logger.warning(
             "Ask about this hearing: the answer cited no passage, so it was replaced (%d characters)", len(text)
         )
-        yield {"type": "tag", "tag": Tag.NOT_FOUND.value}
-        yield {"type": "replace", "text": not_found(question)}
+        if tag is Tag.FOR_YOU_TO_DECIDE:
+            yield {"type": "replace", "text": NOTHING_BEARS_ON_IT}
+        else:
+            yield {"type": "tag", "tag": Tag.NOT_FOUND.value}
+            yield {"type": "replace", "text": not_found(question)}
         yield {"type": "sources", "sources": []}
         yield {"type": "done"}
         return
