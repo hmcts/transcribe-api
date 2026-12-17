@@ -31,6 +31,9 @@
   "GET /api/admin/access-requests": [
     "JurisdictionAdministrator"
   ],
+  "GET /api/admin/document-content/history": [
+    "LegalTextManager"
+  ],
   "GET /api/admin/document-content/lists": [
     "LegalTextManager"
   ],

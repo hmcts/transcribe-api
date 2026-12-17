@@ -65,9 +65,13 @@ def _app() -> FastAPI:
 def world(jurisdiction_db, monkeypatch):
     """The IAC (its wording saved) and the ET (none yet), and a user of each kind. The
     "admin" users are LegalTextManagers: legal_text.manage is theirs alone."""
+    return make_world(jurisdiction_db, monkeypatch)
+
+
+def make_world(engine, monkeypatch):
+    """The world fixture's: for other modules' tests of the legal wording (DIAAT-527)."""
     from transcribe_api.api import routes_dictation_privileged
 
-    engine = jurisdiction_db
     monkeypatch.setattr(routes_dictation_privileged, "get_engine", lambda: engine)
     iac = add_iac_as_migrated(engine)
     et = add_jurisdiction(engine, "ET")

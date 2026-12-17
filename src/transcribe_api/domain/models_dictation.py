@@ -473,6 +473,26 @@ class DocumentContent(SQLModel, table=True):
     updated_at: datetime = Field(default_factory=lambda: datetime.now(UTC), sa_type=DateTime(timezone=True))
 
 
+class LegalTextChange(SQLModel, table=True):
+    """One save of a jurisdiction's legal wording in the Legal Text Manager (DIAAT-527,
+    0024): who saved it, when, and what it changed, each list, part and item with what it
+    was and what it became (legal_text_history.py). Never changed once written."""
+
+    __tablename__ = "legal_text_change"
+    __table_args__ = (UniqueConstraint("jurisdiction_id", "number", name="uq_legal_text_change_number"),)
+
+    id: UUID = Field(default_factory=uuid4, primary_key=True, nullable=False)
+    # Whose wording: its Legal Text Manager sees it.
+    jurisdiction_id: UUID = Field(foreign_key="jurisdiction.id", index=True, nullable=False)
+    # 1 for the jurisdiction's first save recorded, then 2, 3...
+    number: int
+    # What the save changed (legal_text_history.changes).
+    changes: list = Field(sa_column=Column(JSONB, nullable=False))
+    # The user who saved it.
+    saved_by: UUID | None = Field(default=None)
+    saved_at: datetime = Field(default_factory=lambda: datetime.now(UTC), sa_type=DateTime(timezone=True))
+
+
 class TranscriptionJob(BaseTable, table=True):
     # index: dictation migration a8f2c9d5e1b3; restored by 0002
     transcription_id: UUID = Field(foreign_key="transcription.id", index=True)
