@@ -2979,7 +2979,8 @@ class _AnswerStream(StreamingResponse):
 
 
 @router.post("/hearings/{hearing_id}/ask", response_class=StreamingResponse, openapi_extra=_ASK_BODY)
-@limiter.limit("20/hour;100/day")
+# One count across a Judge's hearings: a route's own limit counts each hearing's URL apart.
+@limiter.shared_limit("20/hour;100/day", scope="hearing_ask")
 async def ask_about_hearing(
     request: Request,
     hearing_id: UUID,
@@ -2991,7 +2992,8 @@ async def ask_about_hearing(
     ``{"question": ...}``, at most 500 characters, as JSON sent as application/octet-stream: Front Door's
     WAF reads a JSON body and blocks free text that looks like code. Plain JSON is accepted for tests and
     tools; any other type is 415, a body over 4 KiB 413, one not received in full 400. 404 for a hearing
-    that isn't the caller's. A Judge may ask 20 questions an hour and 100 a day (429).
+    that isn't the caller's. A Judge may ask 20 questions an hour and 100 a day, across all their hearings (429);
+    every question counts, even one refused or not answered.
 
     The answer streams as newline-delimited JSON: ``{"type": "text", "text": ...}`` pieces of the answer,
     which cites passages as [n]; then ``{"type": "sources", "sources": [...]}``, the passages it cited in the

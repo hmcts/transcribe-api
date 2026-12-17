@@ -28,6 +28,7 @@ from transcribe_api.api import routes_recording
 from transcribe_api.api.app import create_app
 from transcribe_api.api.routes_recording import _announcements_on, limiter
 from transcribe_api.domain import hearing_assistant
+from transcribe_api.domain.auth import app_token
 from transcribe_api.domain.auth.app_token import Context
 from transcribe_api.domain.auth.auth_models_recording import AuthenticatedUser
 from transcribe_api.domain.auth.dependencies_recording import get_current_user
@@ -103,6 +104,12 @@ def _entry(n: int, text: str, **fields) -> dict:
 def _ask(client, hearing_id, question: str = QUESTION, headers: dict = OCTET):
     body = json.dumps({"question": question}).encode()
     return client.post(f"/api/v1/hearings/{hearing_id}/ask", content=body, headers=headers)
+
+
+def _bearer(user_id: UUID) -> dict:
+    judge = Context("IAC", "Judge")
+    token = app_token.mint(user_id, sysadmin=False, assignments=[judge], ctx=judge)[0]
+    return OCTET | {"Authorization": f"Bearer {token}"}
 
 
 def _events(response) -> list[dict]:
@@ -579,6 +586,19 @@ def test_a_judge_may_ask_twenty_questions_an_hour(client, engine, model, switche
 
     assert [_ask(client, hearing_id).status_code for _ in range(20)] == [200] * 20
     assert _ask(client, hearing_id).status_code == 429
+
+
+def test_a_judges_questions_are_counted_across_all_their_hearings(client, engine, model, switched_on):
+    first, second = _hearing(engine), _hearing(engine)
+    for hearing_id in (first, second):
+        _day(engine, hearing_id, [_entry(1, SPOKEN)])
+    # Every request is signed in as the same Judge; the limit counts by the user in the token.
+    judge, another_judge = _bearer(USER_ID), _bearer(uuid4())
+
+    assert [_ask(client, first, headers=judge).status_code for _ in range(10)] == [200] * 10
+    assert [_ask(client, second, headers=judge).status_code for _ in range(10)] == [200] * 10
+    assert [_ask(client, hearing_id, headers=judge).status_code for hearing_id in (first, second)] == [429, 429]
+    assert _ask(client, first, headers=another_judge).status_code == 200
 
 
 def test_a_model_that_fails_part_way_ends_the_answer_with_an_error(client, engine, model, switched_on):
