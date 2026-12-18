@@ -27,6 +27,7 @@ ALL_FLAGS = [
     "multi_day_hearings",
     "transcript_announcements",
     "feedback_reports",
+    "hearing_assistant",
 ]
 
 

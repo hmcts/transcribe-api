@@ -58,6 +58,8 @@ class Settings(BaseSettings):
     # DIAAT-461: the default of the flag `feedback_reports` (reports of a problem or feedback from
     # inside BenchNotes).
     FEEDBACK_REPORTS: bool = False
+    # DIAAT-531: the default of the flag `hearing_assistant` (Ask about this hearing).
+    HEARING_ASSISTANT: bool = False
     # DIAAT-461: how many days a feedback report and its screen recording are kept.
     FEEDBACK_RETENTION_DAYS: int = Field(default=30, ge=1, le=365)
     # DIAAT-373: signs the BenchNotes access token (domain/auth/app_token.py). Required

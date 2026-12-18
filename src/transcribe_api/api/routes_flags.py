@@ -27,6 +27,7 @@ class FlagsResponse(BaseModel):
     multi_day_hearings: bool
     transcript_announcements: bool
     feedback_reports: bool
+    hearing_assistant: bool
 
 
 # A plain def: the flag lookup is a database read, so FastAPI runs it in the threadpool.
@@ -40,4 +41,5 @@ def get_flags(response: Response, _user=Depends(signed_in_endpoint)) -> FlagsRes
         multi_day_hearings=feature_flags.is_multi_day_hearings_enabled(),
         transcript_announcements=feature_flags.is_transcript_announcements_enabled(),
         feedback_reports=feature_flags.is_feedback_reports_enabled(),
+        hearing_assistant=feature_flags.is_hearing_assistant_enabled(),
     )

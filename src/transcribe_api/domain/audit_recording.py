@@ -9,7 +9,8 @@ any ``security.ownership_violation`` event). ``detail`` holds only controlled va
 
 Audited actions (the vocabulary is ``runtime/telemetry_schema.AUDIT_ACTIONS``):
 
-* ``transcript.view``: a transcript was returned by the job detail (GET /jobs/{id});
+* ``transcript.view``: a transcript was returned by the job detail (GET /jobs/{id}), or read to answer a
+  question about a hearing (POST /hearings/{id}/ask, ``detail.via`` ``ask``, DIAAT-531);
 * ``audio.export``: the job's audio was streamed back (the only audio egress);
 * ``job.delete``: a job and its audio were deleted;
 * ``job.submit``: a transcription job was submitted (``detail.hearing_id``: the hearing it is a day of);

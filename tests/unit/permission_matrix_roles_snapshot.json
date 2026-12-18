@@ -313,6 +313,9 @@
     "JurisdictionAdministrator",
     "JurisdictionSuperAdministrator"
   ],
+  "POST /api/v1/hearings/{hearing_id}/ask": [
+    "Judge"
+  ],
   "POST /api/v1/jobs": [
     "Judge"
   ],
