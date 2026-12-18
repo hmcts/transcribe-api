@@ -212,6 +212,9 @@ the shared routes.)
   the **read** routes of records already made (`GET /api/transcriptions-metadata`, `GET /api/transcriptions/{id}`...): there is no permission
   that says "read my old dictation records", and the ticket asks for every dictation route to refuse. The web app's records list uses them,
   so if prod should still list documents while dictation is off, those routes need a decision (a separate permission, or exclude them from the switch).
+* **Ask's speech token is `recording.own`** (`GET /api/v1/ask/speech-token`, DIAAT-536): the token dictation's route gives, for a
+  Judge asking about a hearing by voice. It is behind `hearing_assistant` and the jurisdiction's hearing recordings, not the dictation
+  switch, so a Judge can get one while Ask is on even with dictation off. Dictation's own `GET /api/get-speech-token` stays `dictation.use`.
 * **Downloading a document is `documents.export`** (`GET /api/transcriptions/{id}/document-download`, `GET /api/download`): the Judge's permission
   for it, and not behind the dictation switch (the switch only looks at routes whose only way in is `dictation.use`).
 * **`GET /api/templates` is `document_content.read`**, not `dictation.use`: it is static metadata of the template categories, used during
