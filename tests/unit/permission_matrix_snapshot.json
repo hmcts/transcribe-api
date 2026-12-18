@@ -175,6 +175,9 @@
   "GET /api/users/me": [
     "app.access"
   ],
+  "GET /api/v1/ask/speech-token": [
+    "recording.own"
+  ],
   "GET /api/v1/health": [
     "exempt:public"
   ],

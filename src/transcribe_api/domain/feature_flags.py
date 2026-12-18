@@ -43,8 +43,11 @@ with no row has its default, which comes from configuration. The flags:
 
 ``hearing_assistant``
     DIAAT-531. Whether a Judge can ask about one of their hearings (POST
-    /api/v1/hearings/{id}/ask). An answer comes from that hearing's transcript only, cites the passages it
-    comes from, and is not kept. Default: ``HEARING_ASSISTANT`` (false).
+    /api/v1/hearings/{id}/ask), typed or by voice: GET /api/v1/ask/speech-token (DIAAT-536) gives them
+    dictation's speech token, whatever ``dictation_enabled`` says. An answer comes from that hearing's
+    transcript only, cites the passages it comes from, and is not kept. Switch it on together with
+    ``feedback_reports``: the web app's "Report a problem" under an answer (DIAAT-537) sends through POST
+    /api/feedback, and isn't shown while that is off. Default: ``HEARING_ASSISTANT`` (false).
 
 A flag is read with a short in-process cache (``CACHE_TTL_SECONDS``, 5 s): the permission check
 reads ``dictation_enabled`` on every dictation request, and that is one database read per five
@@ -121,8 +124,9 @@ FLAG_DESCRIPTIONS: dict[str, str] = {
         "can read it in Admin, Feedback, whether this is on or off. Reports are not sent anywhere else yet."
     ),
     HEARING_ASSISTANT: (
-        "Judges can ask questions about one of their hearings. Answers come only from that hearing's transcript "
-        "and cite the passages they come from. There's nowhere to ask in the web app yet."
+        "Judges can ask questions about one of their hearings, typed or by voice. Answers come only from that "
+        "hearing's transcript and cite the passages they come from. Switch feedback_reports on with it, so Judges "
+        "can report a problem with an answer."
     ),
 }
 # The flags a flag needs on as well before it does anything (stt/recording_limits.py), so the admin

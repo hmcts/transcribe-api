@@ -5,6 +5,9 @@ Refused while the flag hearing_assistant is off. The question is JSON sent as ap
 JSON too); any other type, an oversized body or an unreadable question is refused before the hearing is read,
 without echoing it. A hearing that isn't the caller's is not found. The answer streams as newline-delimited
 JSON from the transcript as the Judge sees it, and the read is one ``transcript.view`` of the hearing.
+
+DIAAT-536: GET /api/v1/ask/speech-token gives a Judge dictation's speech token while the flag is on, whether
+or not dictation is.
 """
 
 from __future__ import annotations
@@ -15,6 +18,7 @@ import logging
 import threading
 from contextlib import nullcontext
 from datetime import UTC, datetime, timedelta
+from unittest.mock import MagicMock
 from uuid import UUID, uuid4
 
 import pytest
@@ -27,7 +31,7 @@ from tests.unit.recording.unit.model_stream_helpers import LONG_PIECE, SPOKEN, F
 from transcribe_api.api import routes_recording
 from transcribe_api.api.app import create_app
 from transcribe_api.api.routes_recording import _announcements_on, limiter
-from transcribe_api.domain import hearing_assistant
+from transcribe_api.domain import feature_flags, hearing_assistant
 from transcribe_api.domain.auth import app_token
 from transcribe_api.domain.auth.app_token import Context
 from transcribe_api.domain.auth.auth_models_recording import AuthenticatedUser
@@ -742,3 +746,68 @@ def test_a_model_that_fails_part_way_ends_the_answer_with_an_error(client, engin
         {"type": "error", "message": hearing_assistant.COULD_NOT_FINISH},
     ]
     assert SPOKEN not in response.text
+
+
+SPEECH_SECRET = "key=" + "speech" + "SECRET"
+
+
+@pytest.fixture
+def dictation_off(monkeypatch):
+    monkeypatch.setenv("DICTATION_ENABLED", "false")
+    settings_dictation.get_settings.cache_clear()
+    feature_flags.invalidate_cache()
+    yield
+    settings_dictation.get_settings.cache_clear()
+    feature_flags.invalidate_cache()
+
+
+def _speech(mocker, *, fails: bool = False):
+    settings = MagicMock(
+        AZURE_SPEECH_ENDPOINT="https://speech.example",
+        AZURE_SPEECH_RESOURCE_ID=None,
+        AZURE_SPEECH_KEY="k",
+        DIRECT_SDK_ACCESS=False,
+        APP_URL="https://benchnotes.example",
+    )
+    mocker.patch("transcribe_api.api.routes_dictation.get_settings", return_value=settings)
+    if fails:
+        return mocker.patch(
+            "transcribe_api.api.routes_dictation.httpx.AsyncClient", side_effect=RuntimeError(SPEECH_SECRET)
+        )
+    http = mocker.AsyncMock()
+    http.post = mocker.AsyncMock(return_value=MagicMock(text="speech-token"))
+    http.__aenter__ = mocker.AsyncMock(return_value=http)
+    http.__aexit__ = mocker.AsyncMock(return_value=False)
+    return mocker.patch("transcribe_api.api.routes_dictation.httpx.AsyncClient", return_value=http)
+
+
+def test_a_speech_token_is_refused_while_the_flag_is_off(client, mocker):
+    minting = _speech(mocker)
+
+    response = client.get("/api/v1/ask/speech-token")
+
+    assert response.status_code == 403
+    assert response.json()["detail"]["code"] == "hearing_assistant_disabled"
+    minting.assert_not_called()
+
+
+def test_asking_by_voice_gets_dictations_speech_token_with_dictation_off(client, switched_on, dictation_off, mocker):
+    minting = _speech(mocker)
+
+    response = client.get("/api/v1/ask/speech-token")
+
+    assert feature_flags.is_dictation_enabled() is False
+    assert response.status_code == 200
+    assert response.json() == {"token": "speech-token", "endpoint": "https://benchnotes.example"}
+    (call,) = minting.return_value.post.await_args_list
+    assert call.args == ("https://speech.example/sts/v1.0/issueToken",)
+
+
+def test_a_speech_token_that_cannot_be_had_is_a_500_without_its_message(client, switched_on, mocker):
+    _speech(mocker, fails=True)
+
+    response = client.get("/api/v1/ask/speech-token")
+
+    assert response.status_code == 500
+    assert response.json()["detail"] == "Failed to fetch speech token"
+    assert SPEECH_SECRET not in response.text
