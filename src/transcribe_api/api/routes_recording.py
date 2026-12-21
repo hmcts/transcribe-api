@@ -7,6 +7,7 @@ import mimetypes
 import re
 import socket
 import tempfile
+import threading
 import unicodedata
 from collections import Counter
 from collections.abc import AsyncGenerator, AsyncIterator
@@ -19,6 +20,7 @@ from urllib.parse import urlparse
 from uuid import UUID, uuid4, uuid5
 
 import aiofiles
+import anyio
 from fastapi import (
     APIRouter,
     Body,
@@ -32,9 +34,10 @@ from fastapi import (
     UploadFile,
 )
 from fastapi.exceptions import RequestValidationError
+from fastapi.responses import StreamingResponse
 from hmcts_otel import Journey, StageHandle, journey, record_event, stage
 from hmcts_otel import conventions as c
-from pydantic import BaseModel, Field, StringConstraints, field_validator
+from pydantic import BaseModel, Field, StringConstraints, ValidationError, field_validator
 from slowapi import Limiter
 from slowapi.util import get_remote_address
 from sqlalchemy.exc import IntegrityError, OperationalError
@@ -42,8 +45,12 @@ from sqlalchemy.orm import object_session
 from sqlmodel import Session
 from starlette.datastructures import UploadFile as StarletteUploadFile
 from starlette.exceptions import HTTPException as StarletteHTTPException
+from starlette.requests import ClientDisconnect
+from starlette.types import Receive, Scope, Send
+from uwotm8 import convert_american_to_british_spelling
 
-from transcribe_api.domain import feature_flags
+from transcribe_api.api.routes_dictation import get_speech_token
+from transcribe_api.domain import feature_flags, hearing_assistant
 from transcribe_api.domain.audit_recording import (
     AuditAction,
     AuditRecord,
@@ -61,6 +68,7 @@ from transcribe_api.domain.auth.authorisation import public_endpoint
 from transcribe_api.domain.auth.context import context_of
 from transcribe_api.domain.auth.dependencies_recording import get_active_jurisdiction, require_permission
 from transcribe_api.domain.hearings import (
+    DayPlace,
     HearingRecord,
     date_named_in,
     day_count,
@@ -107,7 +115,7 @@ from transcribe_api.domain.models_recording import (
     merge_dialogue_entries,
 )
 from transcribe_api.runtime.blob_recording import AsyncAzureBlobManager
-from transcribe_api.runtime.db_recording import get_session
+from transcribe_api.runtime.db_recording import get_engine, get_session
 from transcribe_api.runtime.security_events import (
     AUDIO,
     DELETE,
@@ -651,6 +659,16 @@ def _progress(job: SpeechBatchJob, parts: dict[UUID, PartCounts] | None) -> JobP
     )
 
 
+def _review_threshold() -> float:
+    # LOW_CONFIDENCE_THRESHOLD lets ops tune the review-highlighting
+    # cutoff per environment (e.g. via Key Vault) without a code change;
+    # unset (the common case) falls back to the code default. Use an
+    # explicit None check so an intentional 0.0 (flag nothing) is honoured
+    # rather than treated as unset. Settings validates the 0-1 range.
+    configured = get_settings().LOW_CONFIDENCE_THRESHOLD
+    return configured if configured is not None else DEFAULT_CONFIDENCE_THRESHOLD
+
+
 def _to_response(
     job: SpeechBatchJob,
     *,
@@ -662,16 +680,9 @@ def _to_response(
     accuracy = None
     needs_review = None
     if entries is not None:
-        # LOW_CONFIDENCE_THRESHOLD lets ops tune the review-highlighting
-        # cutoff per environment (e.g. via Key Vault) without a code change;
-        # unset (the common case) falls back to the code default. Use an
-        # explicit None check so an intentional 0.0 (flag nothing) is honoured
-        # rather than treated as unset. Settings validates the 0-1 range.
-        configured = get_settings().LOW_CONFIDENCE_THRESHOLD
-        threshold = configured if configured is not None else DEFAULT_CONFIDENCE_THRESHOLD
         summary = compute_accuracy(
             entries,
-            confidence_threshold=threshold,
+            confidence_threshold=_review_threshold(),
             baseline_transcript=job.baseline_transcript,
         )
         accuracy = AccuracyResponse(
@@ -2822,6 +2833,219 @@ async def get_hearing(
         else:
             audit.skip()
     return HearingResponse(**_hearing_fields(hearing, days), days=responses)
+
+
+HEARING_ASSISTANT_DISABLED = "hearing_assistant_disabled"
+ASK_CONTENT_TYPE = "application/octet-stream"
+_ASK_CONTENT_TYPES = (ASK_CONTENT_TYPE, "application/json")
+MAX_ASK_BODY_BYTES = 4 * 1024
+QUESTION_TOO_LONG = "The question is too long."
+
+
+class AskRequest(BaseModel):
+    question: Annotated[
+        str, StringConstraints(strip_whitespace=True, min_length=1, max_length=hearing_assistant.MAX_QUESTION_CHARS)
+    ]
+
+
+# The route reads the body itself, so FastAPI can't describe it.
+_ASK_BODY = {
+    "requestBody": {
+        "required": True,
+        "description": "The question as JSON.",
+        "content": {content_type: {"schema": AskRequest.model_json_schema()} for content_type in _ASK_CONTENT_TYPES},
+    }
+}
+
+
+# A dependency, so that a call it refuses isn't counted by the rate limit.
+async def _asking(
+    current_user: AuthenticatedUser = Depends(require_permission("recording.own")),
+) -> AuthenticatedUser:
+    if not await asyncio.to_thread(feature_flags.is_hearing_assistant_enabled):
+        raise HTTPException(
+            status_code=403,
+            detail={"code": HEARING_ASSISTANT_DISABLED, "message": "Ask about this hearing is switched off."},
+        )
+    return current_user
+
+
+async def _question_in(request: Request) -> str:
+    content_type = (request.headers.get("content-type") or "").split(";")[0].strip().lower()
+    if content_type not in _ASK_CONTENT_TYPES:
+        raise HTTPException(status_code=415, detail=f"Send the question as {ASK_CONTENT_TYPE}.")
+    declared = request.headers.get("content-length", "")
+    if declared.isdigit() and int(declared) > MAX_ASK_BODY_BYTES:
+        raise HTTPException(status_code=413, detail=QUESTION_TOO_LONG)
+    body = bytearray()
+    try:
+        async for chunk in request.stream():
+            body += chunk
+            if len(body) > MAX_ASK_BODY_BYTES:
+                raise HTTPException(status_code=413, detail=QUESTION_TOO_LONG)
+    except ClientDisconnect:
+        raise HTTPException(status_code=400, detail="The question was not received in full.") from None
+    try:
+        return AskRequest.model_validate_json(bytes(body)).question
+    except ValidationError as exc:
+        errors = exc.errors(include_url=False, include_input=False, include_context=False)
+        raise RequestValidationError([{**error, "loc": ("body", *error["loc"])} for error in errors]) from None
+
+
+def _day_name(place: DayPlace) -> str:
+    """As the page names it."""
+    name = f"Day {place.hearing_day_number}"
+    return f"{name}, recording {place.recording_number}" if place.recordings_on_day > 1 else name
+
+
+def _hearing_to_ask_about(
+    session: Session,
+    hearing_id: UUID,
+    current_user: AuthenticatedUser,
+    jurisdiction: ActiveJurisdiction,
+    announcements: bool,
+    abandoned: threading.Event,
+) -> hearing_assistant.Transcript:
+    _own_hearing(session, hearing_id, current_user, jurisdiction, "transcript.view", TRANSCRIPT, READ)
+    days = days_of(session, hearing_id, transcripts=False)
+    for each in days:
+        _assert_job_owner(each, current_user, "transcript", "read")
+    segments: list[hearing_assistant.Segment] = []
+    missing: list[str] = []
+    threshold = _review_threshold()
+    with audited("transcript.view", current_user.id, hearing_id, "hearing") as audit:
+        read: list[str] = []
+        for each, place in zip(days, places_of(days), strict=True):
+            name = _day_name(place)
+            entries = _to_dialogue_entries(each, announcements=announcements)
+            # Let go before the next day is read: together they can be large.
+            session.expire(each, ["dialogue_entries"])
+            if entries is None:
+                missing.append(name)
+                continue
+            read.append(str(each.id))
+            segments += [
+                _segment_to_ask_about(each.id, name, entry, text, threshold)
+                for entry in entries
+                if entry.kind != ANNOUNCEMENT and (text := entry.effective_text().strip())
+            ]
+        if read:
+            audit.detail.update({"via": "ask", "job_ids": read})
+        else:
+            audit.skip()
+        # So that it's audited as cancelled, not as a view.
+        if abandoned.is_set():
+            raise asyncio.CancelledError
+    return hearing_assistant.Transcript(segments, tuple(missing))
+
+
+def _segment_to_ask_about(
+    day_id: UUID, day: str, entry: DialogueEntry, text: str, threshold: float
+) -> hearing_assistant.Segment:
+    check_words = (confidence := entry.review_confidence()) is not None and confidence < threshold
+    unsure = _unsure_words(entry, text, threshold) if check_words else ()
+    return hearing_assistant.Segment(
+        day_id, day, entry.id, entry.start_time, entry.speaker, text, check_words=check_words, unsure_words=unsure
+    )
+
+
+def _unsure_words(entry: DialogueEntry, text: str, threshold: float) -> tuple[str, ...]:
+    """As the page marks them."""
+    if entry.corrected_text is not None:
+        return ()
+    corrected = {
+        i
+        for correction in entry.word_corrections or ()
+        for i in range(correction.start_word_index, correction.end_word_index + 1)
+    }
+    return tuple(
+        dict.fromkeys(
+            _as_shown(word.text, text)
+            for i, word in enumerate(entry.words or ())
+            if word.confidence < threshold and i not in corrected
+        )
+    )
+
+
+def _as_shown(word: str, text: str) -> str:
+    # Azure gives each word as recognised: lower case, unpunctuated, numbers spelt out, US spelling.
+    british = convert_american_to_british_spelling(word)
+    shown = re.search(rf"(?<!\w){re.escape(british)}(?!\w)", text, re.IGNORECASE)
+    return shown.group(0) if shown else word
+
+
+def _read_to_ask_about(
+    hearing_id: UUID,
+    current_user: AuthenticatedUser,
+    jurisdiction: ActiveJurisdiction,
+    announcements: bool,
+    abandoned: threading.Event,
+) -> hearing_assistant.Transcript:
+    # Not the request's session: that closes under this thread if the request is cancelled, and would hold a
+    # connection for as long as the answer streams.
+    try:
+        with Session(get_engine()) as session:
+            return _hearing_to_ask_about(session, hearing_id, current_user, jurisdiction, announcements, abandoned)
+    except Exception as exc:
+        if abandoned.is_set():
+            logger.warning("Ask about this hearing: a read no one was waiting for failed (%s)", type(exc).__name__)
+        raise
+
+
+async def _ndjson(events: AsyncIterator[dict[str, object]]) -> AsyncGenerator[bytes]:
+    async with aclosing(events):
+        async for event in events:
+            yield json.dumps(event, ensure_ascii=False).encode() + b"\n"
+
+
+class _AnswerStream(StreamingResponse):
+    def __init__(self, body: AsyncGenerator[bytes]) -> None:
+        super().__init__(body, media_type="application/x-ndjson", headers={"Cache-Control": "no-store"})
+        self._body = body
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            # Shielded: a cancelled response must still close the call to the model.
+            with anyio.CancelScope(shield=True):
+                await self._body.aclose()
+
+
+@router.post("/hearings/{hearing_id}/ask", response_class=StreamingResponse, openapi_extra=_ASK_BODY)
+# Shared: a route's own limit counts each hearing's URL apart.
+@limiter.shared_limit("20/hour;100/day", scope="hearing_ask")
+async def ask_about_hearing(
+    request: Request,
+    hearing_id: UUID,
+    current_user: AuthenticatedUser = Depends(_asking),
+    jurisdiction: ActiveJurisdiction = Depends(_recording_jurisdiction),
+    announcements: bool = Depends(_announcements_on),
+) -> StreamingResponse:
+    """Answers a question about one of the caller's hearings, as newline-delimited JSON events: ``text`` pieces that
+    cite passages as [n], then ``sources``, then ``done``; or ``error``. A ``tag`` says an answer is for the judge to
+    decide, outside the hearing or not found, and ``replace`` gives the text to show instead of what was sent.
+
+    Send the body as application/octet-stream: Front Door's WAF blocks JSON whose free text looks like code."""
+    question = await _question_in(request)
+    abandoned = threading.Event()
+    try:
+        transcript = await asyncio.to_thread(
+            _read_to_ask_about, hearing_id, current_user, jurisdiction, announcements, abandoned
+        )
+    except asyncio.CancelledError:
+        abandoned.set()
+        raise
+    return _AnswerStream(_ndjson(hearing_assistant.answer(question, transcript)))
+
+
+@router.get("/ask/speech-token")
+async def ask_speech_token(
+    current_user: AuthenticatedUser = Depends(_asking),
+    jurisdiction: ActiveJurisdiction = Depends(_recording_jurisdiction),
+) -> dict[str, str]:
+    """Dictation's speech token, for a Judge whether or not dictation is on."""
+    return await get_speech_token(current_user=current_user)
 
 
 @router.patch(

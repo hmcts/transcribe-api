@@ -178,6 +178,9 @@
   "GET /api/users/me": [
     "app.access"
   ],
+  "GET /api/v1/ask/speech-token": [
+    "recording.own"
+  ],
   "GET /api/v1/health": [
     "exempt:public"
   ],
@@ -327,6 +330,9 @@
   ],
   "POST /api/user/reset-onboarding": [
     "app.access"
+  ],
+  "POST /api/v1/hearings/{hearing_id}/ask": [
+    "recording.own"
   ],
   "POST /api/v1/jobs": [
     "recording.upload"

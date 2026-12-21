@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import re
 from datetime import UTC, datetime
+from unittest.mock import MagicMock
 from uuid import uuid4
 
 import pytest
@@ -301,6 +302,49 @@ def test_a_jurisdiction_without_hearing_recordings_has_no_recordings_area(jurisd
 
     assert client.get("/api/v1/jobs").status_code == 404
     assert client.get(f"/api/v1/jobs/{uuid4()}").status_code == 404
+
+
+@pytest.fixture
+def hearing_assistant_on(monkeypatch):
+    from transcribe_api.domain import feature_flags
+    from transcribe_api.runtime import settings_dictation
+
+    monkeypatch.setenv("HEARING_ASSISTANT", "true")
+    settings_dictation.get_settings.cache_clear()
+    feature_flags.invalidate_cache()
+    yield
+    settings_dictation.get_settings.cache_clear()
+    feature_flags.invalidate_cache()
+
+
+def test_a_jurisdiction_without_hearing_recordings_gets_no_speech_token_to_ask_by_voice(
+    jurisdiction_db, recording_app, hearing_assistant_on, mocker
+):
+    speech = MagicMock(
+        AZURE_SPEECH_ENDPOINT="https://speech.example",
+        AZURE_SPEECH_RESOURCE_ID=None,
+        AZURE_SPEECH_KEY="k",
+        DIRECT_SDK_ACCESS=False,
+        APP_URL="https://benchnotes.example",
+    )
+    mocker.patch("transcribe_api.api.routes_dictation.get_settings", return_value=speech)
+    http = mocker.AsyncMock()
+    http.post = mocker.AsyncMock(return_value=MagicMock(text="speech-token"))
+    http.__aenter__ = mocker.AsyncMock(return_value=http)
+    http.__aexit__ = mocker.AsyncMock(return_value=False)
+    mocker.patch("transcribe_api.api.routes_dictation.httpx.AsyncClient", return_value=http)
+    iac = add_jurisdiction(jurisdiction_db, "IAC", settings=RECORDINGS)
+    et = add_jurisdiction(jurisdiction_db, "ET")
+    judge = add_user(jurisdiction_db)
+    add_member(jurisdiction_db, judge, iac)
+    add_member(jurisdiction_db, judge, et)
+    client = _recording_client(recording_app, judge)
+
+    in_iac = client.get("/api/v1/ask/speech-token", headers={"X-Jurisdiction": "IAC"})
+    in_et = client.get("/api/v1/ask/speech-token", headers={"X-Jurisdiction": "ET"})
+
+    assert (in_iac.status_code, in_et.status_code) == (200, 404)
+    http.post.assert_awaited_once()
 
 
 # No route is left out -------------------------------------------------------------------------

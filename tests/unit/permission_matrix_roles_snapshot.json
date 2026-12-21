@@ -172,6 +172,9 @@
     "JurisdictionAdministrator",
     "JurisdictionSuperAdministrator"
   ],
+  "GET /api/v1/ask/speech-token": [
+    "Judge"
+  ],
   "GET /api/v1/hearings": [
     "Judge"
   ],
@@ -312,6 +315,9 @@
     "LegalTextManager",
     "JurisdictionAdministrator",
     "JurisdictionSuperAdministrator"
+  ],
+  "POST /api/v1/hearings/{hearing_id}/ask": [
+    "Judge"
   ],
   "POST /api/v1/jobs": [
     "Judge"

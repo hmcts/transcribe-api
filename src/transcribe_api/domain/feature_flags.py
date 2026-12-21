@@ -41,6 +41,11 @@ with no row has its default, which comes from configuration. The flags:
     (``feedback.read``) whether the flag is on or off. It is sent nowhere else yet. Default:
     ``FEEDBACK_REPORTS`` (false).
 
+``hearing_assistant``
+    DIAAT-531. Whether a Judge can ask about one of their hearings, typed or by voice, whatever
+    ``dictation_enabled`` says. Switch it on together with ``feedback_reports``: "Report a problem" under an
+    answer isn't shown while that is off. Default: ``HEARING_ASSISTANT`` (false).
+
 A flag is read with a short in-process cache (``CACHE_TTL_SECONDS``, 5 s): the permission check
 reads ``dictation_enabled`` on every dictation request, and that is one database read per five
 seconds per process instead of one per request. A change made through this process
@@ -79,6 +84,7 @@ LONG_RECORDINGS_ENABLED = "long_recordings_enabled"
 MULTI_DAY_HEARINGS = "multi_day_hearings"
 TRANSCRIPT_ANNOUNCEMENTS = "transcript_announcements"
 FEEDBACK_REPORTS = "feedback_reports"
+HEARING_ASSISTANT = "hearing_assistant"
 
 # Every flag, with the setting its default comes from.
 FLAG_DEFAULTS: dict[str, str] = {
@@ -88,6 +94,7 @@ FLAG_DEFAULTS: dict[str, str] = {
     MULTI_DAY_HEARINGS: "MULTI_DAY_HEARINGS",
     TRANSCRIPT_ANNOUNCEMENTS: "TRANSCRIPT_ANNOUNCEMENTS",
     FEEDBACK_REPORTS: "FEEDBACK_REPORTS",
+    HEARING_ASSISTANT: "HEARING_ASSISTANT",
 }
 # What each flag does, for the admin list.
 FLAG_DESCRIPTIONS: dict[str, str] = {
@@ -112,6 +119,11 @@ FLAG_DESCRIPTIONS: dict[str, str] = {
         "Whether signed-in users can report a problem or send feedback from inside BenchNotes. "
         "Each report is kept with its recording for 30 days unless set otherwise, and System administrators "
         "can read it in Admin, Feedback, whether this is on or off. Reports are not sent anywhere else yet."
+    ),
+    HEARING_ASSISTANT: (
+        "Judges can ask questions about one of their hearings, typed or by voice. Answers come only from that "
+        "hearing's transcript and cite the passages they come from. Switch feedback_reports on with it, so Judges "
+        "can report a problem with an answer."
     ),
 }
 # The flags a flag needs on as well before it does anything (stt/recording_limits.py), so the admin
@@ -220,6 +232,10 @@ def is_transcript_announcements_enabled() -> bool:
 def is_feedback_reports_enabled() -> bool:
     """Whether reports of a problem or feedback are accepted (DIAAT-461)."""
     return flag_value(FEEDBACK_REPORTS)
+
+
+def is_hearing_assistant_enabled() -> bool:
+    return flag_value(HEARING_ASSISTANT)
 
 
 @dataclass(frozen=True)
