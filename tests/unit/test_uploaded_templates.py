@@ -768,17 +768,13 @@ def test_a_prefill_is_kept_only_for_a_text_field_and_stored_only_when_set():
     assert "prefill" not in day.stored()
 
 
-def test_a_title_can_be_hidden_only_for_a_question_and_is_stored_only_when_hidden():
-    fields = [
-        t.TemplateField(tag="Party1", label="Party 1", hide_label=True),
-        t.TemplateField(tag="Year", label="Year", type="benchnotes", source="year", hide_label=True),
-        t.TemplateField(tag="Reference", label="Reference"),
-    ]
-    party, year, reference = t.normalise_fields(fields)
-    assert party.stored()["hide_label"] is True
-    assert year.hide_label is False  # BenchNotes fills it: the judge never sees it
-    assert "hide_label" not in year.stored()
-    assert "hide_label" not in reference.stored()
+def test_a_field_saved_with_a_hidden_title_is_read_without_it():
+    """Titles can no longer be hidden: a field stored with ``hide_label`` still loads, and
+    is shown and stored without it."""
+    party = t.TemplateField.model_validate({"tag": "Party1", "label": "Party 1", "hide_label": True})
+    (party,) = t.normalise_fields([party])
+    assert not hasattr(party, "hide_label")
+    assert "hide_label" not in party.stored()
 
 
 # Text depending on an answer (DIAAT-411) --------------------------------------------

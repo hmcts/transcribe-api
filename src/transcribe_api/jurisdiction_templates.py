@@ -67,6 +67,7 @@ from transcribe_api.documents.uploaded_templates import (
     modernise,
     normalise_fields,
     propose_field,
+    without_hidden_title,
 )
 from transcribe_api.domain.auth.permissions import ROLE_JURISDICTION_ADMIN
 from transcribe_api.domain.jurisdiction_stages import STAGE_DRAFT, STAGE_LIVE, STAGE_TEST, STAGES, sees_template
@@ -362,7 +363,8 @@ def restore_template(
     row.content = content
     row.sha256 = snapshot["sha256"]
     row.boxes = snapshot["boxes"]
-    row.fields = snapshot["fields"]
+    # A version from while titles could be hidden is put back without hide_label.
+    row.fields = [without_hidden_title(f) for f in snapshot["fields"]]
     row.updated_datetime = datetime.now(UTC)
     session.add(row)
     setting_history.record(session, row, saved_by, restored_from=number)
@@ -526,7 +528,8 @@ def template_record(row: JurisdictionTemplate) -> dict[str, Any]:
         # Live; what the previous web release shows (DIAAT-344).
         "enabled": row.stage == STAGE_LIVE,
         "boxes": row.boxes,
-        "fields": row.fields,
+        # Without hide_label, kept on templates saved while titles could be hidden.
+        "fields": [without_hidden_title(f) for f in row.fields],
         "problems": problems_of(row),
         "version": version(row),  # type: ignore[arg-type]
         # DIAAT-336.
