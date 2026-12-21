@@ -192,7 +192,11 @@ def test_a_break_may_be_announced_in_any_of_these_words(said):
 
 
 def test_only_a_question_about_a_break_is_searched_for_as_one():
-    segments = [_segment(1, "we will adjourn there"), _segment(2, "the first witness"), _segment(3, "the lorry was red")]
+    segments = [
+        _segment(1, "we will adjourn there"),
+        _segment(2, "the first witness"),
+        _segment(3, "the lorry was red"),
+    ]
 
     assert _picked("Which lorry?", segments, 1, 3) == ["seg_3"]
 
@@ -202,6 +206,21 @@ def test_what_a_question_says_outranks_the_words_added_for_a_break():
     segments = [_segment(1, "a rent rise", speaker="Judge"), *clauses]
 
     assert _picked("Is there a break clause?", segments, 2, 3, 4, 5) == ["seg_2", "seg_3", "seg_4", "seg_5"]
+
+
+def test_several_words_added_for_a_break_do_not_together_outrank_what_a_question_says():
+    pauses = [_segment(n, "please rise, we pause for lunch and resume at two", speaker="Judge") for n in range(1, 5)]
+    clauses = [_segment(n, "the clause in the lease", speaker="Counsel") for n in range(5, 10)]
+
+    assert _picked("Is there a break clause?", [*pauses, *clauses], 5, 6, 7, 8, 9) == [f"seg_{n}" for n in range(5, 10)]
+
+
+def test_a_break_said_in_other_words_is_still_found_where_most_talk_is_of_a_break_clause():
+    clauses = [_segment(n, "the break clause", speaker="Counsel") for n in range(1, 9)]
+    evidence = [_segment(n, "the next witness") for n in range(9, 100)]
+    segments = [*clauses, *evidence, _segment(100, "we will adjourn there", speaker="Judge")]
+
+    assert "seg_100" in _picked("Play the break", segments, *range(1, 9))
 
 
 def test_who_said_it_is_searched_as_well_as_what_was_said():

@@ -205,25 +205,27 @@ def _best_that_fit(question: str, segments: list[Segment], budget: int) -> list[
     added = _BREAKS - terms if "break" in terms else frozenset()
     found_in = [(terms | added) & _terms(f"{segment.speaker} {segment.text}") for segment in segments]
     holding = Counter(term for found in found_in for term in found)
-    # Added words count half, so that a question about a break clause isn't given lunch and rent rises first.
-    rarity = {
-        term: math.log(1 + len(segments) / count) / (2 if term in added else 1) for term, count in holding.items()
-    }
-    scores = [sum(rarity[term] for term in found) for found in found_in]
-    ranked = sorted((i for i, score in enumerate(scores) if score > 0), key=lambda i: (-scores[i], i))
+    rarity = {term: math.log(1 + len(segments) / count) for term, count in holding.items()}
     picked: set[int] = set()
     used = 0
-    for match in ranked:
-        # What follows a match goes with it: a question asked in the hearing is answered there.
-        for i in [match, *_following(match, segments)]:
-            if i in picked:
-                continue
-            size = _size(segments[i])
-            if used + size > budget:
-                break
-            picked.add(i)
-            used += size
+    # A sixth is kept for the added words, so that neither a break clause nor an adjournment crowds out the other.
+    for words, room in ((added, budget // 6), (terms, budget), (added, budget)):
+        for match in _ranked(words, found_in, rarity):
+            # What follows a match goes with it: a question asked in the hearing is answered there.
+            for i in [match, *_following(match, segments)]:
+                if i in picked:
+                    continue
+                size = _size(segments[i])
+                if used + size > room:
+                    break
+                picked.add(i)
+                used += size
     return [segments[i] for i in sorted(picked)]
+
+
+def _ranked(words: set[str] | frozenset[str], found_in: list[set[str]], rarity: dict[str, float]) -> list[int]:
+    scores = [sum(rarity[term] for term in found & words) for found in found_in]
+    return sorted((i for i, score in enumerate(scores) if score > 0), key=lambda i: (-scores[i], i))
 
 
 def _following(match: int, segments: list[Segment]) -> list[int]:
