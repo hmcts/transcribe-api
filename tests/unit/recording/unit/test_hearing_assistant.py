@@ -168,6 +168,42 @@ def test_the_words_of_a_question_count_but_not_how_it_is_asked():
     assert _picked("What did the appellant say about it?", segments, 1) == ["seg_2"]
 
 
+@pytest.mark.parametrize("question", ["Play the break", "When did the hearing break?"])
+def test_a_break_is_searched_for_in_the_words_a_judge_may_use_for_one(question):
+    segments = [_segment(1, "the first witness"), _segment(2, "we will adjourn there"), _segment(3, "the next one")]
+
+    assert _picked(question, segments, 2) == ["seg_2"]
+
+
+@pytest.mark.parametrize(
+    "said",
+    [
+        "the hearing is adjourned",
+        "adjourning until ten",
+        "a short adjournment",
+        "that brings us to lunch",
+        "we can pause there",
+        "we resume at two",
+        "the court will rise",
+    ],
+)
+def test_a_break_may_be_announced_in_any_of_these_words(said):
+    assert _picked("Play the break", [_segment(1, "the first witness"), _segment(2, said)], 2) == ["seg_2"]
+
+
+def test_only_a_question_about_a_break_is_searched_for_as_one():
+    segments = [_segment(1, "we will adjourn there"), _segment(2, "the first witness"), _segment(3, "the lorry was red")]
+
+    assert _picked("Which lorry?", segments, 1, 3) == ["seg_3"]
+
+
+def test_what_a_question_says_outranks_the_words_added_for_a_break():
+    clauses = [_segment(n, "the break clause", speaker="Counsel") for n in range(2, 6)]
+    segments = [_segment(1, "a rent rise", speaker="Judge"), *clauses]
+
+    assert _picked("Is there a break clause?", segments, 2, 3, 4, 5) == ["seg_2", "seg_3", "seg_4", "seg_5"]
+
+
 def test_who_said_it_is_searched_as_well_as_what_was_said():
     segments = [
         _segment(1, "Ms Okafor, where were you?", speaker="Counsel"),
@@ -829,6 +865,16 @@ async def test_which_words_need_checking_names_no_day_in_a_hearing_of_one(model)
     events = await _events("Which words need checking?", [_to_check(1, "The rota changed.", "rota")])
 
     assert events[0]["text"] == '1 passage has words we weren\'t sure about:\n- "rota": Speaker 2 at 0:10 [1]'
+
+
+@pytest.mark.parametrize(("count", "more"), [(10, ""), (12, " and 2 more")])
+async def test_which_words_need_checking_names_ten_of_a_passages_words_and_how_many_more(model, count, more):
+    unsure = [f"word{n}" for n in range(count)]
+
+    events = await _events("Which words need checking?", [_to_check(1, " ".join(unsure), *unsure)])
+
+    named = ", ".join(f'"word{n}"' for n in range(10))
+    assert events[0]["text"].split("\n")[1:] == [f"- {named}{more}: Speaker 2 at 0:10 [1]"]
 
 
 @pytest.mark.parametrize(

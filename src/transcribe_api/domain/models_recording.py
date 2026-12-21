@@ -586,6 +586,17 @@ class Hearing(BaseTable, table=True):
     metadata_: dict = Field(default_factory=dict, sa_column=Column("metadata", JSONB))
 
 
+class RateLimitCount(SQLModel, table=True):
+    """DIAAT-531 (0025): see domain/rate_limits.py."""
+
+    __tablename__ = "rate_limit_count"
+
+    user_id: UUID = Field(foreign_key="user.id", primary_key=True)
+    name: str = Field(primary_key=True, max_length=32)
+    used: int
+    resets_at: datetime = Field(sa_type=DateTime(timezone=True))
+
+
 class SpeechBatchJob(BaseTable, table=True):
     __tablename__ = "transcription_job"
     __table_args__ = (

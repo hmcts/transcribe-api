@@ -13,7 +13,7 @@ from collections import Counter
 from collections.abc import AsyncGenerator, AsyncIterator
 from contextlib import aclosing, asynccontextmanager, nullcontext
 from dataclasses import asdict
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path, PurePosixPath
 from typing import Annotated, Literal
 from urllib.parse import urlparse
@@ -47,7 +47,6 @@ from starlette.datastructures import UploadFile as StarletteUploadFile
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.requests import ClientDisconnect
 from starlette.types import Receive, Scope, Send
-from uwotm8 import convert_american_to_british_spelling
 
 from transcribe_api.api.routes_dictation import get_speech_token
 from transcribe_api.domain import feature_flags, hearing_assistant
@@ -114,6 +113,8 @@ from transcribe_api.domain.models_recording import (
     WordCorrection,
     merge_dialogue_entries,
 )
+from transcribe_api.domain.rate_limits import RateLimit, limit_reached
+from transcribe_api.domain.unsure_words import unsure_words
 from transcribe_api.runtime.blob_recording import AsyncAzureBlobManager
 from transcribe_api.runtime.db_recording import get_engine, get_session
 from transcribe_api.runtime.security_events import (
@@ -2858,7 +2859,6 @@ _ASK_BODY = {
 }
 
 
-# A dependency, so that a call it refuses isn't counted by the rate limit.
 async def _asking(
     current_user: AuthenticatedUser = Depends(require_permission("recording.own")),
 ) -> AuthenticatedUser:
@@ -2942,36 +2942,18 @@ def _hearing_to_ask_about(
 def _segment_to_ask_about(
     day_id: UUID, day: str, entry: DialogueEntry, text: str, threshold: float
 ) -> hearing_assistant.Segment:
-    check_words = (confidence := entry.review_confidence()) is not None and confidence < threshold
-    unsure = _unsure_words(entry, text, threshold) if check_words else ()
+    unsure = unsure_words(entry, threshold)
+    needs_review = (confidence := entry.review_confidence()) is not None and confidence < threshold
     return hearing_assistant.Segment(
-        day_id, day, entry.id, entry.start_time, entry.speaker, text, check_words=check_words, unsure_words=unsure
+        day_id,
+        day,
+        entry.id,
+        entry.start_time,
+        entry.speaker,
+        text,
+        check_words=bool(unsure) or needs_review,
+        unsure_words=tuple(dict.fromkeys(named for words in unsure if (named := words.strip(".,?!;:")))),
     )
-
-
-def _unsure_words(entry: DialogueEntry, text: str, threshold: float) -> tuple[str, ...]:
-    """As the page marks them."""
-    if entry.corrected_text is not None:
-        return ()
-    corrected = {
-        i
-        for correction in entry.word_corrections or ()
-        for i in range(correction.start_word_index, correction.end_word_index + 1)
-    }
-    return tuple(
-        dict.fromkeys(
-            _as_shown(word.text, text)
-            for i, word in enumerate(entry.words or ())
-            if word.confidence < threshold and i not in corrected
-        )
-    )
-
-
-def _as_shown(word: str, text: str) -> str:
-    # Azure gives each word as recognised: lower case, unpunctuated, numbers spelt out, US spelling.
-    british = convert_american_to_british_spelling(word)
-    shown = re.search(rf"(?<!\w){re.escape(british)}(?!\w)", text, re.IGNORECASE)
-    return shown.group(0) if shown else word
 
 
 def _read_to_ask_about(
@@ -3012,9 +2994,17 @@ class _AnswerStream(StreamingResponse):
                 await self._body.aclose()
 
 
+_ASK_LIMITS = (RateLimit("ask_hour", 20, timedelta(hours=1)), RateLimit("ask_day", 100, timedelta(days=1)))
+
+
+def _count_question(user_id: UUID) -> None:
+    with Session(get_engine()) as session:
+        if reached := limit_reached(session, user_id, _ASK_LIMITS):
+            logger.warning("Ask about this hearing: over the limit %s", reached.name)
+            raise HTTPException(status_code=429, detail="Too many questions: up to 20 an hour and 100 a day.")
+
+
 @router.post("/hearings/{hearing_id}/ask", response_class=StreamingResponse, openapi_extra=_ASK_BODY)
-# Shared: a route's own limit counts each hearing's URL apart.
-@limiter.shared_limit("20/hour;100/day", scope="hearing_ask")
 async def ask_about_hearing(
     request: Request,
     hearing_id: UUID,
@@ -3027,6 +3017,7 @@ async def ask_about_hearing(
     decide, outside the hearing or not found, and ``replace`` gives the text to show instead of what was sent.
 
     Send the body as application/octet-stream: Front Door's WAF blocks JSON whose free text looks like code."""
+    await asyncio.to_thread(_count_question, current_user.id)
     question = await _question_in(request)
     abandoned = threading.Event()
     try:
