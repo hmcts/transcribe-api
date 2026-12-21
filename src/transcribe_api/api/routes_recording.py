@@ -660,12 +660,11 @@ def _progress(job: SpeechBatchJob, parts: dict[UUID, PartCounts] | None) -> JobP
 
 
 def _review_threshold() -> float:
-    """The confidence (0-1) below which a section still needs review.
-
-    LOW_CONFIDENCE_THRESHOLD lets ops tune the review-highlighting cutoff per environment (e.g. via Key
-    Vault) without a code change; unset (the common case) falls back to the code default. An explicit None
-    check, so an intentional 0.0 (flag nothing) is honoured rather than treated as unset. Settings validates
-    the 0-1 range."""
+    # LOW_CONFIDENCE_THRESHOLD lets ops tune the review-highlighting
+    # cutoff per environment (e.g. via Key Vault) without a code change;
+    # unset (the common case) falls back to the code default. Use an
+    # explicit None check so an intentional 0.0 (flag nothing) is honoured
+    # rather than treated as unset. Settings validates the 0-1 range.
     configured = get_settings().LOW_CONFIDENCE_THRESHOLD
     return configured if configured is not None else DEFAULT_CONFIDENCE_THRESHOLD
 
@@ -2849,7 +2848,7 @@ class AskRequest(BaseModel):
     ]
 
 
-# The body is read by hand (its type and size first), so FastAPI is told what it is.
+# The route reads the body itself, so FastAPI can't describe it.
 _ASK_BODY = {
     "requestBody": {
         "required": True,
@@ -2859,11 +2858,10 @@ _ASK_BODY = {
 }
 
 
+# A dependency, so that a call it refuses isn't counted by the rate limit.
 async def _asking(
     current_user: AuthenticatedUser = Depends(require_permission("recording.own")),
 ) -> AuthenticatedUser:
-    """The caller, once Ask about this hearing is switched on (the flag hearing_assistant, DIAAT-531): 403
-    ``hearing_assistant_disabled`` otherwise, before the rate limit counts the call."""
     if not await asyncio.to_thread(feature_flags.is_hearing_assistant_enabled):
         raise HTTPException(
             status_code=403,
@@ -2895,7 +2893,7 @@ async def _question_in(request: Request) -> str:
 
 
 def _day_name(place: DayPlace) -> str:
-    """A day as the page names it: Day 2, or Day 2, recording 1 when it shares its date."""
+    """As the page names it."""
     name = f"Day {place.hearing_day_number}"
     return f"{name}, recording {place.recording_number}" if place.recordings_on_day > 1 else name
 
@@ -2908,10 +2906,6 @@ def _hearing_to_ask_about(
     announcements: bool,
     abandoned: threading.Event,
 ) -> hearing_assistant.Transcript:
-    """The caller's hearing as Ask reads it: every day's transcript in order, as the Judge sees it, without
-    the automated announcements, and the days with none yet. Each day's transcript is read on its own and let
-    go before the next, as together they can be large. One ``transcript.view`` of the hearing, ``via`` ask,
-    names the days read: cancelled, if the caller went (``abandoned``) while they were read."""
     _own_hearing(session, hearing_id, current_user, jurisdiction, "transcript.view", TRANSCRIPT, READ)
     days = days_of(session, hearing_id, transcripts=False)
     for each in days:
@@ -2924,6 +2918,7 @@ def _hearing_to_ask_about(
         for each, place in zip(days, places_of(days), strict=True):
             name = _day_name(place)
             entries = _to_dialogue_entries(each, announcements=announcements)
+            # Let go before the next day is read: together they can be large.
             session.expire(each, ["dialogue_entries"])
             if entries is None:
                 missing.append(name)
@@ -2938,6 +2933,7 @@ def _hearing_to_ask_about(
             audit.detail.update({"via": "ask", "job_ids": read})
         else:
             audit.skip()
+        # So that it's audited as cancelled, not as a view.
         if abandoned.is_set():
             raise asyncio.CancelledError
     return hearing_assistant.Transcript(segments, tuple(missing))
@@ -2946,7 +2942,6 @@ def _hearing_to_ask_about(
 def _segment_to_ask_about(
     day_id: UUID, day: str, entry: DialogueEntry, text: str, threshold: float
 ) -> hearing_assistant.Segment:
-    """An entry as Ask reads it, saying whether it still needs review, and if so, which words were unsure."""
     check_words = (confidence := entry.review_confidence()) is not None and confidence < threshold
     unsure = _unsure_words(entry, text, threshold) if check_words else ()
     return hearing_assistant.Segment(
@@ -2955,8 +2950,7 @@ def _segment_to_ask_about(
 
 
 def _unsure_words(entry: DialogueEntry, text: str, threshold: float) -> tuple[str, ...]:
-    """The words the page marks as unsure in ``entry``, as ``text`` shows them, each once: none once its whole text
-    is edited, and none a correction has replaced."""
+    """As the page marks them."""
     if entry.corrected_text is not None:
         return ()
     corrected = {
@@ -2974,8 +2968,7 @@ def _unsure_words(entry: DialogueEntry, text: str, threshold: float) -> tuple[st
 
 
 def _as_shown(word: str, text: str) -> str:
-    """A recognised ``word`` as ``text`` shows it, where it's there: Azure gives each word's confidence for the word
-    as recognised (lower case, no punctuation, numbers spelt out, US spelling), and only the text is formatted."""
+    # Azure gives each word as recognised: lower case, unpunctuated, numbers spelt out, US spelling.
     british = convert_american_to_british_spelling(word)
     shown = re.search(rf"(?<!\w){re.escape(british)}(?!\w)", text, re.IGNORECASE)
     return shown.group(0) if shown else word
@@ -2988,9 +2981,8 @@ def _read_to_ask_about(
     announcements: bool,
     abandoned: threading.Event,
 ) -> hearing_assistant.Transcript:
-    """The hearing, read in a session of its own that the reading thread closes: a request cancelled meanwhile
-    stops waiting for the read, but never closes the session under it. A read that fails once no one is
-    waiting for it is logged here, as nothing else will."""
+    # Not the request's session: that closes under this thread if the request is cancelled, and would hold a
+    # connection for as long as the answer streams.
     try:
         with Session(get_engine()) as session:
             return _hearing_to_ask_about(session, hearing_id, current_user, jurisdiction, announcements, abandoned)
@@ -3007,9 +2999,6 @@ async def _ndjson(events: AsyncIterator[dict[str, object]]) -> AsyncGenerator[by
 
 
 class _AnswerStream(StreamingResponse):
-    """An answer as newline-delimited JSON. However the response ends, finished, abandoned, failed or
-    cancelled, the answer and its call to the model end with it."""
-
     def __init__(self, body: AsyncGenerator[bytes]) -> None:
         super().__init__(body, media_type="application/x-ndjson", headers={"Cache-Control": "no-store"})
         self._body = body
@@ -3024,7 +3013,7 @@ class _AnswerStream(StreamingResponse):
 
 
 @router.post("/hearings/{hearing_id}/ask", response_class=StreamingResponse, openapi_extra=_ASK_BODY)
-# One count across a Judge's hearings: a route's own limit counts each hearing's URL apart.
+# Shared: a route's own limit counts each hearing's URL apart.
 @limiter.shared_limit("20/hour;100/day", scope="hearing_ask")
 async def ask_about_hearing(
     request: Request,
@@ -3033,27 +3022,14 @@ async def ask_about_hearing(
     jurisdiction: ActiveJurisdiction = Depends(_recording_jurisdiction),
     announcements: bool = Depends(_announcements_on),
 ) -> StreamingResponse:
-    """Ask about one of the caller's hearings (DIAAT-531), while the flag hearing_assistant is on. The body is
-    ``{"question": ...}``, at most 500 characters, as JSON sent as application/octet-stream: Front Door's
-    WAF reads a JSON body and blocks free text that looks like code. Plain JSON is accepted for tests and
-    tools; any other type is 415, a body over 4 KiB 413, one not received in full 400. 404 for a hearing
-    that isn't the caller's. A Judge may ask 20 questions an hour and 100 a day, across all their hearings (429);
-    every question counts, even one refused or not answered.
+    """Answers a question about one of the caller's hearings, as newline-delimited JSON events: ``text`` pieces that
+    cite passages as [n], then ``sources``, then ``done``; or ``error``. A ``tag`` says an answer is for the judge to
+    decide, outside the hearing or not found, and ``replace`` gives the text to show instead of what was sent.
 
-    The answer streams as newline-delimited JSON: ``{"type": "text", "text": ...}`` pieces of the answer,
-    which cites passages as [n]; then ``{"type": "sources", "sources": [...]}``, the passages it cited in the
-    order it first cited them, each with its number ``n``, ``kind`` "segment", day (its id, and its name as
-    the page gives it), segment, time, speaker, text, and ``check_words``, whether the segment still needs
-    review (a long segment's comes in passages of up to 1,500 characters, each with the segment's time);
-    then ``{"type": "done"}``. An answer that is cut short, empty or fails ends with ``{"type": "error",
-    "message": ...}`` instead. An answer that is for the judge to decide, about the law, or not found starts
-    with ``{"type": "tag", "tag": ...}`` (``for_you_to_decide``, ``outside_this_hearing``, ``not_found``); one
-    that cites no passage ends with that tag and ``{"type": "replace", "text": ...}``, what to show instead of
-    the text sent. Nothing is kept, and a caller who goes away stops the model."""
+    Send the body as application/octet-stream: Front Door's WAF blocks JSON whose free text looks like code."""
     question = await _question_in(request)
     abandoned = threading.Event()
     try:
-        # Its connection is back in the pool before an answer that can stream for minutes.
         transcript = await asyncio.to_thread(
             _read_to_ask_about, hearing_id, current_user, jurisdiction, announcements, abandoned
         )
@@ -3068,11 +3044,7 @@ async def ask_speech_token(
     current_user: AuthenticatedUser = Depends(_asking),
     jurisdiction: ActiveJurisdiction = Depends(_recording_jurisdiction),
 ) -> dict[str, str]:
-    """A token for asking by voice (DIAAT-536), while the flag hearing_assistant is on: what ``GET
-    /api/get-speech-token`` gives dictation, for a Judge whether or not dictation is on, so the question box
-    uses the same speech service, and the microphone and its errors behave as dictation's do. 403
-    ``hearing_assistant_disabled`` while Ask is off; 404 in a jurisdiction without hearing recordings, as asking
-    is; 500 if Speech isn't configured or the token can't be had."""
+    """Dictation's speech token, for a Judge whether or not dictation is on."""
     return await get_speech_token(current_user=current_user)
 
 

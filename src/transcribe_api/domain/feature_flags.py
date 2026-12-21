@@ -42,12 +42,9 @@ with no row has its default, which comes from configuration. The flags:
     ``FEEDBACK_REPORTS`` (false).
 
 ``hearing_assistant``
-    DIAAT-531. Whether a Judge can ask about one of their hearings (POST
-    /api/v1/hearings/{id}/ask), typed or by voice: GET /api/v1/ask/speech-token (DIAAT-536) gives them
-    dictation's speech token, whatever ``dictation_enabled`` says. An answer comes from that hearing's
-    transcript only, cites the passages it comes from, and is not kept. Switch it on together with
-    ``feedback_reports``: the web app's "Report a problem" under an answer (DIAAT-537) sends through POST
-    /api/feedback, and isn't shown while that is off. Default: ``HEARING_ASSISTANT`` (false).
+    DIAAT-531. Whether a Judge can ask about one of their hearings, typed or by voice, whatever
+    ``dictation_enabled`` says. Switch it on together with ``feedback_reports``: "Report a problem" under an
+    answer isn't shown while that is off. Default: ``HEARING_ASSISTANT`` (false).
 
 A flag is read with a short in-process cache (``CACHE_TTL_SECONDS``, 5 s): the permission check
 reads ``dictation_enabled`` on every dictation request, and that is one database read per five
@@ -238,7 +235,6 @@ def is_feedback_reports_enabled() -> bool:
 
 
 def is_hearing_assistant_enabled() -> bool:
-    """Whether a Judge can ask about a hearing (DIAAT-531)."""
     return flag_value(HEARING_ASSISTANT)
 
 

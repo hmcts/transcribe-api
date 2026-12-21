@@ -1,14 +1,4 @@
-"""DIAAT-531: POST /api/v1/hearings/{id}/ask, Ask about this hearing, through the real recording routes on
-SQLite with the model replaced.
-
-Refused while the flag hearing_assistant is off. The question is JSON sent as application/octet-stream (plain
-JSON too); any other type, an oversized body or an unreadable question is refused before the hearing is read,
-without echoing it. A hearing that isn't the caller's is not found. The answer streams as newline-delimited
-JSON from the transcript as the Judge sees it, and the read is one ``transcript.view`` of the hearing.
-
-DIAAT-536: GET /api/v1/ask/speech-token gives a Judge dictation's speech token while the flag is on, whether
-or not dictation is.
-"""
+"""DIAAT-531 and DIAAT-536: Ask about this hearing, through the real routes with the model replaced."""
 
 from __future__ import annotations
 
@@ -137,12 +127,8 @@ async def _served(
     cancelled_once: threading.Event | None = None,
     headers: tuple[tuple[bytes, bytes], ...] = (),
 ) -> list[dict]:
-    """What ``app`` sends when called as uvicorn calls it (ASGI 2.3): ``request`` arrives, then the caller
-    goes away, at once or once a piece of the answer has been sent. ``stalled``: the caller stops reading
-    then, so sending the piece never finishes. With ``send_fails`` or ``cancelled`` the caller stays, and
-    sending the piece fails, as a send through middleware can (uvicorn's own returns quietly once the caller
-    has gone), or the server cancels the request while the piece is being sent. ``cancelled_once``: the server
-    cancels the request once this is set."""
+    """Calls ``app`` as uvicorn does (ASGI 2.3). ``send_fails``: as a send through middleware can, where uvicorn's own
+    returns quietly once the caller has gone."""
     sent: list[dict] = []
     a_piece = asyncio.Event()
     path = f"/api/v1/hearings/{hearing_id}/ask"
@@ -581,7 +567,6 @@ async def test_a_request_cancelled_while_the_hearing_is_read_leaves_the_read_its
 
 
 def _held_reads(monkeypatch, *, fails: bool = False):
-    """The read held inside its audit, once it has begun, until ``go_on``; ``done`` once it has ended."""
     reading, go_on, done = threading.Event(), threading.Event(), threading.Event()
     entries = routes_recording._to_dialogue_entries
     read = routes_recording._read_to_ask_about
@@ -703,7 +688,6 @@ def test_a_refused_question_is_named_as_the_body_without_repeating_it(client, en
 
 
 def test_the_api_description_gives_the_questions_body(client):
-    """The body is read by hand, so FastAPI is told what it is."""
     body = client.app.openapi()["paths"]["/api/v1/hearings/{hearing_id}/ask"]["post"]["requestBody"]
 
     assert body["required"] is True

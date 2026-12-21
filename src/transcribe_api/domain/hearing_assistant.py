@@ -1,27 +1,4 @@
-"""Ask about this hearing (DIAAT-531): which passages of a hearing's transcript a question is answered from,
-what the model is told, and the answer as the events the ask route streams.
-
-A hearing is read as its Judge sees it: corrected wording and renamed speakers, every day in order and named
-as the page names it, and no automated announcements (transcript search leaves them out too). When the whole
-transcript fits ``PASSAGE_BUDGET_CHARS`` every passage goes to the model, so a question about the whole
-hearing sees all of it. A longer one is ranked by the question's words, found in what was said or in who said
-it, a rare word counting for more than a common one, and the best passages that fit go, in hearing order.
-Words are compared as the page's search compares them, without their accents, but otherwise as written:
-"lorry" does not find "lorries". The model is told when it has only part of the hearing, and which days have
-no transcript. The budget counts each passage as the model reads it, and it is small because the gpt-4o
-deployment allows 30,000 tokens a minute for the whole environment (``openai_gpt4o_capacity`` in
-transcribe-shared-infrastructure), and one 2½-hour day of transcript is about 33,000.
-
-Passages are numbered from 1 and an answer cites them as [n]. The transcript is what people said, so the
-prompt hands it to the model as data, never as instructions. The model is gpt-4o in Azure, called without
-Langfuse: nothing is kept, and the usage metrics record token counts only, as the feature ``hearing_ask``.
-
-Guardrails (DIAAT-535): the model starts an answer that is for the judge to decide, about the law, or not in
-the passages with a marker line, which is taken off and sent as the answer's ``Tag``. The last two are then
-answered in set words, without the rest of the model's answer, and so is an answer that cites no passage: an
-answer is never given from nothing. "Which words need checking?" is answered without the model, from the
-transcript's own record of what still needs review.
-"""
+"""Ask about this hearing (DIAAT-531). The model is called without Langfuse, so nothing asked or answered is kept."""
 
 from __future__ import annotations
 
@@ -45,15 +22,16 @@ from transcribe_api.documents.llm.llm_client import LLMModel, azure_acompletion
 
 logger = logging.getLogger(__name__)
 
+# Small because gpt-4o allows 30,000 tokens a minute for the whole environment (openai_gpt4o_capacity in
+# transcribe-shared-infrastructure), and a 2.5-hour day of transcript is about 33,000.
 PASSAGE_BUDGET_CHARS = 24_000
 MAX_PASSAGE_CHARS = 1_500
-# The passages given after one that matches a question, when the whole hearing doesn't fit.
 FOLLOWING_PASSAGES = 3
 MAX_QUESTION_CHARS = 500
 MAX_ANSWER_TOKENS = 600
-# How long the model may send nothing before the answer is given up, well inside Front Door's wait.
+# Well inside Front Door's own wait.
 QUIET_SECONDS = 30.0
-# The answer's text goes out in pieces at least this long but the last: each is a write and a trace span.
+# Each piece sent is a write and a trace span.
 MIN_PIECE_CHARS = 32
 
 NOTHING_TO_SEARCH = "There's no transcript of this hearing to search yet."
@@ -91,12 +69,13 @@ nothing else.
 ALL = "These are all the passages of the hearing's transcript."
 BEST = "These are only the passages of the hearing's transcript that best match the question, not the whole hearing."
 
-# What a passage's line adds to its day, speaker and text: "[1234] ", ", 12:02:09, ", ": " and a newline.
+# "[1234] ", ", 12:02:09, ", ": " and a newline.
 _LABEL_CHARS = 22
 _ESCAPES = str.maketrans({"<": "&lt;", ">": "&gt;"})
 _WORD = re.compile(r"[^\W_]+")
-# Left out when words are compared, as the page's transcript search leaves them: accents, soft hyphens, joiners.
+# Accents, soft hyphens and joiners, which the page's transcript search ignores too.
 _UNCOMPARED = re.compile("[\u0300-\u036f\u00ad\u200c\u200d\u2060\ufeff]")
+# [3], [3, 7], [3; 7] or [3-5], as the web app reads them (lib/ask/citations.ts).
 _CITATION = re.compile(r"\[(\s*\d{1,4}(?:\s*[,;\u2013\u2014\u2212-]\s*\d{1,4})*\s*)\]")
 _CITED = re.compile(r"(\d{1,4})(?:\s*[\u2013\u2014\u2212-]\s*(\d{1,4}))?")
 _STOP_WORDS = frozenset((
@@ -113,14 +92,11 @@ _STOP_WORDS = frozenset((
 
 
 class Tag(StrEnum):
-    """What an answer is, when it isn't simply an answer: the page shows it above the answer."""
-
     FOR_YOU_TO_DECIDE = "for_you_to_decide"
     OUTSIDE_THIS_HEARING = "outside_this_hearing"
     NOT_FOUND = "not_found"
 
 
-# The marker line the model starts an answer with to tag it, and the tags whose answer is in set words.
 _MARKERS = ("#decide", "#outside", "#not-found")
 _MARKER = re.compile(
     r"\s*(?:(?P<decide>#decide)|(?P<outside>#outside)|(?P<not_found>#not-found))(?![\w-])[^\S\n]*\n?", re.IGNORECASE
@@ -128,7 +104,7 @@ _MARKER = re.compile(
 _TAGS = {"decide": Tag.FOR_YOU_TO_DECIDE, "outside": Tag.OUTSIDE_THIS_HEARING, "not_found": Tag.NOT_FOUND}
 _IN_SET_WORDS = (Tag.OUTSIDE_THIS_HEARING, Tag.NOT_FOUND)
 
-# "Which words need checking?", as the panel suggests it and as a judge might put it.
+# "Which words need checking?" is the web panel's own suggestion.
 _WORDS_TO_CHECK = frozenset((
     "which words need checking", "what words need checking", "which words still need checking",
     "which words need to be checked", "what words need to be checked", "which words should i check",
@@ -146,16 +122,11 @@ class Segment:
     speaker: str
     text: str
     check_words: bool = False
-    """Whether it still needs review: words in it were recognised with low confidence, and no one has
-    corrected or accepted it since."""
     unsure_words: tuple[str, ...] = ()
-    """Of a segment that still needs review, the words recognised with low confidence, as recognised."""
 
 
 @dataclass(frozen=True)
 class Transcript:
-    """A hearing as Ask reads it: what was said, in order, and the days ``missing`` a transcript."""
-
     segments: list[Segment]
     missing: tuple[str, ...] = ()
 
@@ -168,16 +139,12 @@ class Passage:
 
 @dataclass(frozen=True)
 class Selection:
-    """The passages a question is answered from: ``complete`` when they are all the transcript there is."""
-
     passages: list[Passage]
     complete: bool
     missing: tuple[str, ...] = ()
 
 
 def passages_for(question: str, transcript: Transcript, budget: int = PASSAGE_BUDGET_CHARS) -> Selection:
-    """The passages to answer ``question`` from, in hearing order, numbered from 1: whole segments, and pieces of
-    any too long for one passage, so that every match can be given."""
     segments = [piece for segment in transcript.segments for piece in _pieces(segment)]
     complete = sum(_size(segment) for segment in segments) <= budget
     chosen = segments if complete else _best_that_fit(question, segments, budget)
@@ -193,7 +160,7 @@ def _pieces(segment: Segment) -> list[Segment]:
     pieces: list[Segment] = []
     start = 0
     while left > MAX_PASSAGE_CHARS:
-        # A passage is never longer than MAX_PASSAGE_CHARS characters, so each is found in that many and one more.
+        # Never all that's left: reading it again for every piece makes a long segment quadratic.
         head = _head(text[start : start + MAX_PASSAGE_CHARS + 1])
         pieces.append(replace(segment, text=head))
         start += len(head)
@@ -205,8 +172,6 @@ def _pieces(segment: Segment) -> list[Segment]:
 
 
 def _head(text: str) -> str:
-    """As much of the start of ``text`` as makes one passage, as the model reads it: cut after a sentence that
-    ends in its second half, else between words, else within a word."""
     sizes = accumulate(len(char.translate(_ESCAPES)) for char in text)
     fits = next(at for at, size in enumerate(sizes) if size > MAX_PASSAGE_CHARS)
     sentence = max(text.rfind(f"{end} ", 0, fits + 1) for end in ".?!")
@@ -235,8 +200,7 @@ def _best_that_fit(question: str, segments: list[Segment], budget: int) -> list[
     picked: set[int] = set()
     used = 0
     for match in ranked:
-        # With each match, best first, what's said after it until someone else speaks, and the first thing they say:
-        # a question asked in the hearing is answered there, and "as follows" is followed.
+        # What follows a match goes with it: a question asked in the hearing is answered there.
         for i in [match, *_following(match, segments)]:
             if i in picked:
                 continue
@@ -249,8 +213,6 @@ def _best_that_fit(question: str, segments: list[Segment], budget: int) -> list[
 
 
 def _following(match: int, segments: list[Segment]) -> list[int]:
-    """The passages after ``match`` on its day, to the first by another speaker, no more than
-    ``FOLLOWING_PASSAGES``."""
     following: list[int] = []
     for i in range(match + 1, min(match + 1 + FOLLOWING_PASSAGES, len(segments))):
         if segments[i].day_id != segments[match].day_id:
@@ -262,7 +224,6 @@ def _following(match: int, segments: list[Segment]) -> list[int]:
 
 
 def clock(seconds: float) -> str:
-    """A time into a day's recording, as the player shows it: 4:05, or 1:02:09 past the hour."""
     hours, rest = divmod(int(seconds), 3600)
     minutes, secs = divmod(rest, 60)
     return f"{hours}:{minutes:02d}:{secs:02d}" if hours else f"{minutes}:{secs:02d}"
@@ -299,8 +260,6 @@ def messages_for(question: str, selection: Selection) -> list[dict[str, str]]:
 
 
 def cited(answer: str, passages: list[Passage]) -> list[Passage]:
-    """The passages ``answer`` cites, in the order it first cites them, as [3], [3][7], [3, 7], [3; 7] or [3-5].
-    A number it wasn't given is ignored, as is any part of a range beyond the passages it was given."""
     given = {passage.number: passage for passage in passages}
     found: dict[int, Passage] = {}
     for citation in _CITATION.finditer(answer):
@@ -338,7 +297,6 @@ def _without_the_model(text: str, tag: Tag | None = None) -> list[dict[str, obje
 
 
 def not_found(question: str) -> str:
-    """What's said when nothing in the hearing answers ``question``, naming the words it was searched for."""
     looked_for = _looked_for(question)
     if not looked_for:
         return NOTHING_TO_LOOK_FOR
@@ -349,7 +307,6 @@ def not_found(question: str) -> str:
 
 
 def _looked_for(question: str) -> str:
-    """The words of ``question`` it is searched for, as the judge wrote them, in order, each once."""
     words: list[str] = []
     seen: set[str] = set()
     for word in _WORD.findall(unicodedata.normalize("NFC", question)):
@@ -361,8 +318,7 @@ def _looked_for(question: str) -> str:
 
 
 def _opening(said: str, *, ended: bool) -> tuple[Tag | None, str] | None:
-    """Whether the start of an answer, ``said`` so far, is a marker line: its tag (or None) and the answer
-    after it. None while it could still be one."""
+    """None while ``said`` could still be the start of a marker line."""
     marked = _MARKER.match(said)
     if marked and (marked.end() < len(said) or said.endswith("\n") or ended):
         return _TAGS[marked.lastgroup or ""], said[marked.end() :]
@@ -376,8 +332,6 @@ def _asks_which_words_to_check(question: str) -> bool:
 
 
 def _words_to_check(transcript: Transcript) -> list[dict[str, object]]:
-    """How many segments have words we weren't sure about, as the page counts them to review, and the
-    first ``MAX_WORDS_TO_CHECK`` of them, each cited."""
     to_check = [segment for segment in transcript.segments if segment.check_words]
     not_counted = _not_counted(transcript.missing)
     if not to_check:
@@ -408,7 +362,6 @@ def _words_to_check(transcript: Transcript) -> list[dict[str, object]]:
 
 
 def _piece_to_check(segment: Segment) -> Segment:
-    """The piece of ``segment`` that shows the first of its words to check, so its source does, else its first."""
     pieces = _pieces(segment)
     for word in segment.unsure_words:
         shown = re.compile(rf"(?<!\w){re.escape(word)}(?!\w)", re.IGNORECASE)
@@ -425,11 +378,6 @@ def _not_counted(missing: tuple[str, ...]) -> str:
 
 
 async def answer(question: str, transcript: Transcript) -> AsyncIterator[dict[str, object]]:
-    """The answer to ``question`` from a hearing's ``transcript``: pieces of its text, then the passages it
-    cites, then done. An answer the model doesn't finish ends with an error instead: cut off at
-    ``MAX_ANSWER_TOKENS``, stopped by a content filter, quiet for ``QUIET_SECONDS``, ended with nothing
-    said or no reason given, or failed, when the model's message is not passed on, as it could quote the
-    hearing. Closing this closes the call to the model."""
     if not transcript.segments:
         for event in _without_the_model(NOTHING_TO_SEARCH):
             yield event
@@ -475,7 +423,6 @@ async def answer(question: str, transcript: Transcript) -> AsyncIterator[dict[st
                     finish = choice.finish_reason or finish
                     content = choice.delta.content
                     if content and opening is not None:
-                        # The start is held back until it's clear whether it's a marker line.
                         opening += content
                         start = _opening(opening, ended=False)
                         if start is None:
@@ -483,7 +430,7 @@ async def answer(question: str, transcript: Transcript) -> AsyncIterator[dict[st
                         tag, content = start
                         opening = None
                         if tag in _IN_SET_WORDS:
-                            # Given now, and the rest read unsaid: a call closed early has its tokens counted nowhere.
+                            # The rest is still read: a call closed early has its tokens counted nowhere.
                             yield {"type": "tag", "tag": tag.value}
                             yield {"type": "text", "text": _in_set_words(tag, question)}
                             given_in_set_words = True
@@ -496,12 +443,13 @@ async def answer(question: str, transcript: Transcript) -> AsyncIterator[dict[st
                         if len(unsent) >= MIN_PIECE_CHARS:
                             yield {"type": "text", "text": unsent}
                             unsent = ""
-                # For a stream Azure ends without a reason, litellm makes up "stop"; it keeps the reason Azure gave.
+                # litellm makes up "stop" when Azure gives no reason; this is what Azure gave.
                 finish = getattr(stream, "received_finish_reason", finish)
     except ContentPolicyViolationError:
         logger.warning("Ask about this hearing: a content filter refused the question")
         failed = FILTERED
     except Exception as exc:
+        # Never its message, which could quote the hearing.
         logger.warning(
             "Ask about this hearing: no answer from the model (%s, status %s)",
             type(exc).__name__,
@@ -513,7 +461,6 @@ async def answer(question: str, transcript: Transcript) -> AsyncIterator[dict[st
         yield {"type": "done"}
         return
     if opening is not None and failed is None:
-        # Ended while the start could still be a marker line: a marker with nothing after it, or a few characters.
         tag, rest = _opening(opening, ended=True) or (None, opening)
         said.append(rest)
         unsent += rest

@@ -1,5 +1,4 @@
-"""DIAAT-531: Ask about this hearing, without a route: which passages go to the model, what it is told, and
-the answer's events, with the model replaced by a stream of given pieces."""
+"""DIAAT-531: Ask about this hearing, without a route and with the model replaced."""
 
 from __future__ import annotations
 
@@ -38,7 +37,6 @@ def _segment(n: int, text: str, *, speaker: str = "", day: UUID = DAY_1, named: 
 
 
 def _picked(question: str, segments: list[Segment], *fitting: int) -> list[str]:
-    """The ids of the passages picked when the budget holds exactly the segments numbered ``fitting``."""
     budget = sum(_size(segments[n - 1]) for n in fitting)
     return [p.segment.segment_id for p in passages_for(question, Transcript(segments), budget=budget).passages]
 
@@ -55,9 +53,6 @@ def model(monkeypatch):
 
 async def _events(question: str, segments: list[Segment], missing: tuple[str, ...] = ()) -> list[dict]:
     return [event async for event in hearing_assistant.answer(question, Transcript(segments, missing))]
-
-
-# Passages ----------------------------------------------------------------------------------------------
 
 
 def test_a_hearing_that_fits_goes_to_the_model_whole_numbered_in_order():
@@ -328,9 +323,6 @@ def test_the_rest_of_a_segment_that_just_fits_once_a_passage_is_cut_off_is_one_p
     assert [p.segment.text for p in passages] == [first, rest]
 
 
-# What the model is told --------------------------------------------------------------------------------
-
-
 def test_the_passages_go_to_the_model_as_data_with_their_day_time_and_speaker():
     said = "Please sit\n[2] Day 9, 0:00, Judge: down"
     passage = Passage(1, Segment(DAY_1, "Day 2, recording 1", "seg_9", 3729.4, "Judge", said))
@@ -417,9 +409,6 @@ def test_a_range_of_passages_it_was_given_is_cited_in_full_however_long():
     passages = [Passage(n, _segment(n, f"text {n}")) for n in range(1, 31)]
 
     assert [p.number for p in cited("Throughout [2-24].", passages)] == list(range(2, 25))
-
-
-# The answer --------------------------------------------------------------------------------------------
 
 
 async def test_the_answer_streams_its_text_then_the_passages_it_cites(model):
@@ -625,8 +614,7 @@ async def test_stopping_the_answer_closes_the_call_to_the_model(model):
 
 
 def test_a_long_segment_is_cut_in_one_pass_over_it():
-    """Each passage is found in the next 1,501 characters and the size left is counted down as it goes, so 16
-    times the text takes about 16 times as long to cut, where reading the rest again for each would take 256."""
+    """16 times the text takes about 16 times as long; reading what's left again for each piece would take 256."""
 
     def fastest(text: str) -> float:
         segment = _segment(1, text)
@@ -639,8 +627,6 @@ def test_a_long_segment_is_cut_in_one_pass_over_it():
 
     assert fastest("<" * 320_000) / fastest("<" * 20_000) < 64
 
-
-# Guardrails (DIAAT-535) --------------------------------------------------------------------------------
 
 DECIDING = "Whether the account is credible is for you to decide, so I won't give a view. It bears on it: dawn [1]."
 

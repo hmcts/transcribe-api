@@ -1,5 +1,4 @@
-"""A stand-in for gpt-4o's streamed answer in Ask about this hearing (DIAAT-531): litellm's chunks, and the
-call that returns them."""
+"""A fake of gpt-4o's streamed answers to Ask about this hearing (DIAAT-531)."""
 
 from __future__ import annotations
 
@@ -24,11 +23,6 @@ def _chunk(content: str | None, finish: str | None = None) -> SimpleNamespace:
 
 
 class FakeStream:
-    """The model's answer in ``pieces``, as litellm streams it: a chunk a piece, a last one saying why it
-    ``finish``-ed, then the usage, with no choices. With ``fail_after``, it raises after that many chunks,
-    with a message that quotes the hearing; with ``hold_after``, it waits after that many until it is
-    cancelled. ``features`` holds the usage feature each chunk was read under."""
-
     def __init__(
         self, pieces: list[str], *, finish: str = "stop", fail_after: int | None = None, hold_after: int | None = None
     ) -> None:
@@ -60,8 +54,7 @@ class FakeStream:
 
 
 def litellm_stream(pieces: list[str], *, finish: str | None) -> CustomStreamWrapper:
-    """The model's answer in ``pieces`` as Azure sends it, ending with ``finish`` (None: Azure gives no
-    reason) and then the usage, read through litellm's own stream wrapper, as Ask reads it."""
+    """Read through litellm's own wrapper, which makes up a reason when Azure gives none."""
 
     def chunk(**fields) -> ChatCompletionChunk:
         return ChatCompletionChunk.model_validate(
@@ -97,8 +90,6 @@ def litellm_stream(pieces: list[str], *, finish: str | None) -> CustomStreamWrap
 
 
 def fake_model(monkeypatch) -> SimpleNamespace:
-    """Replaces the model Ask calls: ``calls`` holds each call's arguments and ``features`` the usage feature
-    it was made under; ``stream`` is what the next call returns, and ``on_call``, if set, runs first."""
     model = SimpleNamespace(calls=[], features=[], stream=FakeStream([]), on_call=None)
 
     async def completion(**kwargs):
