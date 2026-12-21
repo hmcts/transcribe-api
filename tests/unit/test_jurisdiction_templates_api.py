@@ -559,6 +559,11 @@ def test_a_template_saved_while_titles_could_be_hidden_loses_hide_label(as_admin
     with Session(jurisdiction_db) as session:
         row = session.get(JurisdictionTemplate, UUID(template["id"]))
         assert all("hide_label" not in f for f in row.fields)
+    # The history neither lists hide_label as a change nor says putting that version
+    # back again would change something.
+    versions = _template_history(as_admin, template["id"])
+    assert not any("hide_label" in c["setting"] for v in versions for c in v["changes"])
+    assert next(v for v in versions if v["number"] == number)["content_as_now"] is True
 
 
 def test_a_choice_can_offer_other_on_the_judges_form(as_admin, as_et_judge):

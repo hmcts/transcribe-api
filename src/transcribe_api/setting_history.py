@@ -22,6 +22,7 @@ from uuid import UUID
 from sqlalchemy.dialects import postgresql, sqlite
 from sqlmodel import Session, func, select
 
+from transcribe_api.documents.uploaded_templates import without_hidden_title
 from transcribe_api.domain.models_dictation import (
     Jurisdiction,
     JurisdictionTemplate,
@@ -176,6 +177,15 @@ def _flat(kind: str, snapshot: dict[str, Any]) -> dict[str, Any]:
     return flat
 
 
+def _compared(kind: str, snapshot: dict[str, Any]) -> dict[str, Any]:
+    """A version as the history compares it: a template's fields without ``hide_label``,
+    which no longer does anything (titles could once be hidden, DIAAT-438). The version
+    kept is not changed."""
+    if kind != KIND_TEMPLATE or not snapshot.get("fields"):
+        return snapshot
+    return {**snapshot, "fields": [without_hidden_title(f) for f in snapshot["fields"]]}
+
+
 def changes(kind: str, before: dict[str, Any] | None, after: dict[str, Any]) -> list[dict[str, Any]]:
     """What a version changed from the one before: each setting with what it was and
     what it became. None for the first version: nothing is known from before it."""
@@ -198,7 +208,7 @@ def history(session: Session, row: Jurisdiction | JurisdictionTemplate) -> list[
     savers = {v.saved_by for v in versions if v.saved_by is not None}
     users = {u.id: u for u in session.exec(select(User).where(User.id.in_(savers))).all()} if savers else {}  # type: ignore[union-attr]
     restored = RESTORED[kind]
-    now = {key: value for key, value in snapshot_of(row).items() if key in restored}
+    now = {key: value for key, value in _compared(kind, snapshot_of(row)).items() if key in restored}
     out = []
     previous: SettingVersion | None = None
     for v in versions:
@@ -211,8 +221,10 @@ def history(session: Session, row: Jurisdiction | JurisdictionTemplate) -> list[
                 "restored_from": v.restored_from,
                 "first": previous is None,
                 # Going back to it would change nothing: its content is what is there now.
-                "content_as_now": {key: v.snapshot.get(key) for key in restored} == now,
-                "changes": [] if previous is None else changes(kind, previous.snapshot, v.snapshot),
+                "content_as_now": {key: _compared(kind, v.snapshot).get(key) for key in restored} == now,
+                "changes": []
+                if previous is None
+                else changes(kind, _compared(kind, previous.snapshot), _compared(kind, v.snapshot)),
             }
         )
         previous = v
