@@ -20,6 +20,12 @@ fields on the Hearing Details form. No code change or release is needed.
   (documents/content_lists.py), which its Legal Text Manager keeps with no release.
   Several choices print in the order of the options or the list, whatever order they
   were chosen in.
+- A choice can offer "Other" (DIAAT-526): the judge types their own answer when none of
+  the options fits (a hearing location not on the list). What they type is the answer
+  itself: Choose one's text, or one more entry in Choose several's, kept with the
+  other choices and printed after them. A box printing a list's part prints it as the
+  typed text stands for every part of its own answer (a long text part: its own
+  paragraph).
 - From a list: a box the judge is not asked for, printing a part of the items chosen in
   a question on a content list (the hearing type's wording, the legal frameworks'
   content...), in the list's order: short text and lines on one line, one per line or
@@ -333,6 +339,11 @@ FIELD_TYPES: tuple[str, ...] = FieldType.__args__  # type: ignore[attr-defined]
 # Choose one (dropdown) and Choose several (multi_select): options typed on the
 # template, or the items of one of the jurisdiction's content lists.
 LIST_TYPES = ("dropdown", "multi_select")
+# The longest typed option (DIAAT-525): room for standard wording, such as the IAC's
+# fee award options. Checked with the other problems (field_problems), so the admin is
+# told which question and option, and an upload whose Word dropdown has a longer one is
+# kept as a draft to fix.
+MAX_OPTION_LENGTH = 400
 # Not asked of the judge: BenchNotes fills them.
 NOT_ASKED = ("written", "from_list", "dictated", "same_as", "benchnotes")
 BenchNotesSource = Literal["jurisdiction", "year", "legal_framework", "answer_text"]
@@ -367,7 +378,8 @@ class AnswerRule(BaseModel):
 
     # Empty: printed always.
     field: str = Field(default="", max_length=200)
-    answer: str = Field(default="", max_length=200)
+    # An option's text, or a list item's id, "yes" or "no".
+    answer: str = Field(default="", max_length=MAX_OPTION_LENGTH)
     text: str = Field(default="", max_length=10000)
 
 
@@ -390,6 +402,8 @@ class TemplateField(BaseModel):
     rules: list[AnswerRule] | None = Field(default=None, max_length=50)
     # The judge's form shows the question without its title (DIAAT-438).
     hide_label: bool = False
+    # Choose one or Choose several also offers "Other", for the judge's own text (DIAAT-526).
+    other: bool = False
     # Content lists. A Choose one or Choose several question takes its options from the
     # jurisdiction's list ``content_list``; a From a list box prints the items chosen in the
     # question ``question``. Either prints ``part`` of them (an item's title, by default),
@@ -425,15 +439,15 @@ class TemplateField(BaseModel):
             "same_as",
         )
         unset = {name for name in optional if getattr(self, name) is None}
-        unset |= {name for name in ("hide_label", "every_question") if not getattr(self, name)}
+        unset |= {name for name in ("hide_label", "every_question", "other") if not getattr(self, name)}
         return self.model_dump(exclude=unset)
 
     @field_validator("options")
     @classmethod
     def _clean_options(cls, options: list[str]) -> list[str]:
         cleaned = [o.strip() for o in options]
-        if any(not o or len(o) > 200 for o in cleaned):
-            msg = "Each option must be 1 to 200 characters."
+        if any(not o for o in cleaned):
+            msg = "Each option must have some text."
             raise ValueError(msg)
         return cleaned
 
@@ -618,6 +632,12 @@ def field_problems(boxes: list[Box], fields: list[TemplateField]) -> list[str]:
             problems.append(f"“{f.label}” needs at least one option, or a content list to choose from.")
         if f.type in LIST_TYPES and len(set(f.options)) != len(f.options):
             problems.append(f"“{f.label}” has the same option twice.")
+        if f.type in LIST_TYPES and not f.content_list:
+            problems.extend(
+                f"Option {number} of “{f.label}” is {len(o)} characters: an option can be up to {MAX_OPTION_LENGTH}."
+                for number, o in enumerate(f.options, start=1)
+                if len(o) > MAX_OPTION_LENGTH
+            )
         if f.type == "from_list":
             question = by_tag.get(f.question or "")
             if question is None or question.type not in LIST_TYPES or not question.content_list:
@@ -700,6 +720,7 @@ def normalise_fields(fields: list[TemplateField]) -> list[TemplateField]:
                     "prefill": f.prefill if f.type == "text" else None,
                     "rules": f.rules if f.type == "written" else None,
                     "hide_label": f.hide_label and f.type not in NOT_ASKED,
+                    "other": f.other and choice,
                     "content_list": f.content_list if choice else None,
                     "question": f.question if f.type == "from_list" else None,
                     "every_question": f.every_question and f.type == "from_list",
@@ -809,6 +830,8 @@ def _has_answer(question: TemplateField, value: Value, answer: str) -> bool:
 
 MAX_TEXT_LENGTH = 5000
 MAX_LONG_TEXT_LENGTH = 50_000
+# What the judge types for "Other" (DIAAT-526).
+MAX_OTHER_LENGTH = 200
 Value = str | bool | list[str] | None
 
 
@@ -835,8 +858,17 @@ def check_values(
         if problem:
             problems.append(problem)
         else:
-            kept[tag] = value.strip() if isinstance(value, str) else value
+            kept[tag] = _kept(value)
     return kept, problems
+
+
+def _kept(value: Value) -> Value:
+    """A value as saved: text trimmed, the judge's own answer in a choice too."""
+    if isinstance(value, str):
+        return value.strip()
+    if isinstance(value, list):
+        return [v.strip() for v in value]
+    return value
 
 
 def _choices(f: TemplateField, lists: dict[str, ContentList]) -> list[str]:
@@ -848,20 +880,36 @@ def _choices(f: TemplateField, lists: dict[str, ContentList]) -> list[str]:
     return [i.id for i in lst.items] if lst else []
 
 
+def _other_problem(f: TemplateField, typed: list[str]) -> str | None:
+    """What is wrong with the judge's own answers to a choice (DIAAT-526): those not one
+    of its options. Only a choice offering "Other" takes one, and only one."""
+    label = f"“{f.label}”"
+    if not typed:
+        return None
+    if not f.other:
+        return f"{label} has a choice that is not one of its options."
+    if len(typed) > 1:
+        return f"{label} can have only one answer of your own."
+    text = typed[0].strip()
+    if not text:
+        return f"Enter your own answer for {label}, or choose one of its options."
+    return f"{label}: your own answer is too long." if len(text) > MAX_OTHER_LENGTH else None
+
+
 def _value_problem(f: TemplateField, value: Value, lists: dict[str, ContentList]) -> str | None:
     label = f"“{f.label}”"
     if f.type == "multi_select":
-        allowed = _choices(f, lists)
-        if not isinstance(value, list) or any(not isinstance(v, str) or v not in allowed for v in value):
+        if not isinstance(value, list) or any(not isinstance(v, str) for v in value):
             return f"{label} has a choice that is not one of its options."
-        return None
+        allowed = _choices(f, lists)
+        return _other_problem(f, [v for v in value if v not in allowed])
     if f.type == "yes_no":
         return None if isinstance(value, bool) else f"{label} must be yes or no."
     if not isinstance(value, str):
         return f"{label} must be text."
     text = value.strip()
     if f.type == "dropdown":
-        return None if text in _choices(f, lists) else f"{label} has a choice that is not one of its options."
+        return None if text in _choices(f, lists) else _other_problem(f, [text])
     if f.type == "date":
         try:
             date.fromisoformat(text)
@@ -1013,17 +1061,31 @@ def _list_print(
     return [BoxParagraph(text=before), *printed]
 
 
+def _own_answers(box: TemplateField, question: TemplateField, chosen: list[str], known: set[str]) -> list[str]:
+    """The judge's own answers among those chosen (DIAAT-526): not one of ``known`` (the
+    options, or the list's item ids), from a question offering "Other". A box printing
+    every question on the list prints theirs too: check_values took them only from those
+    questions that offer it."""
+    if not (question.other or box.every_question):
+        return []
+    return list(dict.fromkeys(c.strip() for c in chosen if c not in known and c.strip()))
+
+
 def _list_content(box: TemplateField, question: TemplateField, value: Value, context: FillContext) -> BoxContent | None:
-    chosen = set(_chosen(question, value))
+    answers = _chosen(question, value)
+    chosen = set(answers)
     if not chosen:
         return None
     lst = context.lists.get(question.content_list) if question.content_list else None
     if question.content_list and lst is None:
         return None
     if lst is None:
-        # Typed options: in the admin's order.
-        return _strings_print([o for o in question.options if o in chosen], box.print_as)
+        # Typed options: in the admin's order; the judge's own answer after them.
+        own = _own_answers(box, question, answers, set(question.options))
+        return _strings_print([o for o in question.options if o in chosen] + own, box.print_as)
     items = [i for i in lst.items if i.id in chosen]
+    # The judge's own answer stands for every part of its item: after the list's items.
+    own = _own_answers(box, question, answers, {i.id for i in lst.items})
     part = box.part or TITLE
     kind = lst.kind_of(part)
     if kind == "long_text":
@@ -1036,6 +1098,7 @@ def _list_content(box: TemplateField, question: TemplateField, value: Value, con
             if isinstance(heading, str) and heading.strip():
                 paragraphs.append(BoxParagraph(text=heading.strip(), bold=True))
             paragraphs.extend(box_paragraphs(markdown_to_blocks(text)))
+        paragraphs.extend(BoxParagraph(text=o) for o in own)
         return paragraphs or None
     if kind == "lines":
         strings = [line for item in items for line in item.value(part) if isinstance(line, str) and line.strip()]
@@ -1043,7 +1106,7 @@ def _list_content(box: TemplateField, question: TemplateField, value: Value, con
         strings = [v.strip() for item in items if isinstance(v := item.value(part), str) and v.strip()]
     else:
         return None
-    return _strings_print(strings, box.print_as)
+    return _strings_print(strings + own, box.print_as)
 
 
 def _strings_print(strings: list[str], print_as: PrintAs | None) -> BoxContent | None:

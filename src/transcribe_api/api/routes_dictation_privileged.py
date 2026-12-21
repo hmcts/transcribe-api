@@ -31,7 +31,7 @@ from pydantic import Field as PydanticField
 from sqlmodel import Session, select
 from starlette.background import BackgroundTask
 
-from transcribe_api import jurisdiction_templates, jurisdictions_admin, setting_history
+from transcribe_api import jurisdiction_templates, jurisdictions_admin, legal_text_history, setting_history
 from transcribe_api.api.routes_jurisdictions import (
     AvailableTemplate,
     JurisdictionWording,
@@ -111,7 +111,11 @@ def _editable_content(change: WordingChange) -> dict[str, Any]:
 
 
 def _write_content(change: WordingChange, data: dict[str, Any]) -> None:
+    """Save the changed wording, and what it changes in its history (DIAAT-527): compared
+    with the wording as it is, read again under the change's lock, and committed with it."""
     try:
+        before = document_content_in(change.session, change.jurisdiction.id)
+        legal_text_history.record(change.session, change.jurisdiction.id, before, data, change.user.id)
         save_document_content_in(change.session, change.jurisdiction.id, data)
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"Unable to persist document content: {exc}") from exc
@@ -454,6 +458,52 @@ def delete_content_item(list_id: str, item_id: str, scope: WordingChange = Depen
     _record_content_change(scope, "deleted content list item", f"{list_id}/{item_id}")
 
 
+class LegalTextSaver(BaseModel):
+    id: str
+    email: str
+    name: str | None
+
+
+class LegalTextChangeRecord(BaseModel):
+    """One thing a save changed (legal_text_history.changes)."""
+
+    list_id: str
+    list_name: str
+    item_id: str | None
+    item_title: str | None
+    change: Literal["added", "deleted", "changed"]
+    field: str
+    before: str | list[str] | bool | None
+    after: str | list[str] | bool | None
+
+
+class LegalTextSave(BaseModel):
+    number: int
+    saved_at: datetime
+    saved_by: LegalTextSaver | None
+    changes: list[LegalTextChangeRecord]
+
+
+class LegalTextHistoryResponse(BaseModel):
+    saves: list[LegalTextSave]
+    # Older saves remain: ask with ``before`` the last one's number.
+    more: bool
+
+
+@router.get("/document-content/history", response_model=LegalTextHistoryResponse)
+def get_legal_text_history(
+    before: Annotated[int | None, Query(ge=1)] = None,
+    limit: Annotated[int, Query(ge=1, le=legal_text_history.MAX_PAGE)] = 50,
+    scope: LegalWordingScope = Depends(_LEGAL_WORDING_READ),
+) -> LegalTextHistoryResponse:
+    """Who changed the jurisdiction's legal wording, when, and what each list, part and
+    item was before and became (DIAAT-527): newest first, ``limit`` saves at a time, older
+    than number ``before`` if given."""
+    with Session(get_engine()) as session:
+        saves, more = legal_text_history.history(session, scope.jurisdiction.id, before=before, limit=limit)
+    return LegalTextHistoryResponse(saves=[LegalTextSave.model_validate(s) for s in saves], more=more)
+
+
 @router.put("/document-content/lists/{list_id}/order", status_code=204)
 def order_content_items(
     list_id: str, payload: ItemOrder, scope: WordingChange = Depends(_WORDING_WRITE)
@@ -537,6 +587,7 @@ JURISDICTION_NOT_READY = "jurisdiction_not_ready"
 TEMPLATE_NOT_READY = "template_not_ready"
 SIGN_OFF_REQUIRED = "sign_off_required"
 TEMPLATE_VALUES_INVALID = "template_values_invalid"
+TEMPLATE_NOT_DRAFT = "template_not_draft"
 
 
 @contextmanager
@@ -554,6 +605,10 @@ def _admin_errors():
         raise HTTPException(
             status_code=400,
             detail={"code": TEMPLATE_VALUES_INVALID, "message": str(exc), "problems": exc.problems},
+        ) from None
+    except jurisdiction_templates.TemplateNotDraftError as exc:  # DIAAT-528: live or in test
+        raise HTTPException(
+            status_code=409, detail={"code": TEMPLATE_NOT_DRAFT, "message": str(exc), "stage": exc.stage}
         ) from None
     except jurisdictions_admin.NotReadyError as exc:  # DIAAT-345: what is missing
         raise HTTPException(
@@ -1163,7 +1218,8 @@ def admin_delete_template(
     template_id: UUID,
     admin_user: User = Depends(_TEMPLATE_ADMIN),
 ) -> None:
-    """Delete a template. Documents already made from it are kept."""
+    """Delete a template. Documents already made from it are kept. Only a draft: one that is
+    live or in test is refused (409 ``template_not_draft``, DIAAT-528)."""
     assert_jurisdiction_in_scope(admin_user, code)
     _admin_session_run(lambda s: jurisdiction_templates.delete_template(s, code, template_id))
     _audit_template_change("template.delete", admin_user, code, str(template_id), {})

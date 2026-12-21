@@ -129,6 +129,7 @@ the shared routes.)
 | `POST` | `/api/admin/document-content/legal-frameworks` | `legal_text.manage` | LTM |
 | `DELETE` | `/api/admin/document-content/legal-frameworks/{item_id}` | `legal_text.manage` | LTM |
 | `PUT` | `/api/admin/document-content/anonymity-statuses/{item_id}` | `legal_text.manage` | LTM |
+| `GET` | `/api/admin/document-content/history` | `legal_text.manage` | LTM |
 | `GET` | `/api/admin/users` | `users.manage` or `jurisdiction_admin.assign` or `jurisdiction_super_admin.assign` | JA, JSA, sysadmin |
 | `POST` | `/api/admin/assignments` | `users.manage` or `jurisdiction_admin.assign` or `jurisdiction_super_admin.assign` (the rules decide which role) | JA, JSA, sysadmin |
 | `DELETE` | `/api/admin/assignments/{assignment_id}` | as `POST /api/admin/assignments` | JA, JSA, sysadmin |
@@ -150,7 +151,7 @@ the shared routes.)
 | `PUT` | `/api/admin/jurisdictions/{code}/templates/{template_id}` | `templates.manage` | JA |
 | `GET` | `/api/admin/jurisdictions/{code}/templates/{template_id}/form` | `templates.manage` | JA |
 | `POST` | `/api/admin/jurisdictions/{code}/templates/{template_id}/preview` | `templates.manage` | JA |
-| `DELETE` | `/api/admin/jurisdictions/{code}/templates/{template_id}` | `templates.manage` | JA |
+| `DELETE` | `/api/admin/jurisdictions/{code}/templates/{template_id}` | `templates.manage` (a draft only: 409 `template_not_draft` otherwise, DIAAT-528) | JA |
 | `GET` | `/api/admin/jurisdictions/{code}/wording` | `jurisdiction.wording.edit` | JSA |
 | `PUT` | `/api/admin/jurisdictions/{code}/wording` | `jurisdiction.wording.edit` | JSA |
 | `POST` | `/api/telemetry` | `app.access` | Judge, LTM, JA, JSA |

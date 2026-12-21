@@ -105,6 +105,9 @@ class TemplateFormField(BaseModel):
     # A Same as another box box repeating a question: that question's tag. The form
     # starts it with the answer given there; the judge can change it.
     same_as: str | None = None
+    # DIAAT-526: Choose one or Choose several also offers "Other", for the judge's own
+    # text: sent as the answer itself (a string, or one more entry in the list).
+    other: bool = False
 
 
 class TemplateSection(BaseModel):
@@ -163,6 +166,7 @@ def template_forms(
                     prefill=f.prefill,
                     hide_label=f.hide_label,
                     same_as=f.same_as,
+                    other=f.other,
                 )
             )
         sections = [

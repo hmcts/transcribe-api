@@ -110,6 +110,30 @@ Every change is audited as `jurisdiction.edit` with
 `detail = {"code", "fields": ["legal_wording"], "change", "item"}` (the item's id, never
 the wording).
 
+## History (DIAAT-527)
+
+Every save in the Legal Text Manager is also kept in its jurisdiction's history
+(`legal_text_change`, `legal_text_history.py`): who saved it, when, and what it changed,
+each list, part and item with what it was and what it became (the previous and updated
+text, lines, or yes/no for retired). It is worked out from the wording as it was and as it
+is saved, under the save's lock and in its transaction, so it is committed with the save or
+not at all. A save that changes nothing, or is refused, adds nothing. Names are kept as
+they were when saved: a later rename or delete adds a save and never changes an earlier
+one, and nothing is ever removed. An item or list deleted keeps everything it held, and
+a part removed keeps the text each item held in it. A new order of items or parts is told
+by their names.
+
+`GET /api/admin/document-content/history?before=&limit=` -> 200
+`{"saves": [{"number", "saved_at", "saved_by": {"id", "email", "name"} | null, "changes":
+[{"list_id", "list_name", "item_id", "item_title", "change": "added" | "deleted" |
+"changed", "field", "before", "after"}]}], "more": bool}`: newest first, `limit` saves
+(1 to 100, 50 by default), older than number `before` if given; `more` says older ones
+remain. `legal_text.manage`, the jurisdiction the tab works in, as the other routes. The
+admin area shows it on the Legal Text Manager page's History tab.
+
+The history starts with the release that adds it; saves by the previous release's pods
+while it rolls out are not recorded.
+
 ## Judges: the form
 
 `GET /api/document-content` (judge route, unchanged path) returns the **active
