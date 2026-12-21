@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import threading
 from contextlib import nullcontext
 from datetime import UTC, datetime, timedelta
@@ -18,6 +19,7 @@ from sqlmodel import Session
 from tests.unit.jurisdiction_fixtures import IAC_JURISDICTION_ID
 from tests.unit.recording.unit.async_upload_helpers import USER_ID, add_job, new_engine
 from tests.unit.recording.unit.model_stream_helpers import LONG_PIECE, SPOKEN, FakeStream, fake_model
+from tests.unit.recording.unit.section_helpers import ON_THE_PAGE, section
 from transcribe_api.api import routes_recording
 from transcribe_api.api.app import create_app
 from transcribe_api.api.routes_recording import _announcements_on, limiter
@@ -42,6 +44,7 @@ OTHER_JURISDICTION = UUID("00000000-0000-4000-8000-0000000000c3")
 T0 = datetime(2026, 11, 2, 9, 0, tzinfo=UTC)
 OCTET = {"Content-Type": "application/octet-stream"}
 QUESTION = "What did the appellant say?"
+NEARLY_A_PIECE = "The rota was changed on the Monday and the drivers were told by message that evening. " * 17
 
 
 @pytest.fixture
@@ -289,13 +292,26 @@ def test_the_model_reads_the_transcript_as_the_judge_sees_it(client, engine, mod
     assert "Ms Okafor: Ms Okafor's words" in told
     assert "the court will now rise" not in told
     assert "the snow fell" in told
-    assert "emptied" not in told
+    assert "[4]" not in told
     assert told.startswith(
         f"{hearing_assistant.ALL} There is no transcript of Day 2, so this is not the whole hearing.\n"
     )
     assert "] Day 2," not in told
     (view,) = _rows(audit_capture, "transcript.view")
     assert view["detail"] == {"via": "ask", "job_ids": [str(read.id)]}
+
+
+def test_passages_are_read_and_quoted_as_the_page_shows_them(client, engine, model, switched_on):
+    shown = [page["shown"] for page in ON_THE_PAGE]
+    model.stream = FakeStream([LONG_PIECE, *(f"[{n}]" for n in range(1, len(shown) + 1))])
+    hearing_id = _hearing(engine)
+    _day(engine, hearing_id, [section(**page["section"], id=page["case"]).model_dump() for page in ON_THE_PAGE])
+
+    events = _events(_ask(client, hearing_id))
+
+    told = model.calls[0]["messages"][1]["content"]
+    assert re.findall(r"^\[\d+\] Day 1, 0:00, Judge: (.*)$", told, re.MULTILINE) == shown
+    assert [source["text"] for source in events[-2]["sources"]] == shown
 
 
 def test_days_are_named_as_the_page_names_them(client, engine, model, switched_on):
@@ -381,15 +397,54 @@ def test_which_words_need_checking_names_the_words_recognised_with_low_confidenc
     assert model.calls == []
 
 
+@pytest.mark.parametrize(
+    ("text", "heard", "corrections", "quoted"),
+    [
+        pytest.param(
+            f"Good morning. {NEARLY_A_PIECE}{NEARLY_A_PIECE}The van left at 10:00.",
+            f"good morning {NEARLY_A_PIECE}{NEARLY_A_PIECE}the van left at ten:0.4 o'clock:0.4",
+            ((0, 1, "Good afternoon."),),
+            "The van left at 10:00.",
+            id="another-word-corrected",
+        ),
+        pytest.param(
+            f"{NEARLY_A_PIECE}{NEARLY_A_PIECE}They left the depot. The kestrel sign was up.",
+            f"{NEARLY_A_PIECE}{NEARLY_A_PIECE}they left the depot:0.4 the:0.4 kestrel:0.4 sign was up:0.4",
+            (),
+            "They left the depot.",
+            id="unsure-words-across-two-pieces",
+        ),
+        pytest.param(
+            f"The kestrel flew. {NEARLY_A_PIECE}The kestrel sign was up.",
+            f"the kestrel flew {NEARLY_A_PIECE}the kestrel:0.4 sign was up",
+            (),
+            "The kestrel sign was up.",
+            id="the-same-word-heard-surely-before",
+        ),
+    ],
+)
+def test_which_words_need_checking_quotes_the_piece_of_a_long_passage_where_they_are(
+    client, engine, model, switched_on, text, heard, corrections, quoted
+):
+    hearing_id = _hearing(engine)
+    _day(engine, hearing_id, [section(text, heard, corrections).model_dump()])
+
+    events = _events(_ask(client, hearing_id, "Which words need checking?"))
+
+    (source,) = events[1]["sources"]
+    assert source["text"].endswith(quoted)
+    assert len(source["text"]) <= hearing_assistant.MAX_PASSAGE_CHARS
+
+
 def test_the_words_to_check_are_named_once_each_without_the_punctuation_after_them():
     words = [WordInfo(**word) for word in _heard(the=0.9, rota=0.3, was=0.9, his=0.9, rota_=0.3, or_=0.9, er=0.3)]
     entry = DialogueEntry(
         id="seg_1", speaker="Judge", text="The rota was his rota. Or ...", start_time=1.0, end_time=1.5, words=words
     )
 
-    segment = routes_recording._segment_to_ask_about(USER_ID, "Day 1", entry, entry.text, 0.65)
+    segment = routes_recording._segment_to_ask_about(USER_ID, "Day 1", entry, 0.65)
 
-    assert (segment.check_words, segment.unsure_words) == (True, ("rota",))
+    assert (segment.check_words, segment.unsure_words, segment.first_unsure_at) == (True, ("rota",), len("The "))
 
 
 def test_a_section_reviewed_since_has_no_words_to_check_whatever_their_confidence():
@@ -402,7 +457,7 @@ def test_a_section_reviewed_since_has_no_words_to_check_whatever_their_confidenc
         reviewed.model_copy(update={"accepted": True}),
         reviewed.model_copy(update={"corrected_text": "Rowan"}),
     ):
-        segment = routes_recording._segment_to_ask_about(USER_ID, "Day 1", entry, "Rowan", 0.65)
+        segment = routes_recording._segment_to_ask_about(USER_ID, "Day 1", entry, 0.65)
         assert (segment.check_words, segment.unsure_words) == (False, ())
 
 
@@ -425,7 +480,7 @@ def test_a_section_still_to_review_names_only_the_words_the_page_marks_as_unsure
     text_corrected = merged.model_copy(update={"corrected_text": "Kessel lane"})
 
     for entry, named in ((merged, ("kestrel lane",)), (word_corrected, ("lane",)), (text_corrected, ())):
-        segment = routes_recording._segment_to_ask_about(USER_ID, "Day 1", entry, entry.effective_text(), 0.65)
+        segment = routes_recording._segment_to_ask_about(USER_ID, "Day 1", entry, 0.65)
         assert (segment.check_words, segment.unsure_words) == (True, named)
 
 

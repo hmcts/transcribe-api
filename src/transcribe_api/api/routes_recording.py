@@ -114,7 +114,7 @@ from transcribe_api.domain.models_recording import (
     merge_dialogue_entries,
 )
 from transcribe_api.domain.rate_limits import RateLimit, limit_reached
-from transcribe_api.domain.unsure_words import unsure_words
+from transcribe_api.domain.unsure_words import shown_runs
 from transcribe_api.runtime.blob_recording import AsyncAzureBlobManager
 from transcribe_api.runtime.db_recording import get_engine, get_session
 from transcribe_api.runtime.security_events import (
@@ -2925,9 +2925,10 @@ def _hearing_to_ask_about(
                 continue
             read.append(str(each.id))
             segments += [
-                _segment_to_ask_about(each.id, name, entry, text, threshold)
+                segment
                 for entry in entries
-                if entry.kind != ANNOUNCEMENT and (text := entry.effective_text().strip())
+                if entry.kind != ANNOUNCEMENT
+                and (segment := _segment_to_ask_about(each.id, name, entry, threshold)).text
             ]
         if read:
             audit.detail.update({"via": "ask", "job_ids": read})
@@ -2940,9 +2941,15 @@ def _hearing_to_ask_about(
 
 
 def _segment_to_ask_about(
-    day_id: UUID, day: str, entry: DialogueEntry, text: str, threshold: float
+    day_id: UUID, day: str, entry: DialogueEntry, threshold: float
 ) -> hearing_assistant.Segment:
-    unsure = unsure_words(entry, threshold)
+    runs = shown_runs(entry, threshold)
+    first_at: dict[str, int] = {}
+    at = 0
+    for run in runs:
+        if run.unsure and (named := run.text.strip(".,?!;:")):
+            first_at.setdefault(named, at)
+        at += len(run.text) + 1
     needs_review = (confidence := entry.review_confidence()) is not None and confidence < threshold
     return hearing_assistant.Segment(
         day_id,
@@ -2950,9 +2957,10 @@ def _segment_to_ask_about(
         entry.id,
         entry.start_time,
         entry.speaker,
-        text,
-        check_words=bool(unsure) or needs_review,
-        unsure_words=tuple(dict.fromkeys(named for words in unsure if (named := words.strip(".,?!;:")))),
+        " ".join(run.text for run in runs),
+        check_words=any(run.unsure for run in runs) or needs_review,
+        unsure_words=tuple(first_at),
+        first_unsure_at=next(iter(first_at.values()), 0),
     )
 
 

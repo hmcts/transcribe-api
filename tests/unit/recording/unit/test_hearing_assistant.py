@@ -850,7 +850,8 @@ def test_not_found_names_the_words_searched_for_as_the_judge_wrote_them_each_onc
 
 
 def _to_check(n: int, text: str, *unsure: str, day: UUID = DAY_1, named: str = "Day 1") -> Segment:
-    return replace(_segment(n, text, day=day, named=named), check_words=True, unsure_words=unsure)
+    at = text.index(unsure[0]) if unsure else 0
+    return replace(_segment(n, text, day=day, named=named), check_words=True, unsure_words=unsure, first_unsure_at=at)
 
 
 @pytest.mark.parametrize(
@@ -940,17 +941,15 @@ async def test_which_words_need_checking_says_which_days_have_no_transcript_yet(
     assert to_check[0]["text"].split("\n")[1:] == ['- "rota": Speaker 2 at 0:10 [1]', said]
 
 
-async def test_which_words_need_checking_cites_the_piece_of_a_long_passage_that_shows_the_word(model):
-    long = "Morning. " * 200 + "The Kestrel arrived late."
-    within = "Kites flew. " * 150 + "A kite fell."
-    segments = [_to_check(1, long, "Kestrel"), _to_check(2, long, "kite"), _to_check(3, within, "kite")]
+async def test_which_words_need_checking_cites_the_piece_of_a_long_passage_that_shows_the_first_of_them(model):
+    long = "Dawn. " + "Morning. " * 200 + "The Kestrel arrived late."
+    segments = [_to_check(1, long, "Kestrel", "Dawn"), _to_check(2, long)]
 
     events = await _events("Which words need checking?", segments)
 
-    first, second, third = events[1]["sources"]
+    first, none_named = events[1]["sources"]
     assert "Kestrel" in first["text"] and len(first["text"]) <= hearing_assistant.MAX_PASSAGE_CHARS
-    assert second["text"].startswith("Morning.")
-    assert third["text"].endswith("A kite fell.")
+    assert none_named["text"].startswith("Dawn.")
 
 
 async def test_a_question_about_checking_words_that_isnt_which_need_checking_goes_to_the_model(model):

@@ -133,6 +133,7 @@ class Segment:
     text: str
     check_words: bool = False
     unsure_words: tuple[str, ...] = ()
+    first_unsure_at: int = 0
 
 
 @dataclass(frozen=True)
@@ -172,13 +173,13 @@ def _pieces(segment: Segment) -> list[Segment]:
     while left > MAX_PASSAGE_CHARS:
         # Never all that's left: reading it again for every piece makes a long segment quadratic.
         head = _head(text[start : start + MAX_PASSAGE_CHARS + 1])
-        pieces.append(replace(segment, text=head))
+        pieces.append(replace(segment, text=head, first_unsure_at=segment.first_unsure_at - start))
         start += len(head)
         left -= len(head.translate(_ESCAPES))
         if text.startswith(" ", start):
             start += 1
             left -= 1
-    return [*pieces, replace(segment, text=text[start:])]
+    return [*pieces, replace(segment, text=text[start:], first_unsure_at=segment.first_unsure_at - start)]
 
 
 def _head(text: str) -> str:
@@ -380,13 +381,7 @@ def _words_to_check(transcript: Transcript) -> list[dict[str, object]]:
 
 
 def _piece_to_check(segment: Segment) -> Segment:
-    pieces = _pieces(segment)
-    for word in segment.unsure_words:
-        shown = re.compile(rf"(?<!\w){re.escape(word)}(?!\w)", re.IGNORECASE)
-        for piece in pieces:
-            if shown.search(piece.text):
-                return piece
-    return pieces[0]
+    return next(piece for piece in _pieces(segment) if piece.first_unsure_at < len(piece.text))
 
 
 def _not_counted(missing: tuple[str, ...]) -> str:
