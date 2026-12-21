@@ -27,7 +27,12 @@ from transcribe_api.domain.models_recording import DialogueEntry, new_segment_id
 ANNOUNCEMENT = "announcement"
 SPEECH = "speech"
 
-KNOWN_WORDINGS: tuple[str, ...] = ("Waiting for the conference host to join",)
+# The transcription can split the message in two, each half a phrase of its own.
+KNOWN_WORDINGS: tuple[str, ...] = (
+    "Waiting for the conference host to join",
+    "Waiting for the conference",
+    "Host to join",
+)
 
 _APOSTROPHES = re.compile(r"['’]")
 _NOT_A_WORD = re.compile(r"[^\w\s]")

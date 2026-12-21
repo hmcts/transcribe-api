@@ -40,6 +40,8 @@ class TestRepeats:
             "waiting for the conference host to join",
             "WAITING FOR THE CONFERENCE HOST TO JOIN!",
             "Waiting, for the conference host to join...",
+            "Waiting for the conference.",
+            "Host to join.",
         ],
     )
     def test_a_known_wording_counts_once_whatever_its_case_and_punctuation(self, text):
@@ -55,6 +57,7 @@ class TestRepeats:
             "Good morning.",
             "Waiting for the conference host",
             "We are waiting for the conference host to join.",
+            "We are waiting for the conference.",
             "Waiting for the conference host to join. Can you hear me?",
             "Waiting for the conference toast to join.",
             "Can you hear me? Can you hear me? Can you hear me?",
@@ -70,6 +73,17 @@ class TestClassify:
 
         assert section["kind"] == ANNOUNCEMENT
         assert section["repeat_count"] == 40
+
+    def test_a_message_split_between_two_phrases_is_an_announcement(self):
+        [section] = classify(
+            stored(
+                azure_phrase("Waiting for the conference.", 5.0, VOICE),
+                azure_phrase("Host to join.", 7.0, VOICE),
+            )
+        )
+
+        assert section["kind"] == ANNOUNCEMENT
+        assert [line.text for line in heard(section)] == ["Waiting for the conference.", "Host to join."]
 
     def test_speech_is_returned_as_it_was_given(self):
         entries = stored(
