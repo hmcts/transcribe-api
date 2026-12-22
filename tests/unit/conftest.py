@@ -56,6 +56,7 @@ TEST_ENV: dict[str, str] = {
     "APP_JWT_SIGNING_KEY": "test-benchnotes-signing-key-0123456789abcdef",  # pragma: allowlist secret
     "APP_JWT_TTL_SECONDS": "300",
     "DISABLE_FASTAPI_INSTRUMENTATION": "true",
+    "LITELLM_LOCAL_MODEL_COST_MAP": "True",
     "RUN_WORKERS": "false",
     # The fallback when no feature flag row is stored: pinned so a runner's
     # DICTATION_ENABLED=false cannot turn dictation off for the whole suite.

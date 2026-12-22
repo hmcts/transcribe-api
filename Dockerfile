@@ -62,6 +62,9 @@ COPY alembic.ini pyproject.toml /opt/app/
 ENV PYTHONPATH=/opt/deps:/opt/app \
     PYTHONUNBUFFERED=1
 
+# Without this, litellm fetches its price list from GitHub each time the app starts.
+ENV LITELLM_LOCAL_MODEL_COST_MAP=True
+
 WORKDIR /opt/app
 
 # The base image's entrypoint is the interpreter, so CMD starts at "-m".
