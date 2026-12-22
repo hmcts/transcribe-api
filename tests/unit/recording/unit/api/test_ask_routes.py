@@ -22,11 +22,18 @@ from transcribe_api.api import routes_recording
 from transcribe_api.api.app import create_app
 from transcribe_api.api.routes_recording import _announcements_on, limiter
 from transcribe_api.domain import feature_flags, hearing_assistant
-from transcribe_api.domain.auth import app_token
 from transcribe_api.domain.auth.app_token import Context
 from transcribe_api.domain.auth.auth_models_recording import AuthenticatedUser
 from transcribe_api.domain.auth.dependencies_recording import get_current_user
-from transcribe_api.domain.models_recording import DialogueEntry, Hearing, JobStatus, User, WordCorrection, WordInfo
+from transcribe_api.domain.models_recording import (
+    DialogueEntry,
+    Hearing,
+    JobStatus,
+    RateLimitCount,
+    User,
+    WordCorrection,
+    WordInfo,
+)
 from transcribe_api.runtime import settings_dictation
 from transcribe_api.runtime.settings_recording import get_settings
 
@@ -57,15 +64,17 @@ def model(monkeypatch):
     return fake_model(monkeypatch)
 
 
-@pytest.fixture
-def client(engine, monkeypatch):
-    limiter.reset()
-    app = create_app()
-    user = AuthenticatedUser(
-        db_user=User(id=USER_ID, azure_user_id="oid", email="judge@example.test", role="Judge", name="Ivy Judge"),
+def _judge(user_id: UUID) -> AuthenticatedUser:
+    return AuthenticatedUser(
+        db_user=User(id=user_id, azure_user_id="oid", email="judge@example.test", role="Judge", name="Ivy Judge"),
         ctx=Context("IAC", "Judge"),
     )
-    app.dependency_overrides[get_current_user] = lambda: user
+
+
+@pytest.fixture
+def client(engine, monkeypatch):
+    app = create_app()
+    app.dependency_overrides[get_current_user] = lambda: _judge(USER_ID)
     monkeypatch.setattr(routes_recording, "get_engine", lambda: engine)
     return TestClient(app, raise_server_exceptions=False)
 
@@ -96,15 +105,16 @@ def _entry(n: int, text: str, **fields) -> dict:
     }
 
 
+def _heard(**confidences: float) -> list[dict]:
+    return [
+        {"text": word, "start_time": 1.0 + n / 10, "end_time": 1.1 + n / 10, "confidence": confidence}
+        for n, (word, confidence) in enumerate(confidences.items())
+    ]
+
+
 def _ask(client, hearing_id, question: str = QUESTION, headers: dict = OCTET):
     body = json.dumps({"question": question}).encode()
     return client.post(f"/api/v1/hearings/{hearing_id}/ask", content=body, headers=headers)
-
-
-def _bearer(user_id: UUID) -> dict:
-    judge = Context("IAC", "Judge")
-    token = app_token.mint(user_id, sysadmin=False, assignments=[judge], ctx=judge)[0]
-    return OCTET | {"Authorization": f"Bearer {token}"}
 
 
 def _events(response) -> list[dict]:
@@ -312,10 +322,11 @@ def test_each_source_names_its_day_and_says_whether_its_words_still_need_checkin
             _entry(2, "Heard faintly.", confidence=0.4),
             _entry(3, "Heard faintly, then accepted.", confidence=0.4, accepted=True),
             _entry(4, "Heard faintly.", confidence=0.4, corrected_text="Heard faintly, then corrected."),
+            _entry(5, "All but a word.", words=_heard(all=0.9, but=0.9, a=0.9, word=0.4)),
         ],
     )
     _day(engine, hearing_id, [_entry(1, "Heard faintly on day two.", confidence=0.4)], created=T0 + timedelta(days=1))
-    model.stream = FakeStream(["All of it [1][2][3][4][5]."])
+    model.stream = FakeStream(["All of it [1][2][3][4][5][6]."])
 
     (sources,) = [event["sources"] for event in _events(_ask(client, hearing_id)) if event["type"] == "sources"]
 
@@ -324,6 +335,7 @@ def test_each_source_names_its_day_and_says_whether_its_words_still_need_checkin
         ("Day 1", "seg_2", True),
         ("Day 1", "seg_3", False),
         ("Day 1", "seg_4", False),
+        ("Day 1", "seg_5", True),
         ("Day 2", "seg_1", True),
     ]
 
@@ -347,16 +359,14 @@ def test_words_need_checking_below_the_threshold_set_for_the_environment(
 
 def test_which_words_need_checking_names_the_words_recognised_with_low_confidence(client, engine, model, switched_on):
     hearing_id = _hearing(engine)
-    words = [
-        {"text": text, "start_time": 1.0 + n / 10, "end_time": 1.1 + n / 10, "confidence": confidence}
-        for n, (text, confidence) in enumerate([("ms", 0.9), ("rowan", 0.38), ("is", 0.65), ("here", 0.6)])
-    ]
+    words = _heard(ms=0.9, rowan=0.38, is_=0.65, here=0.6)
     _day(
         engine,
         hearing_id,
         [
-            _entry(1, "Ms Rowan is here.", confidence=0.5, words=words),
-            _entry(2, "Ms Rowan is here.", confidence=0.5, words=words, accepted=True),
+            _entry(1, "Ms Rowan is here.", words=words),
+            _entry(2, "Ms Rowan is here.", words=words, accepted=True),
+            _entry(3, "Heard faintly.", confidence=0.5),
         ],
     )
 
@@ -364,30 +374,22 @@ def test_which_words_need_checking_names_the_words_recognised_with_low_confidenc
 
     assert events[0] == {
         "type": "text",
-        "text": '1 passage has words we weren\'t sure about:\n- "Rowan", "here": Speaker 1 at 0:01 [1]',
+        "text": "2 passages have words we weren't sure about:\n"
+        '- "Rowan", "here": Speaker 1 at 0:01 [1]\n'
+        "- Speaker 1 at 0:03 [2]",
     }
     assert model.calls == []
 
 
-@pytest.mark.parametrize(
-    ("recognised", "text", "named"),
-    [
-        (["rowan", "hale"], "Ms Rowan and Mr Hale, sir.", ("Rowan", "Hale")),
-        (["the", "rota", "the"], "The rota and the pay.", ("The", "rota")),
-        (["color"], "The colour of the van.", ("colour",)),
-        (["twenty", "three"], "It was 23 minutes.", ("twenty", "three")),
-        (["mar"], "Ms Marsh is here.", ("mar",)),
-    ],
-)
-def test_the_words_to_check_are_named_as_the_text_shows_them_where_it_does_each_once(recognised, text, named):
-    words = [WordInfo(text=word, start_time=1.0, end_time=1.5, confidence=0.3) for word in recognised]
+def test_the_words_to_check_are_named_once_each_without_the_punctuation_after_them():
+    words = [WordInfo(**word) for word in _heard(the=0.9, rota=0.3, was=0.9, his=0.9, rota_=0.3, or_=0.9, er=0.3)]
     entry = DialogueEntry(
-        id="seg_1", speaker="Judge", text=text, start_time=1.0, end_time=1.5, confidence=0.3, words=words
+        id="seg_1", speaker="Judge", text="The rota was his rota. Or ...", start_time=1.0, end_time=1.5, words=words
     )
 
-    segment = routes_recording._segment_to_ask_about(USER_ID, "Day 1", entry, text, 0.65)
+    segment = routes_recording._segment_to_ask_about(USER_ID, "Day 1", entry, entry.text, 0.65)
 
-    assert segment.unsure_words == named
+    assert (segment.check_words, segment.unsure_words) == (True, ("rota",))
 
 
 def test_a_section_reviewed_since_has_no_words_to_check_whatever_their_confidence():
@@ -422,7 +424,7 @@ def test_a_section_still_to_review_names_only_the_words_the_page_marks_as_unsure
     )
     text_corrected = merged.model_copy(update={"corrected_text": "Kessel lane"})
 
-    for entry, named in ((merged, ("kestrel", "lane")), (word_corrected, ("lane",)), (text_corrected, ())):
+    for entry, named in ((merged, ("kestrel lane",)), (word_corrected, ("lane",)), (text_corrected, ())):
         segment = routes_recording._segment_to_ask_about(USER_ID, "Day 1", entry, entry.effective_text(), 0.65)
         assert (segment.check_words, segment.unsure_words) == (True, named)
 
@@ -696,25 +698,59 @@ def test_the_api_description_gives_the_questions_body(client):
     assert "$ref" not in json.dumps(body)
 
 
-def test_a_judge_may_ask_twenty_questions_an_hour(client, engine, model, switched_on):
+def test_a_judge_may_ask_twenty_questions_an_hour_whichever_copy_of_the_api_answers(
+    client, engine, model, switched_on, caplog
+):
     hearing_id = _hearing(engine)
     _day(engine, hearing_id, [_entry(1, SPOKEN)])
 
     assert [_ask(client, hearing_id).status_code for _ in range(20)] == [200] * 20
+    # As in the memory of a copy that hasn't been asked yet.
+    limiter.reset()
     assert _ask(client, hearing_id).status_code == 429
+    assert "over the limit ask_hour" in caplog.text
+
+
+def test_a_judge_may_ask_a_hundred_questions_a_day(client, engine, model, switched_on):
+    hearing_id = _hearing(engine)
+    _day(engine, hearing_id, [_entry(1, SPOKEN)])
+    assert _ask(client, hearing_id).status_code == 200
+    with Session(engine) as session:
+        hour, day = (session.get(RateLimitCount, (USER_ID, name)) for name in ("ask_hour", "ask_day"))
+        assert day.resets_at - hour.resets_at == timedelta(hours=23)
+        day.used = 99
+        session.commit()
+
+    assert [_ask(client, hearing_id).status_code for _ in range(2)] == [200, 429]
+
+
+def test_a_question_that_cannot_be_read_is_counted(client, engine, model, switched_on):
+    hearing_id = _hearing(engine)
+    _day(engine, hearing_id, [_entry(1, SPOKEN)])
+
+    assert [_ask(client, hearing_id, question=" ").status_code for _ in range(21)] == [422] * 20 + [429]
 
 
 def test_a_judges_questions_are_counted_across_all_their_hearings(client, engine, model, switched_on):
-    first, second = _hearing(engine), _hearing(engine)
-    for hearing_id in (first, second):
-        _day(engine, hearing_id, [_entry(1, SPOKEN)])
-    # Every request is signed in as the same Judge; the limit counts by the user in the token.
-    judge, another_judge = _bearer(USER_ID), _bearer(uuid4())
+    first, second, another_judges = _hearing(engine), _hearing(engine), _hearing(engine, user_id=OTHER_USER)
+    for hearing_id, owner in ((first, USER_ID), (second, USER_ID), (another_judges, OTHER_USER)):
+        _day(engine, hearing_id, [_entry(1, SPOKEN)], user_id=owner)
 
-    assert [_ask(client, first, headers=judge).status_code for _ in range(10)] == [200] * 10
-    assert [_ask(client, second, headers=judge).status_code for _ in range(10)] == [200] * 10
-    assert [_ask(client, hearing_id, headers=judge).status_code for hearing_id in (first, second)] == [429, 429]
-    assert _ask(client, first, headers=another_judge).status_code == 200
+    assert [_ask(client, first).status_code for _ in range(10)] == [200] * 10
+    assert [_ask(client, second).status_code for _ in range(10)] == [200] * 10
+    assert [_ask(client, hearing_id).status_code for hearing_id in (first, second)] == [429, 429]
+    client.app.dependency_overrides[get_current_user] = lambda: _judge(OTHER_USER)
+    assert _ask(client, another_judges).status_code == 200
+
+
+def test_a_question_refused_while_the_flag_is_off_is_not_counted(client, engine, model, monkeypatch):
+    hearing_id = _hearing(engine)
+    _day(engine, hearing_id, [_entry(1, SPOKEN)])
+    assert [_ask(client, hearing_id).status_code for _ in range(21)] == [403] * 21
+
+    monkeypatch.setattr(feature_flags, "is_hearing_assistant_enabled", lambda: True)
+
+    assert _ask(client, hearing_id).status_code == 200
 
 
 def test_a_model_that_fails_part_way_ends_the_answer_with_an_error(client, engine, model, switched_on):
