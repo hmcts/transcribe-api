@@ -1,21 +1,25 @@
-"""Ask names the words the hearing page underlines. The page's own tests of this rule are transcribe-web's
-tests/recording/unit/lib/word-alignment.test.ts and display-runs.test.ts."""
+"""Ask reads a section, and names the words underlined in it, as the hearing page shows them. The page's own tests of
+these rules are transcribe-web's tests/recording/unit/lib/word-alignment.test.ts and display-runs.test.ts."""
 
 from __future__ import annotations
 
 import pytest
 
-from transcribe_api.domain.models_recording import DialogueEntry, WordCorrection, WordInfo
-from transcribe_api.domain.unsure_words import unsure_words
+from tests.unit.recording.unit.section_helpers import ON_THE_PAGE, section
+from transcribe_api.domain.models_recording import DialogueEntry
+from transcribe_api.domain.unsure_words import shown_runs
 
 
-def _section(text: str, heard: str, **fields) -> DialogueEntry:
-    """``heard``: the words as recognised, each with its confidence after a colon where that isn't high."""
-    words = [
-        WordInfo(text=word, start_time=n, end_time=n + 1, confidence=float(confidence or 0.95))
-        for n, (word, _, confidence) in enumerate(each.partition(":") for each in heard.split())
-    ]
-    return DialogueEntry(id="seg_1", speaker="Judge", text=text, start_time=0, end_time=9, words=words, **fields)
+def _underlined(entry: DialogueEntry) -> list[str]:
+    return [run.text for run in shown_runs(entry, 0.65) if run.unsure]
+
+
+@pytest.mark.parametrize("page", ON_THE_PAGE, ids=lambda page: page["case"])
+def test_a_section_reads_as_the_page_shows_it(page):
+    entry = section(**page["section"])
+
+    assert " ".join(run.text for run in shown_runs(entry, 0.65)) == page["shown"]
+    assert _underlined(entry) == page["underlined"]
 
 
 @pytest.mark.parametrize(
@@ -49,22 +53,23 @@ def _section(text: str, heard: str, **fields) -> DialogueEntry:
     ],
 )
 def test_the_words_named_are_those_the_page_underlines(text, heard, underlined):
-    assert unsure_words(_section(text, heard), 0.65) == underlined
+    assert _underlined(section(text, heard)) == underlined
 
 
 def test_a_corrected_word_is_no_longer_unsure_and_parts_those_either_side_of_it():
-    section = _section("The kestrel lane depot closed.", "the kestrel:0.4 lane:0.4 depot:0.4 closed")
-    section.word_corrections = [WordCorrection(start_word_index=2, end_word_index=2, text="Lane")]
+    entry = section("The kestrel lane depot closed.", "the kestrel:0.4 lane:0.4 depot:0.4 closed", ((2, 2, "Lane"),))
 
-    assert unsure_words(section, 0.65) == ["kestrel", "depot"]
+    assert _underlined(entry) == ["kestrel", "depot"]
 
 
 @pytest.mark.parametrize("reviewed", [{"accepted": True}, {"corrected_text": "The Kessel depot."}])
 def test_a_section_accepted_or_retyped_has_none(reviewed):
-    assert unsure_words(_section("The kestrel depot.", "the kestrel:0.4 depot", **reviewed), 0.65) == []
+    assert _underlined(section("The kestrel depot.", "the kestrel:0.4 depot", **reviewed)) == []
+
+
+def test_a_section_with_nothing_shown_has_no_place_for_a_correction():
+    assert shown_runs(section("", "um", ((0, 0, "Yes."),)), 0.65) == []
 
 
 def test_a_section_without_word_times_has_none():
-    section = DialogueEntry(id="seg_1", speaker="Judge", text="The depot.", start_time=0, end_time=1, confidence=0.4)
-
-    assert unsure_words(section, 0.65) == []
+    assert _underlined(section("The depot.", confidence=0.4)) == []

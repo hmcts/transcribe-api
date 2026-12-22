@@ -1,0 +1,128 @@
+[
+  {
+    "case": "no corrections",
+    "section": {
+      "text": "Good morning, Ms Ashby. We start at 10:00.",
+      "heard": "good morning ms ashby:0.4 we start at ten:0.4 o'clock:0.5"
+    },
+    "shown": "Good morning, Ms Ashby. We start at 10:00.",
+    "underlined": ["Ashby.", "10:00."]
+  },
+  {
+    "case": "one corrected word",
+    "section": {
+      "text": "Good morning everyone. This is a preliminary hearing.",
+      "heard": "good morning everyone this is a preliminary:0.4 hearing",
+      "corrections": [
+        [6, 6, "case management"]
+      ]
+    },
+    "shown": "Good morning everyone. This is a case management hearing.",
+    "underlined": []
+  },
+  {
+    "case": "several words corrected as one",
+    "section": {
+      "text": "The claim is brought by Miss Rao and Ashby against Harbour Street Bakery Limited.",
+      "heard": "the claim is brought by miss:0.4 rao:0.3 and:0.5 ashby against harbor:0.6 street bakery limited",
+      "corrections": [
+        [5, 7, "Ms Rowan"]
+      ]
+    },
+    "shown": "The claim is brought by Ms Rowan Ashby against Harbour Street Bakery Limited.",
+    "underlined": ["Harbour"]
+  },
+  {
+    "case": "beside a time",
+    "section": {
+      "text": "The van left at 10:00 from the Kestrel Lane depot, not at 09:30.",
+      "heard": "the van left at ten o'clock from the kestrel lane:0.4 depot not at half past nine",
+      "corrections": [
+        [9, 9, "Kessel"]
+      ]
+    },
+    "shown": "The van left at 10:00 from the Kessel Lane depot, not at 09:30.",
+    "underlined": []
+  },
+  {
+    "case": "a time itself",
+    "section": {
+      "text": "The van left at 10:00 from the Kestrel Lane depot.",
+      "heard": "the van left at ten:0.4 o'clock:0.4 from the kestrel lane depot",
+      "corrections": [
+        [4, 5, "10:30"]
+      ]
+    },
+    "shown": "The van left at 10:30 from the Kestrel Lane depot.",
+    "underlined": []
+  },
+  {
+    "case": "two corrections",
+    "section": {
+      "text": "Mr Hail left the depot at 10:00. The rotor was his.",
+      "heard": "mister hail:0.4 left the depot:0.5 at ten o'clock the rotor:0.4 was his",
+      "corrections": [
+        [9, 9, "rota"],
+        [1, 1, "Hale"]
+      ]
+    },
+    "shown": "Mr Hale left the depot at 10:00. The rota was his.",
+    "underlined": ["depot"]
+  },
+  {
+    "case": "two corrections on one shown word",
+    "section": {
+      "text": "PA/0521 was late.",
+      "heard": "p a slash zero five two one was late:0.2",
+      "corrections": [
+        [2, 4, "0522"],
+        [0, 1, "HU"]
+      ]
+    },
+    "shown": "HU 0522 was late.",
+    "underlined": ["late."]
+  },
+  {
+    "case": "corrected and then accepted",
+    "section": {
+      "text": "The Kestrel Lane depot closed.",
+      "heard": "the kestrel:0.4 lane depot:0.4 closed",
+      "accepted": true,
+      "corrections": [
+        [1, 1, "Kessel"]
+      ]
+    },
+    "shown": "The Kessel Lane depot closed.",
+    "underlined": []
+  },
+  {
+    "case": "more words shown than heard",
+    "section": {
+      "text": "The van. It was his.",
+      "heard": "the van:0.4 his",
+      "corrections": [
+        [1, 1, "lorry."]
+      ]
+    },
+    "shown": "The lorry. It was his.",
+    "underlined": []
+  },
+  {
+    "case": "rewritten whole",
+    "section": {
+      "text": "The Kestrel Lane depot closed at 10:00.",
+      "heard": "the kestrel:0.4 lane depot closed at ten o'clock",
+      "corrected_text": "The Kessel Lane depot shut at 10:30."
+    },
+    "shown": "The Kessel Lane depot shut at 10:30.",
+    "underlined": []
+  },
+  {
+    "case": "no word times",
+    "section": {
+      "text": "The Kestrel Lane depot closed at 10:00."
+    },
+    "shown": "The Kestrel Lane depot closed at 10:00.",
+    "underlined": []
+  }
+]
