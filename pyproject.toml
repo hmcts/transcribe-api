@@ -68,7 +68,7 @@ dependencies = [
     "google-auth>=2.52.0",
 
     # --- documents: rendering ---
-    "docxtpl>=0.20.2",
+    "docform>=1.1.0",
     "python-docx>=1.2.0",
     "openpyxl>=3.1.5",
     "mistletoe>=1.5.1",
