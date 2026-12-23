@@ -52,8 +52,6 @@ fields on the Hearing Details form. No code change or release is needed.
   tagged for the first judge (Judge, JudgeName, Judge1...; not Judge2), and proposes a
   box named for a content list as its question, and one named for a list's part as
   printing it.
-- A question the judge answers can be shown without its title (DIAAT-438): it is still
-  asked and filled in as before, and screen readers still read its title.
 - A box left empty (an optional field, a section with nothing dictated, nothing chosen
   from a list) is removed with its paragraph when every box in that paragraph is empty,
   so an unused party or panel member leaves no line behind.
@@ -83,7 +81,7 @@ from xml.etree import ElementTree
 
 from docx import Document
 from docx.oxml.ns import qn
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from transcribe_api.documents.content_lists import (
     LEGAL_FRAMEWORKS,
@@ -383,6 +381,15 @@ class AnswerRule(BaseModel):
     text: str = Field(default="", max_length=10000)
 
 
+# Titles could once be hidden on the judge's form (DIAAT-438); that was removed.
+REMOVED_HIDE_LABEL = "hide_label"
+
+
+def without_hidden_title(field: dict[str, Any]) -> dict[str, Any]:
+    """A stored field as it is now: without ``hide_label``, which no longer does anything."""
+    return {k: v for k, v in field.items() if k != REMOVED_HIDE_LABEL}
+
+
 class TemplateField(BaseModel):
     """What fills one box: as stored with the template and edited in the admin area."""
 
@@ -400,8 +407,6 @@ class TemplateField(BaseModel):
     prefill: Prefill | None = None
     # A written text box's paragraphs, in the order printed (DIAAT-411).
     rules: list[AnswerRule] | None = Field(default=None, max_length=50)
-    # The judge's form shows the question without its title (DIAAT-438).
-    hide_label: bool = False
     # Choose one or Choose several also offers "Other", for the judge's own text (DIAAT-526).
     other: bool = False
     # Content lists. A Choose one or Choose several question takes its options from the
@@ -422,6 +427,15 @@ class TemplateField(BaseModel):
     # A Same as another box box: the tag of the box whose printed content it repeats.
     same_as: str | None = Field(default=None, max_length=200)
 
+    @model_validator(mode="before")
+    @classmethod
+    def _drop_hidden_title(cls, data: Any) -> Any:
+        """Titles can no longer be hidden: a field saved with ``hide_label``, or sent by a
+        page from before its removal, is read without it rather than refused."""
+        if isinstance(data, dict) and REMOVED_HIDE_LABEL in data:
+            data = without_hidden_title(data)
+        return data
+
     def stored(self) -> dict[str, Any]:
         """As kept with the template: the settings added since the first release only when
         set, so pods from before them (extra="forbid") still read every template that does
@@ -439,7 +453,7 @@ class TemplateField(BaseModel):
             "same_as",
         )
         unset = {name for name in optional if getattr(self, name) is None}
-        unset |= {name for name in ("hide_label", "every_question", "other") if not getattr(self, name)}
+        unset |= {name for name in ("every_question", "other") if not getattr(self, name)}
         return self.model_dump(exclude=unset)
 
     @field_validator("options")
@@ -719,7 +733,6 @@ def normalise_fields(fields: list[TemplateField]) -> list[TemplateField]:
                     "empty_text": ((f.empty_text or "").strip() or None) if printing or choice else None,
                     "prefill": f.prefill if f.type == "text" else None,
                     "rules": f.rules if f.type == "written" else None,
-                    "hide_label": f.hide_label and f.type not in NOT_ASKED,
                     "other": f.other and choice,
                     "content_list": f.content_list if choice else None,
                     "question": f.question if f.type == "from_list" else None,
@@ -752,7 +765,6 @@ def asked_copy(f: TemplateField, by_tag: dict[str, TemplateField]) -> TemplateFi
             "label": f.label,
             "required": False,
             "prefill": None,
-            "hide_label": False,
             "same_as": source.tag,
         }
     )

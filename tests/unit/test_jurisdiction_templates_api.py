@@ -518,30 +518,52 @@ def test_a_text_field_can_start_with_the_signed_in_judges_name(as_admin, as_et_j
     assert offered["HearingDate"] is None
 
 
-def test_a_question_can_be_shown_without_its_title(as_admin, as_et_judge):
-    """DIAAT-438: the judge still answers it; only its title is hidden on the form, and
-    on the sample form the admin fills before it goes live."""
+def test_a_hidden_title_sent_by_an_older_page_is_ignored(as_admin, as_et_judge):
+    """Titles can no longer be hidden: ``hide_label`` from a page from before its removal
+    is accepted, not stored, and not on the judge's or the admin's sample form."""
     template = upload(as_admin).json()
     body = complete(template)
-    body["fields"] = [{**f, "hide_label": True} if f["tag"] == "Party1" else f for f in body["fields"]]
-    saved = as_admin.put(f"/api/admin/jurisdictions/ET/templates/{template['id']}", json=body).json()
-
-    stored = {f["tag"]: f for f in saved["fields"]}
-    assert stored["Party1"]["hide_label"] is True
-    assert "hide_label" not in stored["Reference"]  # unchanged for the previous release
+    body["fields"] = [{**f, "hide_label": True} for f in body["fields"]]
+    saved = as_admin.put(f"/api/admin/jurisdictions/ET/templates/{template['id']}", json=body)
+    assert saved.status_code == 200
+    assert all("hide_label" not in f for f in saved.json()["fields"])
     (available,) = as_et_judge.get("/api/jurisdictions/templates").json()
-    shown = {f["tag"]: f["hide_label"] for f in available["fields"]}
-    assert shown["Party1"] is True
-    assert shown["Reference"] is False
+    assert all("hide_label" not in f for f in available["fields"])
     sample = as_admin.get(f"/api/admin/jurisdictions/ET/templates/{template['id']}/form").json()
-    assert {f["tag"]: f["hide_label"] for f in sample["fields"]} == shown
+    assert all("hide_label" not in f for f in sample["fields"])
 
-    body["fields"] = [{**f, "hide_label": False} for f in body["fields"]]
-    body["version"] = saved["version"]
-    shown_again = as_admin.put(f"/api/admin/jurisdictions/ET/templates/{template['id']}", json=body).json()
-    assert all("hide_label" not in f for f in shown_again["fields"])
-    (available,) = as_et_judge.get("/api/jurisdictions/templates").json()
-    assert not any(f["hide_label"] for f in available["fields"])
+
+def test_a_template_saved_while_titles_could_be_hidden_loses_hide_label(as_admin, jurisdiction_db):
+    """A template, and its earlier versions, stored with ``hide_label`` before titles could
+    no longer be hidden: the admin area is shown it without the key, and putting an earlier
+    version back stores it without the key."""
+    template = upload(as_admin).json()
+    saved = as_admin.put(f"/api/admin/jurisdictions/ET/templates/{template['id']}", json=complete(template)).json()
+    hidden = lambda fields: [{**f, "hide_label": True} if f["tag"] == "Party1" else f for f in fields]  # noqa: E731
+    with Session(jurisdiction_db) as session:
+        row = session.get(JurisdictionTemplate, UUID(template["id"]))
+        row.fields = hidden(row.fields)
+        session.add(row)
+        for v in session.exec(select(SettingVersion).where(SettingVersion.object_id == row.id)).all():
+            v.snapshot = {**v.snapshot, "fields": hidden(v.snapshot["fields"])}
+            session.add(v)
+        session.commit()
+
+    (listed,) = as_admin.get("/api/admin/jurisdictions/ET/templates").json()
+    assert all("hide_label" not in f for f in listed["fields"])
+
+    number = max(v["number"] for v in _template_history(as_admin, template["id"]))
+    restored = _restore(as_admin, {**template, "version": saved["version"]}, number)
+    assert restored.status_code == 200, restored.json()
+    assert all("hide_label" not in f for f in restored.json()["fields"])
+    with Session(jurisdiction_db) as session:
+        row = session.get(JurisdictionTemplate, UUID(template["id"]))
+        assert all("hide_label" not in f for f in row.fields)
+    # The history neither lists hide_label as a change nor says putting that version
+    # back again would change something.
+    versions = _template_history(as_admin, template["id"])
+    assert not any("hide_label" in c["setting"] for v in versions for c in v["changes"])
+    assert next(v for v in versions if v["number"] == number)["content_as_now"] is True
 
 
 def test_a_choice_can_offer_other_on_the_judges_form(as_admin, as_et_judge):

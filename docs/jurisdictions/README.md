@@ -130,10 +130,9 @@ Details form; their document is the template with its boxes filled.
   stored as a text field with `prefill: "judge_name"`, so the judge's form starts with the
   signed-in judge's name and they can change it. An upload proposes it for a text box
   tagged for the first judge (`Judge`, `JudgeName`, `Judge1`...; not `Judge2`).
-- **Hiding a title** (DIAAT-438): a question the judge answers can be shown on the
-  Hearing Details form, and on the admin's sample form, without its title (`hide_label`).
-  It is still asked, required or not, and fills its box as before; screen readers still
-  read its title. It is stored only when set.
+- **Hidden titles removed**: a question's title is always shown. A field saved with
+  `hide_label` while titles could be hidden is read and shown without it; saving it, or
+  putting back a version from then, stores it without it.
 - **Option length** (DIAAT-525): each option typed on a Choose one or Choose several
   question can be up to 400 characters (`MAX_OPTION_LENGTH`), room for standard wording
   such as the IAC's fee award options. A longer one is a problem naming the question
