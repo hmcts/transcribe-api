@@ -959,7 +959,8 @@ def save_workspace(
     Without ``base_revision`` the last write wins, as ``PUT /live-draft`` does; with
     one the write happens only if it is the stored revision (a compare-and-set in the ``UPDATE``, so two saves from
     two tabs cannot both succeed), else nothing is written and the stored revision is returned. The first save is
-    revision 0 and each later one adds 1. The hearing becomes durable (it holds the judge's own work now, and
+    revision 0 and each later one adds 1; the first after a clear goes on from the cleared one's
+    (``Hearing.workspace_revision``), so a tab that still holds what was cleared is refused. The hearing becomes durable (it holds the judge's own work now, and
     never reverts) and counts as active (``touch_activity``). The three counts are written with the bodies."""
     if not record.stored:
         store_unstored_hearing(session, record)
@@ -1000,17 +1001,24 @@ def save_workspace(
             # No revision named and the update matched nothing, yet a row is there now: another first save committed
             # between the update and this read. Last write wins, so go round and replace it; this is never a conflict.
             continue
+        # Read under a lock, so a clear cannot move it on between here and the insert.
+        first_revision = session.execute(
+            select(col(Hearing.workspace_revision)).where(col(Hearing.id) == record.id).with_for_update(key_share=True)
+        ).scalar_one_or_none()
+        if first_revision is None:  # the hearing was deleted meanwhile
+            session.rollback()
+            return WorkspaceSaved("gone")
         try:
             inserted = session.execute(
                 _insert_for(session)(HearingWorkspace.__table__)
-                .values(hearing_id=record.id, revision=0, created_datetime=now, **values)
+                .values(hearing_id=record.id, revision=first_revision, created_datetime=now, **values)
                 .on_conflict_do_nothing(index_elements=["hearing_id"])
             )
         except IntegrityError:  # the hearing was deleted meanwhile (the foreign key)
             session.rollback()
             return WorkspaceSaved("gone")
         if inserted.rowcount:
-            created, revision = True, 0
+            created, revision = True, first_revision
             break
         # Another save of the first one got there between the update and the insert: go round and replace it.
     if revision is None:  # pragma: no cover - only if a clear removed the row again and again meanwhile
@@ -1026,11 +1034,17 @@ def save_workspace(
 
 def delete_workspace(session: Session, hearing_id: UUID) -> bool:
     """Delete the hearing's workspace (the judge's own clear), and commit. False if there was none: clearing is
-    idempotent. The hearing stays durable and counts as changed."""
-    deleted = session.execute(sa_delete(HearingWorkspace).where(col(HearingWorkspace.hearing_id) == hearing_id))
-    if not deleted.rowcount:
+    idempotent. The hearing stays durable and counts as changed, and keeps the revision the next workspace starts at:
+    one that no tab can have read (started again at 0, a tab with the cleared revision 0 could write over new notes)."""
+    cleared = session.execute(
+        sa_delete(HearingWorkspace)
+        .where(col(HearingWorkspace.hearing_id) == hearing_id)
+        .returning(col(HearingWorkspace.revision))
+    ).scalar_one_or_none()
+    if cleared is None:
         session.rollback()
         return False
+    session.execute(sa_update(Hearing).where(col(Hearing.id) == hearing_id).values(workspace_revision=cleared + 1))
     touch_hearing(session, hearing_id)
     session.commit()
     return True
@@ -1307,15 +1321,24 @@ def delete_hearing_if_empty(session: Session, hearing_id: UUID, *, force: bool =
     (made by New hearing, linked, submitted into or saved to), has a workspace or has a dictation linked: deleting
     the last day of such a hearing must not take the judge's notes (the workspace goes with the row by ON DELETE
     CASCADE) or unlink their dictations (SET NULL). Only an explicit delete of the hearing passes ``force`` (and
-    then it is ``delete_hearing_records``); a day is never forced away."""
+    then it is ``delete_hearing_records``); a day is never forced away.
+
+    What it holds is read under a lock on the row, kept until the delete commits: a first save, a link or a new day
+    that is under way is waited for and then seen, and one that starts later finds the hearing gone."""
     if day_count(session, hearing_id):
         return False
     if force:
         return delete_hearing_records(session, hearing_id) is not None
-    stored = session.get(Hearing, hearing_id)
-    if stored is not None and (
-        stored.durable or has_workspace(session, hearing_id) or has_linked_dictations(session, hearing_id)
+    durable = session.execute(
+        select(col(Hearing.durable)).where(col(Hearing.id) == hearing_id).with_for_update()
+    ).scalar_one_or_none()
+    if durable is not None and (
+        durable
+        or day_count(session, hearing_id)
+        or has_workspace(session, hearing_id)
+        or has_linked_dictations(session, hearing_id)
     ):
+        session.rollback()  # lets go of the row
         return False
     try:
         session.execute(sa_delete(Hearing).where(col(Hearing.id) == hearing_id))

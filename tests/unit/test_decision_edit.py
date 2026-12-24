@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 import logging
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 
 import pytest
 from sqlmodel import Session, select
@@ -35,7 +36,9 @@ from tests.unit.test_decision_store import (
 )
 from tests.unit.test_jurisdiction_templates_api import VALUES
 from transcribe_api.documents import decision_preview
+from transcribe_api.documents.content_lists import ContentList, Item
 from transcribe_api.documents.decision_model import Paragraph, ParagraphRun
+from transcribe_api.documents.uploaded_templates import TemplateField
 from transcribe_api.domain import decision_changes, decisions, feature_flags
 from transcribe_api.domain.models_recording import HearingDecisionVersion, HearingWorkspace
 from transcribe_api.runtime import settings_dictation
@@ -1117,6 +1120,38 @@ def test_a_free_text_answer_never_puts_the_answer_in_the_line():
 
     assert lines == ["Answered “Case reference”", "Changed the answer to “Case reference”"]
     assert "SECRET" not in " ".join(lines)
+
+
+def test_the_choices_of_a_version_name_what_was_offered_and_never_what_the_judge_typed_under_other():
+    fields = [
+        TemplateField(tag="One", label="One", type="dropdown", options=["Allowed", "Dismissed"], other=True),
+        TemplateField(tag="Several", label="Several", type="multi_select", options=["A", "B"], other=True),
+        TemplateField(tag="Listed", label="Listed", type="multi_select", content_list="law"),
+        TemplateField(tag="Sure", label="Sure", type="yes_no"),
+    ]
+    law = ContentList(id="law", name="Law", parts=(), items=(Item("i1", "Asylum"), Item("i2", "Old", retired=True)))
+
+    def choices(**values):
+        blocks = {f.tag: SimpleNamespace(kind="question", state="filled") for f in fields}
+        built = SimpleNamespace(
+            fields=fields,
+            document=SimpleNamespace(blocks=blocks),
+            inputs=SimpleNamespace(values=values),
+            lists={"law": law},
+        )
+        return decisions._choices_of(built)
+
+    assert choices(One="Allowed", Several=["B", "A"], Listed=["i1", "i2"], Sure=False) == {
+        "One": "Allowed",
+        "Several": "B, A",
+        "Listed": "Asylum, Old",
+        "Sure": "No",
+    }
+    assert choices(One="SECRET words", Several=["A", " SECRET "]) == {
+        "One": "an answer of your own",
+        "Several": "A, an answer of your own",
+    }
+    assert choices(One=" ", Several=[]) == {}
 
 
 def test_blank_and_missing_answers_are_the_same_and_a_no_is_an_answer():

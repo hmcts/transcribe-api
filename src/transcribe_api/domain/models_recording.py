@@ -599,7 +599,8 @@ class Hearing(BaseTable, table=True):
     until later units do): ``reference_key`` (the shown case reference, normalised: match suggestions),
     ``hearing_date``, the template the hearing started with (``template_id`` and ``template_revision``, no
     foreign key: DIAAT-339 history snapshots keep a deleted template usable), ``durable``, ``create_key``
-    (idempotent creation) and ``last_activity_at`` (the sort key of the summary list)."""
+    (idempotent creation) and ``last_activity_at`` (the sort key of the summary list). ``workspace_revision`` (0035)
+    is the revision its next ``HearingWorkspace`` starts at: 0, or one more than the last one that was cleared."""
 
     __tablename__ = "hearing"
     __table_args__ = (
@@ -618,6 +619,7 @@ class Hearing(BaseTable, table=True):
     durable: bool = Field(default=False, sa_column=Column(Boolean, nullable=False, server_default=false()))
     create_key: str | None = Field(default=None, sa_column=Column(String(64), nullable=True))
     last_activity_at: datetime | None = Field(default=None, sa_type=DateTime(timezone=True))
+    workspace_revision: int = Field(default=0, sa_column=Column(Integer, nullable=False, server_default="0"))
 
 
 class HearingWorkspace(SQLModel, table=True):
@@ -626,7 +628,7 @@ class HearingWorkspace(SQLModel, table=True):
     ``template`` with the judge's answers, ``keptAnswers``), both stored as the web gives them. It never expires.
     One row per hearing; it goes with the hearing (``ON DELETE CASCADE``, declared once, here).
 
-    ``revision`` is 0 at the first save and one more at each save (optimistic concurrency, when a client sends the
+    ``revision`` is 0 at the first save (after a clear, ``Hearing.workspace_revision``) and one more at each save (optimistic concurrency, when a client sends the
     one it read). ``notes_words``, ``notes_sections`` and ``has_content`` are counts written by every save
     (``domain/hearings.workspace_counts``), so the hearing list can show them for a page of hearings without
     reading bodies that can be megabytes: counts and a boolean only, never text."""

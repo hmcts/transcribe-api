@@ -48,7 +48,7 @@ async def read_json_body[Model: BaseModel](
 
     415 for another ``Content-Type`` (``what`` names the body in the message), 422 as for any invalid body (no
     input echoed), and with ``max_bytes`` 413 for a body over it, refused from ``Content-Length`` before the
-    body is read when that is declared. The 413's ``code`` is ``too_large_code`` (``body_too_large`` unless a route
+    body is read when that is declared, else as soon as what has arrived is over it (never held whole). The 413's ``code`` is ``too_large_code`` (``body_too_large`` unless a route
     names its own)."""
     content_type = (request.headers.get("content-type") or "").split(";")[0].strip().lower()
     if content_type not in JSON_BODY_CONTENT_TYPES:
@@ -57,11 +57,16 @@ async def read_json_body[Model: BaseModel](
         declared = request.headers.get("content-length", "")
         if declared.isdigit() and int(declared) > max_bytes:
             raise _too_large(what, too_large_code)
-    data = await request.body()
-    if max_bytes is not None and len(data) > max_bytes:
-        raise _too_large(what, too_large_code)
+        data = bytearray()
+        async for chunk in request.stream():
+            data.extend(chunk)
+            if len(data) > max_bytes:
+                raise _too_large(what, too_large_code)
+        content = bytes(data)
+    else:
+        content = await request.body()
     try:
-        return model.model_validate_json(data)
+        return model.model_validate_json(content)
     except ValidationError as exc:
         # Without the input: raw bytes that are not UTF-8 cannot be put in the response.
         raise RequestValidationError(

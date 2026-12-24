@@ -50,6 +50,7 @@ from transcribe_api.documents import decision_preview
 from transcribe_api.documents.content_lists import ContentList, by_id
 from transcribe_api.documents.decision_docx import case_reference_of, texts_of
 from transcribe_api.documents.decision_model import (
+    MAX_NOTES_CHARS,
     DecisionDocument,
     DecisionInputs,
     DecisionState,
@@ -59,7 +60,7 @@ from transcribe_api.documents.decision_model import (
     Quote,
 )
 from transcribe_api.documents.template_layout import LayoutTooLarge, layout_of
-from transcribe_api.documents.uploaded_templates import TemplateFileError, dictation_sections, modernise
+from transcribe_api.documents.uploaded_templates import TemplateField, TemplateFileError, dictation_sections, modernise
 from transcribe_api.domain import (
     decision_changes,
     decision_inputs,
@@ -138,6 +139,7 @@ NO_TEMPLATE = "no_template"
 TEMPLATE_NOT_AVAILABLE = "template_not_available"
 TEMPLATE_FILE_MISSING = "template_file_missing"
 TEMPLATE_TOO_LARGE_TO_SHOW = "template_too_large_to_show"
+NOTES_TOO_LONG = "notes_too_long"
 NO_DECISION = "no_decision"
 VERSION_NOT_FOUND = "version_not_found"
 DECISION_CHANGED = "decision_changed"
@@ -315,6 +317,7 @@ class Built:
     derived: dict[str, list[Paragraph]] = field(default_factory=dict)
     extras: dict[str, list[Paragraph]] = field(default_factory=dict)
     quoted: dict[str, list[str]] = field(default_factory=dict)
+    lists: dict[str, ContentList] = field(default_factory=dict)
 
 
 def _template_of(
@@ -407,15 +410,21 @@ def _build(
         raise Refused(409, NO_TEMPLATE, "Choose a template for this hearing first.")
     template = _template_of(session, jurisdiction, user, template_id, revision)
     data = decision_inputs.working_data_of(record, hearings.get_workspace(session, record.id))
+    if data.notes is not None and len(data.notes) > MAX_NOTES_CHARS:
+        # A workspace keeps longer notes than a decision takes: said, and nothing of them is cut.
+        raise Refused(
+            422, NOTES_TOO_LONG, "Your notes are too long to go in the decision. Shorten them, then open it again."
+        )
     fields = modernise(template.fields)
     inputs = data.inputs_for(template_id, template.revision, fields)
+    lists = lists_for(jurisdiction, template.fields)
     number = jurisdiction_templates.template_version_number(session, jurisdiction.id, template.id, template.revision)
     stored_edits = edits if edits is not None else ((row.edits if row else None) or {})
     try:
         made = decision_preview.build(
             template,
             inputs,
-            lists_for(jurisdiction, template.fields),
+            lists,
             jurisdiction.current.shown_name,
             judge_display_name(user),
             edits=_edits_of(stored_edits),
@@ -438,7 +447,7 @@ def _build(
     document = _flag_changed_sources(made, stored_edits)
     document = _with_presence(session, record.id, document)
     return Built(
-        document, template, data, inputs, content_hash(document), fields, made.derived, made.extras, made.quoted
+        document, template, data, inputs, content_hash(document), fields, made.derived, made.extras, made.quoted, lists
     )
 
 
@@ -479,7 +488,8 @@ def _snapshot(built: Built, edits: dict[str, Any], quotes: list[Any]) -> dict[st
     """What a version keeps (the table's ``snapshot``): the materialised block texts as a document without its layout (the
     layout is the template file's, found by its hash), the edits, the quotes, the template pin with its file's hash, the
     answers and the word count of each box, and what ``decision_changes.summary_lines`` compares to say what changed in
-    plain words: ``choices`` (the answer to each answered choice question, as text: the template's own options) and
+    plain words: ``choices`` (the answer to each answered choice question, as text: the template's own options, and an
+    answer of the judge's own only as "their own answer") and
     ``dictation`` (the words and a hash of what was dictated for each dictated box, so a change is seen whatever an edit
     prints). Written once (an edit's version may be written again within the batch window, DA-12); a locked one never."""
     return {
@@ -499,10 +509,22 @@ def _snapshot(built: Built, edits: dict[str, Any], quotes: list[Any]) -> dict[st
 
 
 _CHOICE_TYPES = ("dropdown", "multi_select", "yes_no")
+# What a summary says for an answer the judge typed under "Other": that there is one, never its words.
+OWN_ANSWER = "an answer of your own"
+
+
+def _choice_names(f: TemplateField, lists: dict[str, ContentList]) -> dict[str, str]:
+    """What a judge can choose for a choice question, by the value stored, as a summary names it: the options typed in
+    the template, or the titles of its content list's items (retired ones too: an answer may have one)."""
+    if not f.content_list:
+        return {option: option for option in f.options}
+    chosen_from = lists.get(f.content_list)
+    return {item.id: item.title for item in chosen_from.items} if chosen_from else {}
 
 
 def _choices_of(built: Built) -> dict[str, str]:
-    """The answer to each answered choice question as the line of the Versions list may show it (``decision_changes``)."""
+    """The answer to each answered choice question as the line of the Versions list may show it (``decision_changes``):
+    the names of the choices offered, and ``OWN_ANSWER`` for anything else (the judge's own words, under "Other")."""
     choices: dict[str, str] = {}
     for f in built.fields:
         block = built.document.blocks.get(f.tag)
@@ -511,10 +533,12 @@ def _choices_of(built: Built) -> dict[str, str]:
         value = built.inputs.values.get(f.tag)
         if isinstance(value, bool):
             choices[f.tag] = "Yes" if value else "No"
-        elif isinstance(value, list):
-            choices[f.tag] = ", ".join(item.strip() for item in value if item.strip())
-        elif isinstance(value, str) and value.strip():
-            choices[f.tag] = value.strip()
+            continue
+        given = [value] if isinstance(value, str) else value if isinstance(value, list) else []
+        names = _choice_names(f, built.lists)
+        shown = [names.get(item, names.get(item.strip(), OWN_ANSWER)) for item in given if item.strip()]
+        if shown:
+            choices[f.tag] = ", ".join(shown)
     return choices
 
 

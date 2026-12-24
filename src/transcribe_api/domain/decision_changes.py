@@ -6,7 +6,7 @@ It is a pure function: no database, no clock.
 
 **What a line may hold.** The label of a box (the template's own words), the name of a template, a number of words, and
 the answer to a *choice* (a Choose one, Choose several or Yes/No question: the options are the template's, as the
-prototype's “Legal issues” line shows them). It never holds what the judge wrote: not an edited paragraph, not a typed or
+prototype's “Legal issues” line shows them; one the judge typed under "Other" is "an answer of your own"). It never holds what the judge wrote: not an edited paragraph, not a typed or
 free-text answer, not a dictated word (an answer to a free-text question is "Answered “Case reference”", nothing more).
 
 The lines, in the order of the template's boxes after the template line:

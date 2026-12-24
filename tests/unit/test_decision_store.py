@@ -173,6 +173,27 @@ def audit_events(engine) -> list[str]:
         ]
 
 
+# --- notes a decision cannot take ------------------------------------------------------------------------------------------
+
+
+def test_notes_longer_than_a_decision_takes_are_refused_in_words_and_kept_whole(judge, template, jurisdiction_db, et):
+    """A workspace is saved with up to 8 MB of notes, a decision takes 200,000 characters: not a 500."""
+    notes = "<p>" + "a" * 200_000 + "</p>"
+    hearing_id = make_hearing(jurisdiction_db, et, template, notes=notes)
+
+    for response in (get(judge, hearing_id), put(judge, hearing_id), get(judge, hearing_id, "/document")):
+        assert (response.status_code, response.json()["detail"]["code"]) == (422, "notes_too_long"), response.text
+        assert "aaaa" not in response.text
+    assert rows(jurisdiction_db) == (0, 0)
+    with Session(jurisdiction_db) as session:
+        assert session.get(HearingWorkspace, hearing_id).form_data["notes"] == notes
+
+
+def test_notes_of_the_most_a_decision_takes_are_in_it(judge, template, jurisdiction_db, et):
+    hearing_id = make_hearing(jurisdiction_db, et, template, notes="<p>" + "a " * 99_990 + "</p>")
+    assert get(judge, hearing_id).status_code == 200
+
+
 # --- reads write nothing (DA-7) ------------------------------------------------------------------------------------------
 
 

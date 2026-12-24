@@ -191,8 +191,10 @@ def test_the_model_declares_what_the_migration_creates(connection):
     migrated = {c["name"]: c for c in inspect(connection).get_columns("hearing")}
 
     table = Hearing.__table__
-    assert {c.name for c in table.columns} == set(migrated)
-    assert {c.name for c in table.columns if not c.nullable} == {n for n, c in migrated.items() if not c["nullable"]}
+    # ``workspace_revision`` is 0035's (tests/unit/test_migration_0035_workspace_revision.py).
+    columns = [c for c in table.columns if c.name != "workspace_revision"]
+    assert {c.name for c in columns} == set(migrated)
+    assert {c.name for c in columns if not c.nullable} == {n for n, c in migrated.items() if not c["nullable"]}
     declared = {i.name: ([c.name for c in i.columns], bool(i.unique)) for i in table.indexes}
     assert {name: declared[name] for name in INDEXES} == INDEXES
     assert table.c.reference_key.type.length == 200

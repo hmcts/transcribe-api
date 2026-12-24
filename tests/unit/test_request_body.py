@@ -116,6 +116,27 @@ def test_a_body_over_the_limit_is_413_whether_or_not_its_length_is_declared(clie
 
 
 @pytest.mark.anyio
+async def test_a_body_with_no_declared_length_is_refused_as_soon_as_it_is_over_the_limit():
+    """The rest of it is never read: an upload with no end cannot fill the memory."""
+    from fastapi import HTTPException
+    from starlette.requests import Request
+
+    received = 0
+
+    async def receive():
+        nonlocal received
+        received += 1
+        assert received < 10, "the body is still being read after it went over the limit"
+        return {"type": "http.request", "body": b"a" * 20, "more_body": True}
+
+    scope = {"type": "http", "method": "POST", "headers": [(b"content-type", b"application/octet-stream")]}
+    with pytest.raises(HTTPException) as refused:
+        await read_json_body(Request(scope, receive), Note, max_bytes=40)
+    assert refused.value.status_code == 413
+    assert received == 3
+
+
+@pytest.mark.anyio
 async def test_read_json_body_can_be_called_directly():
     from starlette.requests import Request
 

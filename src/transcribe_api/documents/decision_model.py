@@ -320,6 +320,8 @@ class DecisionDocument(BaseModel):
 # --- the request --------------------------------------------------------------------------------------------------
 
 MAX_VALUES = 500
+# The judge's notes (HTML) in one decision: the submission's limit.
+MAX_NOTES_CHARS = 200_000
 
 
 class DecisionInputs(BaseModel):
@@ -336,7 +338,7 @@ class DecisionInputs(BaseModel):
     values: dict[str, str | bool | _List[str] | None] = Field(default_factory=dict, max_length=MAX_VALUES)
     sections: dict[str, _List[str]] | None = Field(default=None, max_length=MAX_VALUES)
     transcript: _List[str] = Field(default_factory=list)
-    notes: str | None = Field(default=None, max_length=200_000)
+    notes: str | None = Field(default=None, max_length=MAX_NOTES_CHARS)
 
     @field_validator("notes")
     @classmethod
@@ -347,6 +349,7 @@ class DecisionInputs(BaseModel):
 
 __all__ = [
     "DRAFT_NOTICE",
+    "MAX_NOTES_CHARS",
     "MAX_VALUES",
     "UNSUPPORTED_PART_MESSAGE",
     "UNSUPPORTED_PART_TEXT",

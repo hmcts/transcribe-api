@@ -472,15 +472,29 @@ def test_clearing_is_idempotent_and_a_clear_with_nothing_to_clear_writes_no_audi
     assert _audit(engine, "hearing.edit") == []
 
 
-def test_after_a_clear_the_next_save_starts_again_at_revision_0(client, engine):
+def test_after_a_clear_the_next_save_goes_on_from_the_cleared_revision(client, engine):
     hearing_id = _hearing(engine)
     _put(client, hearing_id)
     _put(client, hearing_id)
     client.delete(_url(hearing_id))
 
-    assert _put(client, hearing_id).json()["revision"] == 0
+    assert _put(client, hearing_id).json()["revision"] == 2
     created = [r for r in _audit(engine, "hearing.edit") if r.detail == {"kind": "workspace_created"}]
     assert len(created) == 2  # made, cleared, made again
+
+
+def test_a_tab_that_still_holds_cleared_work_cannot_write_over_the_work_saved_since(client, engine):
+    """Every revision is used once in a hearing: were the new workspace to start at 0 again, the old tab's 0 would match."""
+    hearing_id = _hearing(engine)
+    held = _put(client, hearing_id, form_data={"notes": "<p>old</p>"}).json()["revision"]
+    for _ in range(2):  # a second clear does not start again either
+        client.delete(_url(hearing_id))
+        _put(client, hearing_id, form_data={"notes": "<p>new</p>"})
+
+    stale = _put(client, hearing_id, form_data={"notes": "<p>old, edited</p>"}, base_revision=held)
+
+    assert (stale.status_code, stale.json()["detail"]["code"]) == (409, "workspace_changed")
+    assert _workspace(engine, hearing_id).form_data == {"notes": "<p>new</p>"}
 
 
 # --- audit -------------------------------------------------------------------------------------------------------
@@ -1093,5 +1107,75 @@ def test_on_postgres_saves_are_compare_and_set_and_two_saves_never_share_a_revis
             session.commit()
             assert hearings.get_workspace(session, second_id) is None
             assert hearings.get_workspace(session, first_id) is not None
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.skipif(not os.getenv("TEST_POSTGRES_URL"), reason="needs TEST_POSTGRES_URL (a throwaway Postgres)")
+def test_on_postgres_deleting_the_last_day_waits_for_a_save_under_way_and_keeps_its_hearing(monkeypatch):
+    """The last recording is deleted while the first save of the hearing's notes is between its writes and its commit:
+    the deletion waits, sees the notes and keeps the hearing. It once read the hearing as empty and deleted it, and the
+    notes went with it although the judge was told they were saved."""
+    from sqlalchemy import create_engine, text
+
+    from alembic import command
+    from transcribe_api.domain.models_dictation import Jurisdiction
+    from transcribe_api.runtime import migrations
+
+    engine = create_engine(os.environ["TEST_POSTGRES_URL"], pool_size=4)
+    with engine.begin() as connection:
+        connection.execute(text("DROP SCHEMA public CASCADE; CREATE SCHEMA public"))
+    try:
+        with engine.begin() as connection:
+            config = migrations.alembic_config()
+            config.attributes["connection"] = connection
+            command.upgrade(config, "head")
+        with Session(engine) as session:
+            judge = User(email="judge@example.test", azure_user_id="oid-judge")
+            jurisdiction = Jurisdiction(code="PG", name="Postgres test", settings={})
+            session.add_all([judge, jurisdiction])
+            session.commit()
+            judge_id, jurisdiction_id = judge.id, jurisdiction.id
+            hearing = Hearing(user_id=judge_id, jurisdiction_id=jurisdiction_id, metadata_={})
+            session.add(hearing)
+            session.commit()
+            hearing_id = hearing.id
+
+        written, may_commit = threading.Event(), threading.Event()
+        touch = hearings.touch_activity
+
+        def touch_then_wait(*args, **kwargs):
+            done = touch(*args, **kwargs)
+            written.set()
+            assert may_commit.wait(20)
+            return done
+
+        monkeypatch.setattr(hearings, "touch_activity", touch_then_wait)
+        results = {}
+
+        def save():
+            with Session(engine) as session:
+                record = hearings.find_hearing(session, hearing_id)
+                results["save"] = hearings.save_workspace(
+                    session, record, judge_id, jurisdiction_id, TRANSCRIPT, FORM
+                ).status
+
+        def delete():
+            with Session(engine) as session:
+                results["deleted"] = hearings.delete_hearing_if_empty(session, hearing_id)
+
+        saving, deleting = threading.Thread(target=save), threading.Thread(target=delete)
+        saving.start()
+        assert written.wait(20)
+        deleting.start()
+        deleting.join(0.5)
+        assert deleting.is_alive(), "the deletion did not wait for the save"
+        may_commit.set()
+        saving.join(20)
+        deleting.join(20)
+
+        assert results == {"save": "saved", "deleted": False}
+        with Session(engine) as session:
+            assert hearings.get_workspace(session, hearing_id).form_data == FORM
     finally:
         engine.dispose()

@@ -353,7 +353,7 @@ def _change_status(
     responses={
         404: {"description": "decision_tab_off, or hearing_not_found, or template_not_available."},
         409: {"description": "no_template, or template_file_missing."},
-        422: {"description": "template_too_large_to_show."},
+        422: {"description": "template_too_large_to_show or notes_too_long."},
     },
 )
 def get_decision(
