@@ -164,7 +164,8 @@ def test_a_deployment_with_nothing_edited_is_silent(live_db, events, caplog):
 
 def test_the_migrations_a_release_brings_keep_edits_made_before_it(live_db):
     """Edit the rows at 0004, then upgrade to head: the later migrations rewrite neither (0021
-    leaves content already in lists as it is)."""
+    leaves content already in lists as it is). 0027 adds two settings that were not there, copied from
+    the jurisdiction's own wording, and changes nothing else."""
     from alembic import command
 
     with live_db.begin() as connection:
@@ -178,5 +179,10 @@ def test_the_migrations_a_release_brings_keep_edits_made_before_it(live_db):
 
     migrations.run_migrations(live_db)
 
-    assert _jurisdiction_rows(live_db) == jurisdictions_before
+    jurisdictions = _jurisdiction_rows(live_db)
+    for row in jurisdictions:
+        wording = row[5]["wording"]
+        assert row[5].pop("case_reference") == {"name": wording["records.column_title"].strip()}
+        assert row[5].pop("dictation_stop_guidance") == wording["alerts.speech_lost_guidance"].strip()
+    assert jurisdictions == jurisdictions_before
     assert _content_rows(live_db) == content_before

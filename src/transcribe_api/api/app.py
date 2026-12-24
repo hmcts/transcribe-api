@@ -328,7 +328,8 @@ def create_app() -> FastAPI:
         # cross-origin: X-Jurisdiction and X-Role (the tab's context, advisory: a mismatch with
         # the token's is 409 context_changed), X-Requested-Context (the context to keep when
         # a new token is minted), X-Dev-Persona (local only), X-Dictation-Session-Id,
-        # X-Upload-Filename (a template's, DIAAT-344).
+        # X-Upload-Filename (a template's, DIAAT-344), X-Template-Name and X-Template-Service
+        # (the name and service a new template is given on upload).
         allow_headers=[
             "Authorization",
             "Content-Type",
@@ -338,6 +339,8 @@ def create_app() -> FastAPI:
             "X-Dev-Persona",
             "X-Dictation-Session-Id",
             "X-Upload-Filename",
+            "X-Template-Name",
+            "X-Template-Service",
         ],
     )
 
@@ -394,11 +397,13 @@ def create_app() -> FastAPI:
     from transcribe_api.api.routes_admin_feedback import router as admin_feedback_router
     from transcribe_api.api.routes_admin_flags import router as admin_flags_router
     from transcribe_api.api.routes_admin_users import router as admin_users_router
+    from transcribe_api.api.routes_decision import router as decisions_router
     from transcribe_api.api.routes_dictation import router as dictation_router
     from transcribe_api.api.routes_dictation import telemetry_router
     from transcribe_api.api.routes_dictation_privileged import router as dictation_admin_router
     from transcribe_api.api.routes_feedback import router as feedback_router
     from transcribe_api.api.routes_flags import router as flags_router
+    from transcribe_api.api.routes_hearing_records import router as hearing_records_router
     from transcribe_api.api.routes_jurisdictions import router as jurisdictions_router
     from transcribe_api.api.routes_recording import limiter
     from transcribe_api.api.routes_recording import router as recording_router
@@ -428,6 +433,8 @@ def create_app() -> FastAPI:
     app.include_router(access_requests_router, prefix="/api")
     app.include_router(access_requests_admin_router, prefix="/api")
     app.include_router(feedback_router, prefix="/api")
+    app.include_router(hearing_records_router, prefix="/api")
+    app.include_router(decisions_router, prefix="/api")
     app.include_router(recording_router)
 
     # Polled by the CNP pipeline's startup check.

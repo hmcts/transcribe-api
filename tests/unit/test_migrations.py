@@ -68,10 +68,13 @@ ADDED_AWARE_TIMESTAMP_COLUMNS = {
     "system_feature_flag": ["updated_at"],  # 0009
     "setting_version": ["saved_at"],  # 0015
     "transcription_job_part": ["created_datetime", "updated_datetime"],  # 0018
-    "hearing": ["created_datetime", "updated_datetime"],  # 0019
+    "hearing": ["created_datetime", "updated_datetime", "last_activity_at"],  # 0019, 0028
     "feedback_report": ["received_at"],  # 0023
     "legal_text_change": ["saved_at"],  # 0024
     "rate_limit_count": ["resets_at"],  # 0025
+    "hearing_workspace": ["created_datetime", "updated_datetime"],  # 0032
+    "hearing_decision": ["created_datetime", "updated_datetime", "issued_at"],  # 0033
+    "hearing_decision_version": ["created_datetime"],  # 0033
 }
 
 # Dictation migration a8f2c9d5e1b3 (fix for 15-20s p95 latency); 0001 lost them.
@@ -106,7 +109,7 @@ def _alter_type_sql(table: str, column: str, type_sql: str) -> re.Pattern[str]:
 def test_there_is_one_history_with_one_head():
     script = ScriptDirectory.from_config(migrations.alembic_config())
     assert script.get_bases() == ["0001"]
-    assert script.get_heads() == ["0025"]
+    assert script.get_heads() == ["0034"]
 
 
 def test_baseline_creates_every_table(monkeypatch):
@@ -615,6 +618,12 @@ def _startup_with(monkeypatch, run_migrations_env: str | None, recorder):
     else:
         monkeypatch.setenv("RUN_MIGRATIONS", run_migrations_env)
     monkeypatch.setattr(migrations, "run_migrations", recorder)
+    # Startup runs the settings drift check right after the migrations. It reads the database, and the
+    # test settings point at localhost:5432 (a developer's own Postgres): stub it, this test is about
+    # the migration switch only (the check has its own tests).
+    from transcribe_api.domain import jurisdiction_settings_drift
+
+    monkeypatch.setattr(jurisdiction_settings_drift, "check_settings_drift", lambda: None)
     from transcribe_api.api.app import create_app
 
     with TestClient(create_app()):

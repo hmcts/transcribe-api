@@ -29,7 +29,15 @@ from transcribe_api.domain.auth.app_token import Context
 from transcribe_api.domain.auth.auth_models_recording import AuthenticatedUser
 from transcribe_api.domain.auth.dependencies_recording import get_current_user
 from transcribe_api.domain.hearings import find_hearing, name_hearing, store_unstored_hearing
-from transcribe_api.domain.models_recording import Hearing, JobStatus, SpeechBatchJob, TranscriptionJobPart, User
+from transcribe_api.domain.models_dictation import Transcription
+from transcribe_api.domain.models_recording import (
+    Hearing,
+    HearingWorkspace,
+    JobStatus,
+    SpeechBatchJob,
+    TranscriptionJobPart,
+    User,
+)
 from transcribe_api.runtime import settings_dictation
 from transcribe_api.runtime.blob_recording import AsyncAzureBlobManager
 from transcribe_api.runtime.db_recording import get_session
@@ -455,6 +463,40 @@ def test_deleting_the_last_day_deletes_the_hearing(client, engine, multi_day):
         assert session.get(Hearing, hearing_id) is None
 
 
+def test_deleting_the_last_day_keeps_a_durable_hearing_with_its_workspace_and_dictation(client, engine, multi_day):
+    hearing_id = _hearing(engine)
+    day = _day(engine, hearing_id)
+    with Session(engine) as session:
+        session.get(Hearing, hearing_id).durable = True
+        session.add(HearingWorkspace(hearing_id=hearing_id, transcript={}, form_data={}, updated_by=USER_ID))
+        dictation = Transcription(user_id=USER_ID, jurisdiction_id=IAC_JURISDICTION_ID, hearing_id=hearing_id)
+        session.add(dictation)
+        session.commit()
+        dictation_id = dictation.id
+
+    assert client.delete(f"/api/v1/jobs/{day.id}").status_code == 204
+
+    assert _job(engine, day.id) is None
+    with Session(engine) as session:
+        assert session.get(Hearing, hearing_id) is not None
+        assert session.get(HearingWorkspace, hearing_id) is not None
+        assert session.get(Transcription, dictation_id).hearing_id == hearing_id
+
+
+def test_an_explicit_hearing_delete_removes_a_durable_hearing_with_a_workspace(client, engine, multi_day):
+    hearing_id = _hearing(engine)
+    _day(engine, hearing_id)
+    with Session(engine) as session:
+        session.get(Hearing, hearing_id).durable = True
+        session.add(HearingWorkspace(hearing_id=hearing_id, transcript={}, form_data={}, updated_by=USER_ID))
+        session.commit()
+
+    assert client.delete(f"/api/v1/hearings/{hearing_id}").status_code == 204
+
+    with Session(engine) as session:
+        assert session.get(Hearing, hearing_id) is None
+
+
 def test_a_one_day_hearing_is_deleted_with_the_flag_off(client, engine):
     hearing_id = _hearing(engine)
     day = _day(engine, hearing_id)
@@ -578,6 +620,43 @@ def test_someone_elses_hearing_has_no_history_here(client, engine):
     assert client.get(f"/api/v1/hearings/{hearing_id}/history").status_code == 404
 
 
+def _audit_row(engine, action: str, object_id: UUID, object_type: str, *, user_id: UUID = USER_ID, minute: int = 0):
+    from transcribe_api.domain.models_dictation import AuditLog
+
+    with Session(engine) as session:
+        session.add(
+            AuditLog(
+                timestamp=T0 + timedelta(minutes=minute), event_type=action, user_id=str(user_id), outcome="success",
+                object_type=object_type, object_id=str(object_id), detail={"format": "docx", "scope": "all"},
+                active_role="Judge",
+            )
+        )  # fmt: skip
+        session.commit()
+
+
+def test_a_transcript_export_is_in_the_history_of_its_hearing_and_dictation_s_download_is_not(client, engine):
+    hearing_id = _hearing(engine)
+    _day(engine, hearing_id)
+    _audit_row(engine, "transcript.export", hearing_id, "hearing", minute=1)
+    # Dictation's /download writes the same action name for a document: not a recording's history.
+    _audit_row(engine, "transcript.export", hearing_id, "document", minute=2)
+
+    body = client.get(f"/api/v1/hearings/{hearing_id}/history").json()
+
+    assert [(item["action"], item["actor_label"], item["outcome"]) for item in body["items"]] == [
+        ("transcript.export", "Ivy Judge", "success")
+    ]
+    assert body["total"] == 1
+
+
+def test_a_transcript_export_of_someone_elses_hearing_is_not_listed_to_anyone_else(client, engine):
+    hearing_id = _hearing(engine, user_id=OTHER_USER)
+    _day(engine, hearing_id, user_id=OTHER_USER)
+    _audit_row(engine, "transcript.export", hearing_id, "hearing", user_id=OTHER_USER)
+
+    assert client.get(f"/api/v1/hearings/{hearing_id}/history").status_code == 404
+
+
 def test_the_hearing_actions_are_in_the_audit_vocabulary_and_the_history():
     from typing import get_args
 
@@ -585,7 +664,7 @@ def test_the_hearing_actions_are_in_the_audit_vocabulary_and_the_history():
     from transcribe_api.domain.job_history import HISTORY_ACTIONS, HISTORY_OBJECT_TYPES
     from transcribe_api.runtime.telemetry_schema import AUDIT_ACTIONS_APP
 
-    actions = {"hearing.add_recording", "hearing.edit", "hearing.delete"}
+    actions = {"hearing.add_recording", "hearing.edit", "hearing.delete", "transcript.export"}
     assert actions <= set(get_args(AuditAction)) & set(AUDIT_ACTIONS_APP) & set(HISTORY_ACTIONS)
     assert "hearing" in set(get_args(AuditObjectType)) & set(HISTORY_OBJECT_TYPES)
 
@@ -606,7 +685,7 @@ def test_an_idempotent_replay_adds_nothing_to_the_hearing_it_names(client, engin
 def test_a_hearing_that_gained_a_day_while_it_was_deleted_is_kept_and_the_delete_says_so(client, engine, mocker):
     hearing_id = _hearing(engine)
     _day(engine, hearing_id)
-    mocker.patch("transcribe_api.api.routes_recording.delete_hearing_if_empty", return_value=False)
+    mocker.patch("transcribe_api.api.routes_recording.delete_hearing_records", return_value=None)
     assert client.delete(f"/api/v1/hearings/{hearing_id}").status_code == 502
 
 
