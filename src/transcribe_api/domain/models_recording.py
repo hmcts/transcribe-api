@@ -4,7 +4,23 @@ from datetime import UTC, date, datetime
 from enum import StrEnum
 from uuid import UUID, uuid4
 
-from sqlalchemy import Column, Date, DateTime, ForeignKey, Index, Text, UniqueConstraint, Uuid, text
+from sqlalchemy import (
+    Boolean,
+    Column,
+    Date,
+    DateTime,
+    ForeignKey,
+    Index,
+    Integer,
+    String,
+    Text,
+    UniqueConstraint,
+    Uuid,
+    event,
+    false,
+    inspect,
+    text,
+)
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlmodel import Field, SQLModel
 
@@ -577,13 +593,131 @@ class Caller(BaseTable, table=True):
 class Hearing(BaseTable, table=True):
     """DIAAT-428 (0019): a hearing, what a Judge sees as one recording. Its days are the jobs whose
     ``hearing_id`` names it (domain/hearings.py). ``metadata`` keeps what the days share: case_reference
-    and tribunal."""
+    and tribunal.
+
+    DIAAT-554 (0028) adds what the redesigned pages need, all nullable or defaulted (nothing reads them
+    until later units do): ``reference_key`` (the shown case reference, normalised: match suggestions),
+    ``hearing_date``, the template the hearing started with (``template_id`` and ``template_revision``, no
+    foreign key: DIAAT-339 history snapshots keep a deleted template usable), ``durable``, ``create_key``
+    (idempotent creation) and ``last_activity_at`` (the sort key of the summary list)."""
 
     __tablename__ = "hearing"
+    __table_args__ = (
+        Index("ix_hearing_reference_key", "user_id", "jurisdiction_id", "reference_key"),
+        Index("ix_hearing_user_create_key", "user_id", "create_key", unique=True),
+        Index("ix_hearing_last_activity", "user_id", "jurisdiction_id", "last_activity_at"),
+    )
 
     user_id: UUID | None = Field(default=None, foreign_key="user.id", index=True)
     jurisdiction_id: UUID | None = Field(default=None, foreign_key="jurisdiction.id", index=True)
     metadata_: dict = Field(default_factory=dict, sa_column=Column("metadata", JSONB))
+    reference_key: str | None = Field(default=None, sa_column=Column(String(200), nullable=True))
+    hearing_date: date | None = Field(default=None, sa_type=Date)
+    template_id: UUID | None = Field(default=None, sa_column=Column(Uuid, nullable=True))
+    template_revision: str | None = Field(default=None, sa_column=Column(String(32), nullable=True))
+    durable: bool = Field(default=False, sa_column=Column(Boolean, nullable=False, server_default=false()))
+    create_key: str | None = Field(default=None, sa_column=Column(String(64), nullable=True))
+    last_activity_at: datetime | None = Field(default=None, sa_type=DateTime(timezone=True))
+
+
+class HearingWorkspace(SQLModel, table=True):
+    """DIAAT-554 (0032, D30): a hearing's own copy of what ``LiveTranscriptDraft`` keeps for a user for 24 hours: the
+    dictated ``transcript`` (``{<section tag>: [{speaker, text, timestamp, ...}]}``) and ``form_data`` (``notes``,
+    ``template`` with the judge's answers, ``keptAnswers``), both stored as the web gives them. It never expires.
+    One row per hearing; it goes with the hearing (``ON DELETE CASCADE``, declared once, here).
+
+    ``revision`` is 0 at the first save and one more at each save (optimistic concurrency, when a client sends the
+    one it read). ``notes_words``, ``notes_sections`` and ``has_content`` are counts written by every save
+    (``domain/hearings.workspace_counts``), so the hearing list can show them for a page of hearings without
+    reading bodies that can be megabytes: counts and a boolean only, never text."""
+
+    __tablename__ = "hearing_workspace"
+
+    hearing_id: UUID = Field(sa_column=Column(Uuid, ForeignKey("hearing.id", ondelete="CASCADE"), primary_key=True))
+    transcript: dict = Field(sa_column=Column(JSONB, nullable=False))
+    form_data: dict = Field(sa_column=Column(JSONB, nullable=False))
+    revision: int = Field(default=0, sa_column=Column(Integer, nullable=False))
+    notes_words: int = Field(default=0, sa_column=Column(Integer, nullable=False, server_default="0"))
+    notes_sections: int = Field(default=0, sa_column=Column(Integer, nullable=False, server_default="0"))
+    has_content: bool = Field(default=False, sa_column=Column(Boolean, nullable=False, server_default=false()))
+    created_datetime: datetime = Field(
+        default_factory=lambda: datetime.now(UTC), sa_column=Column(DateTime(timezone=True), nullable=False)
+    )
+    updated_datetime: datetime = Field(
+        default_factory=lambda: datetime.now(UTC), sa_column=Column(DateTime(timezone=True), nullable=False)
+    )
+    # The user who made the last save (no foreign key: a workspace never blocks the removal of a user's row).
+    updated_by: UUID = Field(sa_column=Column(Uuid, nullable=False))
+
+
+class HearingDecision(BaseTable, table=True):
+    """DIAAT-562, DIAAT-539 (0033, D33, D38): a hearing's stored decision. One row per hearing (``hearing_id`` is unique);
+    it goes with the hearing (``ON DELETE CASCADE``, declared once, here, with its versions). Nothing writes it unless
+    both flags ``decision_tab`` and ``hearing_records`` are on (the D38 retention guard holds it off in production).
+
+    ``template_id`` and ``template_revision`` are the pin the decision was started with (DIAAT-339, D32); ``status`` is
+    the **stored** status (``draft``, ``ready``, ``issued``): what the judge sees is the effective state
+    (``domain/decisions.effective_state``), ``ready`` only while ``content_hash`` still equals ``ready_hash``.
+    ``version`` is the number of the newest ``HearingDecisionVersion``. ``revision`` (0034) is the token a write names
+    (optimistic concurrency, sent and returned as the document's ``version``): it goes up by one on every write, including
+    a save that is batched into the newest version (DA-12), which leaves ``version`` as it is; so a tab that read before
+    any write is refused (DIAAT-562). ``gap_count`` is the number of gaps at the last write (the list shows it without building the
+    document). ``edits`` (``{tag: {paragraphs, edited_at, base_hash}}``) and ``quotes`` are written by the edit and
+    quote units. No user or jurisdiction foreign key (as ``hearing_workspace``): the row never blocks removing a user."""
+
+    __tablename__ = "hearing_decision"
+
+    hearing_id: UUID = Field(
+        sa_column=Column(Uuid, ForeignKey("hearing.id", ondelete="CASCADE"), nullable=False, unique=True)
+    )
+    user_id: UUID = Field(sa_column=Column(Uuid, nullable=False))
+    jurisdiction_id: UUID = Field(sa_column=Column(Uuid, nullable=False))
+    template_id: UUID = Field(sa_column=Column(Uuid, nullable=False))
+    template_revision: str = Field(sa_column=Column(String(32), nullable=False))
+    status: str = Field(default="draft", sa_column=Column(String(16), nullable=False))
+    version: int = Field(default=1, sa_column=Column(Integer, nullable=False))
+    revision: int = Field(default=1, sa_column=Column(Integer, nullable=False, server_default="1"))
+    ready_hash: str | None = Field(default=None, sa_column=Column(String(64), nullable=True))
+    gap_count: int | None = Field(default=None, sa_column=Column(Integer, nullable=True))
+    edits: dict = Field(default_factory=dict, sa_column=Column(JSONB, nullable=False))
+    quotes: list = Field(default_factory=list, sa_column=Column(JSONB, nullable=False))
+    issued_at: datetime | None = Field(default=None, sa_type=DateTime(timezone=True))
+
+
+class HearingDecisionVersion(SQLModel, table=True):
+    """DIAAT-562, DIAAT-543 (0033): one saved version of a stored decision. ``number`` counts from 1 within the decision
+    (unique with ``decision_id``); ``kind`` says what made it; ``summary`` is the plain-words lines the history shows (no
+    judge text); ``locked`` is true for an issued version, whose row no code path updates; ``snapshot`` is everything
+    needed to show and download that version without the hearing's live data (the block texts, the edits, the quotes,
+    the template pin ``{id, revision, sha256}``, the answers and per-box word counts); ``content_hash`` is the decision's
+    effective-state hash at that moment. It goes with its decision (``ON DELETE CASCADE``)."""
+
+    __tablename__ = "hearing_decision_version"
+    __table_args__ = (UniqueConstraint("decision_id", "number", name="uq_hearing_decision_version_number"),)
+
+    id: UUID = Field(default_factory=uuid4, primary_key=True)
+    decision_id: UUID = Field(
+        sa_column=Column(Uuid, ForeignKey("hearing_decision.id", ondelete="CASCADE"), nullable=False)
+    )
+    number: int = Field(sa_column=Column(Integer, nullable=False))
+    created_datetime: datetime = Field(
+        default_factory=lambda: datetime.now(UTC), sa_column=Column(DateTime(timezone=True), nullable=False)
+    )
+    user_id: UUID = Field(sa_column=Column(Uuid, nullable=False))
+    kind: str = Field(sa_column=Column(String(24), nullable=False))
+    summary: list = Field(default_factory=list, sa_column=Column(JSONB, nullable=False))
+    locked: bool = Field(default=False, sa_column=Column(Boolean, nullable=False, server_default=false()))
+    snapshot: dict = Field(default_factory=dict, sa_column=Column(JSONB, nullable=False))
+    content_hash: str = Field(sa_column=Column(String(64), nullable=False))
+
+
+@event.listens_for(HearingDecisionVersion, "before_update")
+def _a_locked_version_is_never_updated(_mapper, _connection, target: HearingDecisionVersion) -> None:
+    """An issued version is locked for good (DIAAT-542 AC 4.3.2, DIAAT-562): no code path may change it. This refuses an
+    update through the ORM whether the row was locked when it was read or is being unlocked now."""
+    was_locked = target.locked or True in inspect(target).attrs.locked.history.deleted
+    if was_locked:
+        raise ValueError("An issued version of a decision is locked and cannot be changed.")
 
 
 class RateLimitCount(SQLModel, table=True):
@@ -714,6 +848,11 @@ class SpeechBatchJob(BaseTable, table=True):
     # the results. Configuration only, never content. NULL until the job succeeds.
     # none_as_null: SQL NULL, not a JSON null, when there is none.
     provenance: dict | None = Field(default=None, sa_column=Column(JSONB(none_as_null=True), nullable=True))
+
+    # DIAAT-549b (0029): the cached count of passages still to check, repaired on read by domain/review_counts.py
+    # so a list never loads a transcript. NULL until first asked for; a cached count is used only while its basis
+    # (this row's updated_datetime), threshold and announcements flag still match. SQL NULL, not a JSON null.
+    review_counts: dict | None = Field(default=None, sa_column=Column(JSONB(none_as_null=True), nullable=True))
 
     # Webhook delivery guard — set atomically by the replica that wins the dispatch race.
     # NULL means no webhook has been dispatched yet for this job.

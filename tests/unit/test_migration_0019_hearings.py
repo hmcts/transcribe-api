@@ -155,7 +155,8 @@ def test_it_can_be_applied_again_after_a_downgrade(connection):
 def test_the_models_declare_what_the_migration_creates():
     table = Hearing.__table__
     assert table.name == "hearing"
-    assert {c.name for c in table.columns} == {
+    # 0028 (DIAAT-554, tests/unit/test_migration_hearing_records.py) adds columns of its own after these.
+    assert {c.name for c in table.columns} >= {
         "id",
         "created_datetime",
         "updated_datetime",
@@ -163,7 +164,7 @@ def test_the_models_declare_what_the_migration_creates():
         "jurisdiction_id",
         "metadata",
     }
-    assert {c.name for c in table.columns if not c.nullable} == {"id", "created_datetime"}
+    assert {c.name for c in table.columns if not c.nullable} == {"id", "created_datetime", "durable"}
 
     jobs = SpeechBatchJob.__table__
     assert jobs.c.hearing_id.nullable and jobs.c.hearing_date.nullable

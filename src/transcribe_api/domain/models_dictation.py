@@ -3,7 +3,20 @@ from enum import StrEnum
 from typing import Literal
 from uuid import UUID, uuid4
 
-from sqlalchemy import CheckConstraint, Column, DateTime, Index, LargeBinary, UniqueConstraint, select, text
+from sqlalchemy import (
+    CheckConstraint,
+    Column,
+    DateTime,
+    ForeignKey,
+    Index,
+    Integer,
+    LargeBinary,
+    String,
+    UniqueConstraint,
+    Uuid,
+    select,
+    text,
+)
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import Field, Relationship, SQLModel
@@ -343,12 +356,34 @@ class Tag(BaseTable, table=True):
 
 
 class Transcription(BaseTable, table=True):
+    """A submitted dictation (a hearing document made from a dictation).
+
+    DIAAT-554 (0031): ``hearing_id`` is the hearing a judge has linked it to, NULL until they do (D2: nothing is
+    linked automatically); the hearing's deletion leaves the dictation and sets it NULL. ``reference_key`` is
+    the normalised case reference it was made with (``domain/hearings.normalise_reference``), the key of match
+    suggestions. Both are the server's: ``interface_dictation.save_transcription`` never takes them from a
+    client's body."""
+
+    __table_args__ = (
+        Index("ix_transcription_hearing_id", "hearing_id"),
+        Index("ix_transcription_reference_key", "user_id", "jurisdiction_id", "reference_key"),
+    )
+
     # index: dictation migration a8f2c9d5e1b3; restored by 0002
     user_id: UUID = Field(default=None, foreign_key="user.id", index=True)
     user: User | None = Relationship(back_populates="transcriptions")
     # DIAAT-322 (0004): the jurisdiction it was made in. Set by the server only.
     jurisdiction_id: UUID | None = Field(default=None, foreign_key="jurisdiction.id", index=True)
     title: str | None = Field(default=None)
+    hearing_id: UUID | None = Field(
+        default=None,
+        sa_column=Column(
+            Uuid,
+            ForeignKey("hearing.id", ondelete="SET NULL", name="fk_transcription_hearing_id_hearing"),
+            nullable=True,
+        ),
+    )
+    reference_key: str | None = Field(default=None, sa_column=Column(String(200), nullable=True))
     minute_versions: list["MinuteVersion"] = Relationship(back_populates="transcription")
     transcription_jobs: list["TranscriptionJob"] = Relationship(back_populates="transcription")
     tags: list["Tag"] = Relationship(
@@ -372,6 +407,8 @@ class JurisdictionTemplate(SQLModel, table=True):
         CheckConstraint("stage IN ('draft', 'test', 'live')", name="ck_jurisdiction_template_stage"),
         # The previous release's pods cannot switch on one that is not live (0012).
         CheckConstraint("NOT enabled OR stage = 'live'", name="ck_jurisdiction_template_enabled_is_live"),
+        # DIAAT-563 (0026): NULL (no version in progress) passes the check.
+        CheckConstraint("revision_stage IN ('draft', 'test')", name="ck_jurisdiction_template_revision_stage"),
     )
 
     id: UUID = Field(default_factory=uuid4, primary_key=True, nullable=False)
@@ -404,6 +441,15 @@ class JurisdictionTemplate(SQLModel, table=True):
     # The shared template it was copied from, as it was then: {template_id, name,
     # jurisdiction, jurisdiction_name, copied_at}. None for one uploaded here.
     started_from: dict | None = Field(default=None, sa_column=Column(JSONB, nullable=True))
+    # DIAAT-563 (D32, SD-3; 0026): template versioning. The version number is the template's
+    # SettingVersion.number. ``live_version`` is the one judges get while a new version is being
+    # worked on: NULL means none is in progress and this row is itself the live version (every
+    # row until template_versioning is used). While it is set, the columns above (name, file,
+    # fields) are the working copy, the version in progress, and ``stage`` and the sign-off are
+    # those of the live version. ``revision_stage`` is the working copy's stage: 'draft' (no one
+    # but administrators) or 'test' (the test group too); NULL when none is in progress.
+    live_version: int | None = Field(default=None, sa_column=Column(Integer, nullable=True))
+    revision_stage: str | None = Field(default=None, sa_column=Column(String(8), nullable=True))
     created_datetime: datetime = Field(default_factory=lambda: datetime.now(UTC), sa_type=DateTime(timezone=True))
     updated_datetime: datetime = Field(default_factory=lambda: datetime.now(UTC), sa_type=DateTime(timezone=True))
 
@@ -549,6 +595,10 @@ class AuditLog(SQLModel, table=True):
     # rows, on a global role's rows (no jurisdiction) and where no context was chosen.
     active_jurisdiction_id: UUID | None = Field(default=None)
     active_role: str | None = Field(default=None, max_length=32)
+    # 0030 (DIAAT-555, D1 (2)): every role that applied to the request (a list; one role with ``union_roles`` off);
+    # ``active_role`` is the one that authorised the action. NULL on rows from before 0030, where only
+    # ``active_role`` is known, and wherever no context was chosen.
+    active_roles: list | None = Field(default=None, sa_column=Column(JSONB(none_as_null=True), nullable=True))
 
 
 # A draft not saved for this long is gone: deleted when next read (interface_dictation).
@@ -646,3 +696,8 @@ async def mark_cleanup_failed(session: AsyncSession, job_id: UUID, error_message
         job.cleanup_failure_reason = error_message
         return True
     return False
+
+
+# DIAAT-554 (0031): Transcription.hearing_id refers to the recording area's hearing table; models_recording is read
+# last so that table is declared whenever these models are (it imports User from here the same way).
+from transcribe_api.domain import models_recording  # noqa: E402,F401
