@@ -79,14 +79,18 @@ from hmcts_azure_auth.roles import get_valid_roles
 from hmcts_otel.fastapi import set_request_jurisdiction
 from starlette.concurrency import run_in_threadpool
 
+from transcribe_api.domain import feature_flags
 from transcribe_api.domain.auth import app_token
 from transcribe_api.domain.auth.app_token import AppPrincipal, AppTokenError
 from transcribe_api.domain.auth.context import (
     AuditContext,
     check_advisory_headers,
     context_required,
+    role_header_is_another_held_role,
+    roles_acted_in,
     set_audit_context,
 )
+from transcribe_api.domain.auth.permissions import primary_role
 
 logger = logging.getLogger(__name__)
 
@@ -222,12 +226,19 @@ def build_token_user_dep(
         if require_context:
             if principal.ctx is None:
                 raise context_required()
-            check_advisory_headers(request, principal.ctx)
+            # An X-Role of another role held in the jurisdiction is stale or not according to ``union_roles``
+            # (D1): the flag is read (a cached database read, so in the threadpool) only when it decides.
+            union = False
+            if role_header_is_another_held_role(request, principal.ctx, principal.assignments):
+                union = await run_in_threadpool(feature_flags.is_union_roles_enabled)
+            check_advisory_headers(
+                request, principal.ctx, assignments=principal.assignments, union_roles=union
+            )
         if inspect.iscoroutinefunction(user_resolver):
             user = await user_resolver(principal)
         else:
             user = await run_in_threadpool(user_resolver, principal)
-        await _stamp_audit_context(principal)
+        await _stamp_audit_context(principal, user)
         return user
 
     return _dep
@@ -242,8 +253,11 @@ def _stamp_telemetry_jurisdiction(principal: AppPrincipal) -> None:
         set_request_jurisdiction(principal.ctx.jurisdiction)
 
 
-async def _stamp_audit_context(principal: AppPrincipal) -> None:
-    """Audit rows written in this request carry the context it acts in (record_audit)."""
+async def _stamp_audit_context(principal: AppPrincipal, user: object = None) -> None:
+    """Audit rows written in this request carry the context it acts in (record_audit): the jurisdiction, the set of
+    roles that apply (``roles_acted_in``: with ``union_roles`` on, which the resolved ``user`` carries, every role
+    held in the jurisdiction; else the context's one role) and the primary role of that set. A permission check that
+    passes then re-stamps the role with the one that authorised the route (``authorisation.enforce_permission``)."""
     from transcribe_api.domain.jurisdictions import jurisdiction_id_for_code, known_jurisdiction_id
 
     ctx = principal.ctx
@@ -255,4 +269,5 @@ async def _stamp_audit_context(principal: AppPrincipal) -> None:
         jurisdiction_id = known_jurisdiction_id(ctx.jurisdiction) or await run_in_threadpool(
             jurisdiction_id_for_code, ctx.jurisdiction
         )
-    set_audit_context(AuditContext(jurisdiction_id=jurisdiction_id, role=ctx.role))
+    roles = roles_acted_in(ctx, principal.assignments, bool(getattr(user, "union_roles", False)))
+    set_audit_context(AuditContext(jurisdiction_id=jurisdiction_id, role=primary_role(roles) or ctx.role, roles=roles))

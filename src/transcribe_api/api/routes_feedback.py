@@ -33,13 +33,14 @@ from pydantic import BaseModel, ValidationError
 from sqlmodel import Session
 from starlette.requests import ClientDisconnect
 
-from transcribe_api.api.routes_dictation_privileged import _inlined_schema
+from transcribe_api.api.request_body import inlined_schema as _inlined_schema
 from transcribe_api.api.routes_recording import limiter
 from transcribe_api.domain import feature_flags, feedback, feedback_store
 from transcribe_api.domain.audit import DENIED, FAILED, SUCCESS, deferred_audit, record_audit
 from transcribe_api.domain.auth.auth_models_dictation import AuthenticatedUser
-from transcribe_api.domain.auth.context import check_advisory_headers, context_of
+from transcribe_api.domain.auth.context import acting_roles, check_advisory_headers, context_of
 from transcribe_api.domain.auth.dependencies_dictation import signed_in_endpoint
+from transcribe_api.domain.auth.permissions import primary_role
 from transcribe_api.runtime import db_connection
 from transcribe_api.runtime.security_events import (
     BLOCKED,
@@ -222,7 +223,12 @@ async def send_feedback(
         sent, recorded = await _report_in(request, recording)
         hearing = None
         if sent.hearing is not None:
-            check_advisory_headers(request, context_of(sender))
+            check_advisory_headers(
+                request,
+                context_of(sender),
+                assignments=sender.assignments,
+                union_roles=sender.union_roles,
+            )
             hearing = await asyncio.to_thread(_attached_hearing, sender, sent.hearing)
         technical = None
         if sent.technical is not None:
@@ -236,7 +242,7 @@ async def send_feedback(
             sender_id=sender.id,
             may_contact=sent.may_contact,
             jurisdiction=ctx.jurisdiction if ctx else None,
-            role=ctx.role if ctx else None,
+            role=primary_role(acting_roles(sender)) if ctx else None,
             kind=sent.kind,
             impact=sent.impact,
             description=sent.description,

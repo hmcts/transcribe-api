@@ -1,8 +1,9 @@
 """The system feature flags, for a SystemAdministrator (DIAAT-392), under ``/api/admin``.
 
 ``GET /api/admin/feature-flags`` lists them and ``PUT /api/admin/feature-flags/{name}`` sets one;
-both need ``feature_flags.manage`` (acting as SystemAdministrator). The first
-flag is ``dictation_enabled``. A change is audited as ``feature_flag.changed`` with the flag, the
+both need ``feature_flags.manage`` (acting as SystemAdministrator). The list is the settable flags
+only: the seven others and ``redesign`` (``feature_flags.FLAG_DEFAULTS``). The 15 other redesign flags follow
+``redesign`` and cannot be set: the PUT refuses their names as it refuses any unknown flag. A change is audited as ``feature_flag.changed`` with the flag, the
 value it had, the value it has now and the roles the caller acted as; the process that took the
 change clears its flag cache, so ``GET /api/flags`` and the dictation off-switch see it at once
 (other replicas within ``feature_flags.CACHE_TTL_SECONDS``). Plain defs: the work is synchronous,
@@ -90,9 +91,8 @@ def set_feature_flag(
     response.headers["Cache-Control"] = "no-store"
     if name not in feature_flags.FLAG_DEFAULTS:
         raise error(404, "flag_not_found", "There is no such feature flag.")
-    ctx = auth_context.context_of(user)
     with Session(db_connection.get_engine()) as session:
-        acted_as = [ctx.role] if ctx else []
+        acted_as = list(auth_context.acting_roles(user))
         # Audited in the same transaction as the change (fail-closed: domain/feature_flags.set_flag).
         feature_flags.set_flag(session, name, body.value, updated_by=user.id, acted_as=acted_as)
         return _flags(session)

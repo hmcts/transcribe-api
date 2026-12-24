@@ -12,6 +12,7 @@ from sqlmodel import Session, select
 
 from tests.unit import auth_fixtures as af
 from tests.unit.admin_fixtures import ADMIN, JUDGE, LTM, SUPER, Person, make_world
+from tests.unit.flag_helpers import flags_on
 from transcribe_api.domain.models_dictation import RoleAssignment
 
 pytestmark = pytest.mark.real_jurisdictions
@@ -731,3 +732,32 @@ def test_nobody_else_reads_the_history(world, cast, who):
     role = JUDGE if who == "judge_iac" else None
     response = _history(person, role=role, at="IAC" if role else None)
     assert response.status_code == 403
+
+
+# --- the union of roles (DIAAT-555, D1) -----------------------------------------------------------------
+
+
+@pytest.fixture
+def union_on(monkeypatch):
+
+    flags_on(monkeypatch, "union_roles")
+
+
+def test_under_the_union_an_administrator_who_is_also_a_judge_lists_the_users_of_their_jurisdiction_only(
+    world, cast, union_on
+):
+    person = world.person("Judge And Admin", ("IAC", JUDGE), ("IAC", ADMIN), ("ET", JUDGE))
+    for acting_as in (JUDGE, ADMIN):
+        page = person.get("/api/admin/users", role=acting_as, jurisdiction="IAC")
+        assert page.status_code == 200, (acting_as, page.text)
+        listed = emails(page.json())
+        assert cast.judge_iac.email in listed and person.email in listed
+        assert cast.judge_et.email not in listed  # an ET-only judge is not in their jurisdiction
+    # In ET they hold Judge alone: no administration there.
+    assert person.get("/api/admin/users", role=JUDGE, jurisdiction="ET").status_code == 403
+
+
+def test_with_the_union_off_the_same_person_acting_as_a_judge_lists_no_users(world, cast):
+    person = world.person("Judge And Admin", ("IAC", JUDGE), ("IAC", ADMIN))
+    assert person.get("/api/admin/users", role=JUDGE, jurisdiction="IAC").status_code == 403
+    assert person.get("/api/admin/users", role=ADMIN, jurisdiction="IAC").status_code == 200

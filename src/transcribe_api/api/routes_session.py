@@ -5,7 +5,8 @@ dev persona): it returns the BenchNotes access token every other route then requ
 The rest work for any signed-in user, with or without a context chosen:
 
 * ``GET /api/me/permissions``: who am I, what do I hold, what am I acting as and may do;
-* ``PUT /api/me/context``: choose the (jurisdiction, role) to act as (403 for one not held);
+* ``PUT /api/me/context``: choose the (jurisdiction, role) to act as (403 for one not held); with ``union_roles`` on
+  (D1) the jurisdiction alone, and a role that is sent is checked and then ignored;
 * ``DELETE /api/me/jurisdictions/{code}``: leave a jurisdiction (audited ``membership.leave``);
 * ``GET /api/jurisdictions/public``: the enabled, live jurisdictions, for the access request form.
 
@@ -20,6 +21,7 @@ import logging
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response
+from fastapi.exceptions import RequestValidationError
 from pydantic import BaseModel, StringConstraints
 from sqlmodel import Session, select
 from starlette.concurrency import run_in_threadpool
@@ -28,18 +30,24 @@ from transcribe_api.domain.assignments import leave_jurisdiction, load_assignmen
 from transcribe_api.domain.audit import stage_audit
 from transcribe_api.domain.auth.app_token import Context
 from transcribe_api.domain.auth.authorisation import sign_in_endpoint
-from transcribe_api.domain.auth.context import context_not_available, error, parse_requested_context
+from transcribe_api.domain.auth.context import (
+    acting_roles,
+    context_not_available,
+    error,
+    held_in_jurisdiction,
+    parse_requested_context,
+)
 from transcribe_api.domain.auth.dependencies_dictation import signed_in_endpoint
 from transcribe_api.domain.auth.dev_personas import PERSONAS
-from transcribe_api.domain.auth.permissions import REQUESTABLE_ROLES, ROLE_SYSTEM_ADMIN
+from transcribe_api.domain.auth.permissions import REQUESTABLE_ROLES, ROLE_SYSTEM_ADMIN, primary_role
 from transcribe_api.domain.auth.sessions import (
     JurisdictionRef,
     MeResponse,
     SessionResponse,
     SignInIdentity,
     build_me,
-    contexts_of,
     ensure_preview_assignments,
+    held_pairs,
     mint_session,
     sign_in,
 )
@@ -157,40 +165,73 @@ def create_session(
 
 @router.get("/me/permissions", response_model=MeResponse)
 def my_permissions(response: Response, current_user: User = Depends(signed_in_endpoint)) -> MeResponse:
-    """Who the signed-in user is, the contexts they may act in (read now), what they are acting
-    as (the token's context) and the permissions of that role only. Works with no context
-    chosen, and for a user with no role."""
+    """Who the signed-in user is, what they hold (read now), what they are acting as (the token's context) and
+    the permissions of the roles that apply in it: that role only, or with ``union_roles`` on the union of the
+    roles they hold in the active jurisdiction (``active_roles``; what the token authorises, so a role added or
+    removed since is reflected at the next mint). Works with no context chosen, and for a user with no role."""
     _no_store(response)
     with Session(get_engine()) as session:
-        return build_me(session, current_user.db_user, sysadmin=current_user.sysadmin, ctx=current_user.ctx)
+        return build_me(
+            session,
+            current_user.db_user,
+            sysadmin=current_user.sysadmin,
+            ctx=current_user.ctx,
+            active_roles=acting_roles(current_user),
+        )
 
 
 class ContextBody(BaseModel):
     # null: the global JurisdictionSuperAdministrator, or SystemAdministrator. Required, so that
     # leaving it out is not taken to mean that.
     jurisdiction: Annotated[str, StringConstraints(strip_whitespace=True, max_length=16)] | None
-    role: Annotated[str, StringConstraints(strip_whitespace=True, max_length=64)]
+    # With ``union_roles`` on a jurisdiction is chosen, not a role: for a jurisdiction it may be left out (an older
+    # web sends it, and it is ignored for one release); it is required for ``jurisdiction: null``. Off, it is
+    # required as it always was (422).
+    role: Annotated[str, StringConstraints(strip_whitespace=True, max_length=64)] | None = None
 
 
 @router.put("/me/context", response_model=SessionResponse)
 def set_context(
     body: ContextBody, response: Response, current_user: User = Depends(signed_in_endpoint)
 ) -> SessionResponse:
-    """Act as ``role`` in ``jurisdiction`` from now on: a new token with that context. 403
-    ``context_not_available`` for a pair the user does not hold (SystemAdministrator, with no
-    jurisdiction, only for a holder of the Entra role); nothing changes."""
+    """Act in ``jurisdiction`` from now on: a new token with that context. 403 ``context_not_available`` for a
+    jurisdiction the user holds no role in, or a ``role`` they do not hold there (SystemAdministrator, with no
+    jurisdiction, only for a holder of the Entra role); nothing changes.
+
+    ``union_roles`` on (D1, DIAAT-551): for a jurisdiction the context is the jurisdiction, with the primary role
+    of the roles held there; a ``role`` that is sent is checked (403 if not held there) and then ignored, and may be
+    left out. For ``jurisdiction: null`` the ``role`` is required (400 ``role_required``): the global
+    JurisdictionSuperAdministrator, or SystemAdministrator for a holder of the Entra role. Off: the pair, as before
+    (``role`` required: 422)."""
     _no_store(response)
-    wanted = Context(jurisdiction=body.jurisdiction.upper() if body.jurisdiction else None, role=body.role)
+    union_roles = bool(getattr(current_user, "union_roles", False))
+    if body.role is None and not union_roles:
+        # What the model did when the role was required.
+        raise RequestValidationError(
+            [{"type": "missing", "loc": ("body", "role"), "msg": "Field required", "input": body.model_dump()}]
+        )
+    jurisdiction = body.jurisdiction.upper() if body.jurisdiction else None
+    if jurisdiction is None and body.role is None:
+        raise error(400, "role_required", "Say which role you are working as when you name no jurisdiction.")
     with Session(get_engine()) as session:
-        held = contexts_of(load_assignments(session, current_user.id), current_user.sysadmin)
-        if wanted not in held:
-            raise context_not_available()
+        assignments = load_assignments(session, current_user.id)
+        held = held_pairs(assignments, current_user.sysadmin)
+        if union_roles and jurisdiction is not None:
+            roles = held_in_jurisdiction(held, jurisdiction)
+            if not roles or (body.role is not None and body.role not in roles):
+                raise context_not_available()
+            wanted = Context(jurisdiction=jurisdiction, role=primary_role(roles) or roles[0])
+        else:
+            wanted = Context(jurisdiction=jurisdiction, role=body.role or "")
+            if wanted not in held:
+                raise context_not_available()
         return mint_session(
             session,
             current_user.db_user,
             sysadmin=current_user.sysadmin,
             chosen=wanted,
             session_expires_at=current_user.session_expires_at,
+            union_roles=union_roles,
         )
 
 

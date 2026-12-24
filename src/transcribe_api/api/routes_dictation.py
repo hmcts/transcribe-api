@@ -18,6 +18,7 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response
 from hmcts_otel import StageHandle, background_span, journey, record_event, stage
 from hmcts_otel import conventions as c
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from sqlalchemy.exc import IntegrityError
 from sqlmodel import Session
 from starlette.responses import JSONResponse, StreamingResponse
 
@@ -53,6 +54,7 @@ from transcribe_api.documents.uploaded_templates import (
     unknown_sections,
 )
 from transcribe_api.documents.versioning import track_render
+from transcribe_api.domain import feature_flags, hearings
 from transcribe_api.domain.audit import (
     SECTIONED_TRANSCRIPT,
     TRANSCRIPT,
@@ -66,6 +68,7 @@ from transcribe_api.domain.audit import (
 from transcribe_api.domain.auth.authorisation import public_endpoint
 from transcribe_api.domain.auth.dependencies_dictation import (
     get_active_jurisdiction,
+    require_draft_permission,
     require_permission,
 )
 from transcribe_api.domain.blob_ownership import (
@@ -120,6 +123,7 @@ from transcribe_api.runtime.security_events import (
     DOCUMENT,
     MINUTE_VERSION,
     READ,
+    SUBMIT,
     TEST,
     TRANSCRIPTION,
     TRANSCRIPTION_JOB,
@@ -764,6 +768,10 @@ async def save_transcription_route(
     """Save or update a transcription."""
     logger.info("saving transcription for user %s", _sanitize_for_log(current_user.id))
 
+    # DIAAT-554: the link to a hearing and the case reference key are the server's (a link is the judge's confirm,
+    # ``PUT /api/hearing-records/{id}/dictations/{id}``): never taken from a client's body. An existing row keeps its own.
+    transcription_data.hearing_id = None
+    transcription_data.reference_key = None
     try:
         return save_transcription(transcription_data, current_user.id, jurisdiction.id)
     except JurisdictionConflictError:
@@ -1198,10 +1206,18 @@ class LiveTranscriptionSubmissionRequest(BaseModel):
 
     ``form_data`` is the retired IAC decision form's, which a page from before sends: it
     is accepted only to be refused in plain words (submission_without_template).
+
+    ``hearing_id`` (DIAAT-554, D2): the hearing the judge is submitting into, which links the dictation to
+    it. Never set by anything but the judge's own choice. The model forbids extra keys, so a pod from
+    before this release answers 422 to a body that has it (R1): the web sends it only behind
+    ``hearing_records``. With that flag off the key is refused at once (404 ``hearing_records_off``);
+    with it on the hearing must be the caller's, in the jurisdiction they work in (404 otherwise), and
+    that is checked before anything is rendered or stored.
     """
 
     model_config = ConfigDict(extra="forbid")
 
+    hearing_id: uuid.UUID | None = None
     form_data: dict | None = None
     template_id: uuid.UUID | None = None
     template_revision: str | None = Field(default=None, max_length=64)
@@ -1377,7 +1393,7 @@ async def _render_hearing_document_off_loop(**kwargs) -> Path:
 @router.post("/live-transcription/submission", response_model=LiveTranscriptionSubmissionResponse)
 async def save_live_transcription_submission(
     request: LiveTranscriptionSubmissionRequest,
-    current_user: User = Depends(require_permission("dictation.use")),
+    current_user: User = Depends(require_draft_permission),
     jurisdiction: ActiveJurisdiction = Depends(get_active_jurisdiction),
     dictation_session_id: str | None = Header(default=None, alias="X-Dictation-Session-Id"),
 ) -> LiveTranscriptionSubmissionResponse:
@@ -1385,7 +1401,14 @@ async def save_live_transcription_submission(
 
     The document is one of the jurisdiction's uploaded templates (DIAAT-344) filled with
     the judge's ``values``. A submission without one comes from a page from before the
-    IAC's decision form was retired: refused (400), so the judge reloads and chooses one."""
+    IAC's decision form was retired: refused (400), so the judge reloads and chooses one.
+
+    With a ``hearing_id`` (DIAAT-554) the dictation is linked to that hearing, which is checked first."""
+    hearing = (
+        None
+        if request.hearing_id is None
+        else await asyncio.to_thread(_hearing_to_submit_into, request.hearing_id, current_user.id, jurisdiction)
+    )
     if request.template_id is None:
         raise HTTPException(
             status_code=400,
@@ -1414,7 +1437,7 @@ async def save_live_transcription_submission(
             # type as the code); it is turned into the client's generic 500 outside.
             with stage("submission") as submission_stage:
                 return await _save_live_transcription_submission(
-                    request, current_user, jurisdiction, submission_id, submission_stage, plan
+                    request, current_user, jurisdiction, submission_id, submission_stage, plan, hearing
                 )
         except HTTPException:
             raise
@@ -1424,6 +1447,24 @@ async def save_live_transcription_submission(
                 _sanitize_for_log(current_user.id),
             )
             raise HTTPException(status_code=500, detail="Failed to save submission data") from None
+
+
+def _hearing_to_submit_into(hearing_id: UUID, user_id: UUID, jurisdiction: ActiveJurisdiction) -> hearings.HearingRecord:
+    """The caller's hearing a submission names, or the 404 that refuses it, before anything is rendered or stored.
+
+    ``hearing_records_off`` when the flag is not in effect (with the D38 retention guard): the route cannot be used to
+    link a dictation, or make a hearing durable, while that storage is off. Someone else's hearing, another
+    jurisdiction's and an unknown one are the same 404 (R3), the first two recorded."""
+    if not feature_flags.is_hearing_records_enabled():
+        raise HTTPException(
+            status_code=404,
+            detail={"code": hearings.HEARING_RECORDS_OFF, "message": "Hearing records are not switched on."},
+        )
+    with Session(get_engine()) as session:
+        record = hearings.own_hearing_recorded(session, hearing_id, user_id, jurisdiction.id, SUBMIT)
+    if record is None:
+        raise HTTPException(status_code=404, detail="Hearing not found")
+    return record
 
 
 @dataclass
@@ -1438,6 +1479,8 @@ class _DocumentPlan:
     download_filename: str
     # Its file's hash: the version that made the document.
     version: str | None = None
+    # The case reference the judge gave (the first text answer, D41): the stored dictation's ``reference_key``.
+    case_reference: str | None = None
 
 
 def _filename_part(name: str) -> str:
@@ -1530,7 +1573,40 @@ def _uploaded_template_plan(
         title=f"{name}: {first_text}" if first_text else name,
         download_filename=f"[{today}] {_filename_part(name) or 'Document'}.docx",
         version=sha256[:12],
+        case_reference=first_text,
     )
+
+
+def _save_submitted_transcription(
+    plan: _DocumentPlan, user_id: UUID, jurisdiction_id: UUID, hearing: hearings.HearingRecord | None
+) -> Transcription:
+    """The transcription of a submission: titled as the plan says, with the normalised case reference it was made
+    with (D41, always) and, if the judge submitted into a hearing the route has checked is theirs, linked to it
+    (the hearing is stored first if it is a job from before hearings, then durable, and counts as active).
+
+    A hearing that has been deleted since the check (the foreign key refuses the link) does not lose the
+    dictation: it is saved unlinked, and is its own row in the list (D20)."""
+    reference_key = hearings.normalise_reference(plan.case_reference)
+
+    def save(hearing_id: UUID | None) -> Transcription:
+        transcription = Transcription(
+            user_id=user_id, title=plan.title, hearing_id=hearing_id, reference_key=reference_key
+        )
+        return save_transcription(transcription, user_id, jurisdiction_id)
+
+    if hearing is None:
+        return save(None)
+    with Session(get_engine()) as session:
+        hearing_id = hearings.store_for_dictation(session, hearing)
+    if hearing_id is None:
+        return save(None)
+    try:
+        saved = save(hearing_id)
+    except IntegrityError:
+        return save(None)
+    with Session(get_engine()) as session:
+        hearings.settle_new_dictation(session, hearing_id)
+    return saved
 
 
 def _dictation_session_id(value: str | None) -> str | None:
@@ -1550,6 +1626,7 @@ async def _save_live_transcription_submission(  # NOSONAR
     submission_id: uuid.UUID,
     submission_stage: StageHandle,
     plan: _DocumentPlan,
+    hearing: hearings.HearingRecord | None = None,
 ) -> LiveTranscriptionSubmissionResponse:
     # DIAAT-279: on the document events; the version is added once rendering has
     # loaded the document content: the content of this render only (DIAAT-286, see
@@ -1671,12 +1748,9 @@ async def _save_live_transcription_submission(  # NOSONAR
         download_filename = plan.download_filename
 
         # Create transcription record for the hearing
-        transcription_title = plan.title
-        transcription = Transcription(
-            user_id=current_user.id,
-            title=transcription_title,
+        saved_transcription = await asyncio.to_thread(
+            _save_submitted_transcription, plan, current_user.id, jurisdiction.id, hearing
         )
-        saved_transcription = save_transcription(transcription, current_user.id, jurisdiction.id)
 
         # Generate download URL for the document
         _settings = get_settings()
@@ -1992,7 +2066,7 @@ async def generate_realtime_summary_endpoint(
 
 @router.get("/live-draft", response_model=LiveDraftResponse)
 async def get_live_draft_route(
-    current_user: User = Depends(require_permission("dictation.use")),
+    current_user: User = Depends(require_draft_permission),
     jurisdiction: ActiveJurisdiction = Depends(get_active_jurisdiction),
 ) -> LiveDraftResponse:
     """Return the current user's in-progress draft in this jurisdiction, or 404 if none or expired."""
@@ -2012,7 +2086,7 @@ async def get_live_draft_route(
 @router.put("/live-draft", status_code=204)
 async def upsert_live_draft_route(
     payload: LiveDraftPayload,
-    current_user: User = Depends(require_permission("dictation.use")),
+    current_user: User = Depends(require_draft_permission),
     jurisdiction: ActiveJurisdiction = Depends(get_active_jurisdiction),
 ) -> None:
     """Create or overwrite the current user's in-progress draft in this jurisdiction."""
@@ -2022,7 +2096,7 @@ async def upsert_live_draft_route(
 
 @router.delete("/live-draft", status_code=204)
 async def delete_live_draft_route(
-    current_user: User = Depends(require_permission("dictation.use")),
+    current_user: User = Depends(require_draft_permission),
     jurisdiction: ActiveJurisdiction = Depends(get_active_jurisdiction),
 ) -> None:
     """Delete the current user's in-progress draft in this jurisdiction (on restore, discard, or submit)."""

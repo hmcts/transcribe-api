@@ -13,8 +13,24 @@
   "DELETE /api/admin/jurisdictions/{code}/templates/{template_id}": [
     "templates.manage"
   ],
+  "DELETE /api/decisions/{hearing_id}/blocks/{tag}/edit": [
+    "hearing.own"
+  ],
+  "DELETE /api/decisions/{hearing_id}/quotes/{quote_id}": [
+    "hearing.own"
+  ],
+  "DELETE /api/hearing-records/{hearing_id}": [
+    "hearing.own"
+  ],
+  "DELETE /api/hearing-records/{hearing_id}/dictations/{transcription_id}": [
+    "hearing.own"
+  ],
+  "DELETE /api/hearing-records/{hearing_id}/workspace": [
+    "hearing.own"
+  ],
   "DELETE /api/live-draft": [
-    "dictation.use"
+    "dictation.use",
+    "hearing.own"
   ],
   "DELETE /api/me/jurisdictions/{code}": [
     "exempt:signed_in"
@@ -95,6 +111,18 @@
     "jurisdiction_super_admin.assign",
     "users.manage"
   ],
+  "GET /api/decisions/{hearing_id}": [
+    "hearing.own"
+  ],
+  "GET /api/decisions/{hearing_id}/document": [
+    "hearing.own"
+  ],
+  "GET /api/decisions/{hearing_id}/versions": [
+    "hearing.own"
+  ],
+  "GET /api/decisions/{hearing_id}/versions/{number}": [
+    "hearing.own"
+  ],
   "GET /api/download": [
     "documents.export"
   ],
@@ -116,6 +144,18 @@
   "GET /api/healthcheck/azure-storage": [
     "system.settings"
   ],
+  "GET /api/hearing-records/last-template": [
+    "hearing.own"
+  ],
+  "GET /api/hearing-records/{hearing_id}": [
+    "hearing.own"
+  ],
+  "GET /api/hearing-records/{hearing_id}/workspace": [
+    "hearing.own"
+  ],
+  "GET /api/hearing-summary": [
+    "hearing.own"
+  ],
   "GET /api/jurisdictions/current": [
     "app.access"
   ],
@@ -131,7 +171,8 @@
     "recording.own"
   ],
   "GET /api/live-draft": [
-    "dictation.use"
+    "dictation.use",
+    "hearing.own"
   ],
   "GET /api/me/permissions": [
     "exempt:signed_in"
@@ -193,6 +234,9 @@
   "GET /api/v1/hearings/{hearing_id}/history": [
     "recording.audit.read"
   ],
+  "GET /api/v1/hearings/{hearing_id}/transcript-export": [
+    "recording.own"
+  ],
   "GET /api/v1/jobs": [
     "recording.own"
   ],
@@ -215,6 +259,9 @@
     "jurisdiction_admin.assign",
     "jurisdiction_super_admin.assign",
     "users.manage"
+  ],
+  "PATCH /api/hearing-records/{hearing_id}": [
+    "hearing.own"
   ],
   "PATCH /api/v1/hearings/{hearing_id}/case-reference": [
     "recording.own"
@@ -266,10 +313,19 @@
   "POST /api/admin/jurisdictions/{code}/templates/from-base": [
     "templates.manage"
   ],
+  "POST /api/admin/jurisdictions/{code}/templates/inspect": [
+    "templates.manage"
+  ],
   "POST /api/admin/jurisdictions/{code}/templates/{template_id}/history/{number}/restore": [
     "templates.manage"
   ],
   "POST /api/admin/jurisdictions/{code}/templates/{template_id}/preview": [
+    "templates.manage"
+  ],
+  "POST /api/admin/jurisdictions/{code}/templates/{template_id}/preview-blocks": [
+    "templates.manage"
+  ],
+  "POST /api/admin/jurisdictions/{code}/templates/{template_id}/revision/discard": [
     "templates.manage"
   ],
   "POST /api/admin/users/{user_id}/deactivate": [
@@ -283,6 +339,21 @@
   "POST /api/auth/session": [
     "exempt:sign_in"
   ],
+  "POST /api/decisions/document": [
+    "hearing.own"
+  ],
+  "POST /api/decisions/preview": [
+    "hearing.own"
+  ],
+  "POST /api/decisions/{hearing_id}/quotes": [
+    "hearing.own"
+  ],
+  "POST /api/decisions/{hearing_id}/status": [
+    "hearing.own"
+  ],
+  "POST /api/decisions/{hearing_id}/versions/{number}/restore": [
+    "hearing.own"
+  ],
   "POST /api/feedback": [
     "exempt:signed_in"
   ],
@@ -295,6 +366,12 @@
   "POST /api/get-upload-url": [
     "dictation.use"
   ],
+  "POST /api/hearing-records": [
+    "hearing.own"
+  ],
+  "POST /api/hearing-records/matches": [
+    "hearing.own"
+  ],
   "POST /api/langfuse/score": [
     "dictation.use"
   ],
@@ -302,7 +379,8 @@
     "dictation.use"
   ],
   "POST /api/live-transcription/submission": [
-    "dictation.use"
+    "dictation.use",
+    "hearing.own"
   ],
   "POST /api/security/alert-test": [
     "security.alert_test"
@@ -376,8 +454,21 @@
   "PUT /api/admin/jurisdictions/{code}/wording": [
     "jurisdiction.wording.edit"
   ],
+  "PUT /api/decisions/{hearing_id}": [
+    "hearing.own"
+  ],
+  "PUT /api/decisions/{hearing_id}/blocks/{tag}": [
+    "hearing.own"
+  ],
+  "PUT /api/hearing-records/{hearing_id}/dictations/{transcription_id}": [
+    "hearing.own"
+  ],
+  "PUT /api/hearing-records/{hearing_id}/workspace": [
+    "hearing.own"
+  ],
   "PUT /api/live-draft": [
-    "dictation.use"
+    "dictation.use",
+    "hearing.own"
   ],
   "PUT /api/me/context": [
     "exempt:signed_in"

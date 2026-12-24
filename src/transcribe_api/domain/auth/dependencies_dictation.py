@@ -15,9 +15,15 @@ import re
 from fastapi import Depends
 from sqlmodel import Session
 
+from transcribe_api.domain import feature_flags
 from transcribe_api.domain.auth.app_token import AppPrincipal
 from transcribe_api.domain.auth.auth_models_dictation import AuthenticatedUser
-from transcribe_api.domain.auth.authorisation import EXEMPT_SIGNED_IN, build_require_permission, mark_exempt
+from transcribe_api.domain.auth.authorisation import (
+    DRAFT_PERMISSIONS,
+    EXEMPT_SIGNED_IN,
+    build_require_permission,
+    mark_exempt,
+)
 from transcribe_api.domain.auth.token_auth import build_token_user_dep
 from transcribe_api.domain.auth.user_loading import load_user
 from transcribe_api.domain.jurisdictions import jurisdiction_dependency
@@ -98,6 +104,8 @@ def _resolve_user(principal: AppPrincipal) -> AuthenticatedUser:
         sysadmin=principal.sysadmin,
         assignments=principal.assignments,
         session_expires_at=principal.session_expires_at,
+        # Read once per request, here in the threadpool (a cached database read), not per check.
+        union_roles=feature_flags.is_union_roles_enabled(),
     )
 
 
@@ -116,6 +124,11 @@ get_active_jurisdiction = jurisdiction_dependency(get_current_user)
 
 # The permission every dictation route declares (domain/auth/authorisation.py).
 require_permission = build_require_permission(get_current_user)
+
+# The live-draft and submission routes (D34): dictation.use or hearing.own. hearing.own counts only while the
+# flag hearing_draft_routes is on (authorisation.enforce_permission), so with it off these routes refuse a
+# Judge with dictation off exactly as before.
+require_draft_permission = require_permission(*DRAFT_PERMISSIONS)
 
 
 def signed_in_endpoint(user=Depends(get_signed_in_user)):

@@ -7,7 +7,7 @@ import pytest
 from transcribe_api.domain.auth import permissions as p
 
 # The contract's list, exactly (authz-contract.md section 1).
-CONTRACT_PERMISSIONS = ["app.access", "context.switch", "access.request", "access.approve", "dictation.use", "recording.upload", "recording.own", "documents.export", "recording.audit.read", "recording.any.read", "recording.any.edit", "recording.any.delete", "dictation.any.read", "admin.access", "legal_text.manage", "templates.manage", "document_content.read", "document_content.write", "users.manage", "accounts.manage", "jurisdiction_admin.assign", "jurisdiction_super_admin.assign", "role_audit.read", "jurisdiction.create", "jurisdictions.manage", "jurisdiction.wording.edit", "jurisdiction.features", "feature_flags.manage", "system.settings", "security.alert_test", "feedback.read"]
+CONTRACT_PERMISSIONS = ["app.access", "context.switch", "access.request", "access.approve", "dictation.use", "recording.upload", "recording.own", "documents.export", "recording.audit.read", "hearing.own", "recording.any.read", "recording.any.edit", "recording.any.delete", "dictation.any.read", "admin.access", "legal_text.manage", "templates.manage", "document_content.read", "document_content.write", "users.manage", "accounts.manage", "jurisdiction_admin.assign", "jurisdiction_super_admin.assign", "role_audit.read", "jurisdiction.create", "jurisdictions.manage", "jurisdiction.wording.edit", "jurisdiction.features", "feature_flags.manage", "system.settings", "security.alert_test", "feedback.read"]
 
 COMMON = ["app.access", "context.switch", "access.request"]
 
@@ -15,7 +15,7 @@ COMMON = ["app.access", "context.switch", "access.request"]
 CONTRACT_ROLE_MAP = {
     "Judge": COMMON
     + ["dictation.use", "recording.upload", "recording.own", "documents.export", "recording.audit.read"]
-    + ["document_content.read"],
+    + ["hearing.own", "document_content.read"],
     "LegalTextManager": COMMON + ["admin.access", "legal_text.manage", "document_content.read", "document_content.write"],
     "JurisdictionAdministrator": COMMON
     + ["admin.access", "users.manage", "access.approve", "role_audit.read", "templates.manage"],
@@ -70,6 +70,21 @@ def test_only_a_judge_has_the_recording_and_dictation_permissions():
             held = set(p.permissions_for(role, sysadmin))
             assert (own <= held) is (role == "Judge"), (role, sysadmin)
             assert not held & (own - {"recording.audit.read"}) or role == "Judge"
+
+
+def test_only_a_judge_holds_hearing_own_and_a_system_administrator_never_does():
+    """DIAAT-547 (D30, D34): the permission of the hearing-record and hearing-summary routes. Not dictation.use, so
+    none of them depends on the dictation switch."""
+    assert "hearing.own" in p.PERMISSIONS and "hearing.own" not in p.UNGRANTED_PERMISSIONS
+    assert p.PERMISSIONS.index("hearing.own") == p.PERMISSIONS.index("recording.audit.read") + 1
+    for role in p.STORED_ROLES:
+        for sysadmin in (False, True):
+            assert ("hearing.own" in p.permissions_for(role, sysadmin)) is (role == "Judge"), (role, sysadmin)
+    for role in ("LegalTextManager", "JurisdictionAdministrator", "JurisdictionSuperAdministrator"):
+        assert "hearing.own" not in p.ROLE_PERMISSIONS[role]
+    assert "hearing.own" not in p.permissions_for("SystemAdministrator", True)
+    assert "hearing.own" not in p.permissions_for("SystemAdministrator", False)
+    assert "hearing.own" not in p.SYSTEM_ADMIN_PERMISSIONS
 
 
 def test_nobody_has_the_any_permissions():

@@ -68,6 +68,7 @@ PERMISSIONS: tuple[str, ...] = (
     "recording.own",
     "documents.export",
     "recording.audit.read",
+    "hearing.own",
     "recording.any.read",
     "recording.any.edit",
     "recording.any.delete",
@@ -103,6 +104,7 @@ ROLE_PERMISSIONS: dict[str, frozenset[str]] = {
             "recording.own",
             "documents.export",
             "recording.audit.read",
+            "hearing.own",
             "document_content.read",
         }
     ),
@@ -185,6 +187,38 @@ def permissions_for(role: str | None, sysadmin: bool = False) -> list[str]:
     return [permission for permission in PERMISSIONS if permission in granted]
 
 
+# The order in which one role is chosen out of several held in a jurisdiction, wherever a single role is still
+# needed (union_roles, D1): the one shown as "the role", and the one recorded as having authorised an action
+# (the first of these that holds a permission the route accepts). Roles not listed come after, in the order given.
+PRIMARY_ROLE_ORDER: tuple[str, ...] = (ROLE_JUDGE, ROLE_JURISDICTION_ADMIN, ROLE_LEGAL_TEXT_MANAGER)
+
+
+def permissions_for_roles(roles: tuple[str, ...] | list[str], sysadmin: bool = False) -> list[str]:
+    """The union of the permissions of ``roles``, the roles one holds in the jurisdiction one acts in
+    (``union_roles``, D1), in ``PERMISSIONS`` order. A role that is not a stored role contributes nothing (a token
+    cannot make one up). SystemAdministrator contributes its own permissions only when it is the only role given
+    and ``sysadmin`` (the Entra role) is true: it is a context of its own and never part of a union. With one
+    role this is exactly ``permissions_for``."""
+    held = set(roles)
+    granted: set[str] = set()
+    if held == {ROLE_SYSTEM_ADMIN}:
+        if sysadmin:
+            granted |= SYSTEM_ADMIN_PERMISSIONS
+    else:
+        for role in held:
+            granted |= ROLE_PERMISSIONS.get(role, frozenset())
+    return [permission for permission in PERMISSIONS if permission in granted]
+
+
+def primary_role(roles: tuple[str, ...] | list[str]) -> str | None:
+    """The one role to show or store where a single role is still needed: the first of ``roles`` in
+    ``PRIMARY_ROLE_ORDER`` (Judge first), else the first given; None for none."""
+    for role in PRIMARY_ROLE_ORDER:
+        if role in roles:
+            return role
+    return roles[0] if roles else None
+
+
 def role_needs_jurisdiction(role: str) -> bool:
     """Whether the stored role is held within a jurisdiction (all but the global one)."""
     return role in STORED_ROLES and role not in GLOBAL_ROLES
@@ -211,3 +245,12 @@ def assignable_roles(role: str | None, sysadmin: bool = False) -> list[str]:
     else:
         granted = _ASSIGNABLE_BY_ROLE.get(role or "", ())
     return [r for r in STORED_ROLES if r in granted]
+
+
+def assignable_roles_for(roles: tuple[str, ...] | list[str], sysadmin: bool = False) -> list[str]:
+    """The stored roles a caller acting as ``roles`` (the union, D1) may assign: the union of what each role may
+    assign (``assignable_roles``), in ``STORED_ROLES`` order. With one role this is ``assignable_roles``."""
+    granted: set[str] = set()
+    for role in roles:
+        granted.update(assignable_roles(role, sysadmin))
+    return [role for role in STORED_ROLES if role in granted]

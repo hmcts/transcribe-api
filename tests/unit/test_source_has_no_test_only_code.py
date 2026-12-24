@@ -29,6 +29,9 @@ LOCAL_ENVIRONMENT_SWITCHES = {
     "api/routes_recording.py": 1,
     "domain/auth/app_token.py": 2,
     "domain/auth/token_auth.py": 1,
+    # NON_PRODUCTION_ENVIRONMENTS: the D38 allow-list of environments where the retention-dependent
+    # storage is on without HEARING_RETENTION_AGREED. A name in a set, not a switch on the environment.
+    "domain/feature_flags.py": 1,
     "runtime/security.py": 1,
     "runtime/settings_dictation.py": 3,
     "runtime/settings_recording.py": 1,

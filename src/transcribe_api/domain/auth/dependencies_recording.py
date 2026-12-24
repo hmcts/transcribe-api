@@ -12,6 +12,7 @@ import logging
 
 from sqlmodel import Session
 
+from transcribe_api.domain import feature_flags
 from transcribe_api.domain.auth.app_token import AppPrincipal
 from transcribe_api.domain.auth.auth_models_recording import AuthenticatedUser
 from transcribe_api.domain.auth.authorisation import build_require_permission
@@ -37,6 +38,8 @@ def _resolve_user(principal: AppPrincipal) -> AuthenticatedUser:
         sysadmin=principal.sysadmin,
         assignments=principal.assignments,
         session_expires_at=principal.session_expires_at,
+        # Read once per request, here in the threadpool (a cached database read), not per check.
+        union_roles=feature_flags.is_union_roles_enabled(),
     )
 
 

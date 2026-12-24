@@ -81,9 +81,27 @@ AUDIT_ACTIONS_APP = (
     # DIAAT-392: a system feature flag was set (from, to, and the role acted as).
     "feature_flag.changed",
     # DIAAT-428: a recording day added to a hearing, a day's date changed, a hearing deleted with its days.
+    # ``hearing.delete`` detail (backend-18): workspace and decision (whether it had one), dictations_unlinked (a count);
+    # a failed one says reason and days_kept.
+    # ``hearing.edit`` kinds: case_reference, hearing_date, template, and (DIAAT-554 part d) workspace_created and
+    # workspace_cleared: a hearing's notes and answers were first saved, or cleared by the judge; not every autosave.
     "hearing.add_recording",
     "hearing.edit",
     "hearing.delete",
+    # DIAAT-554 (D40): a hearing made by New hearing, before it has a recording or a dictation (detail: source).
+    "hearing.create",
+    # DIAAT-554 (part c, D2): a judge linked a dictation to a hearing, or unlinked it (detail: kind "dictation",
+    # transcription_id, from_hearing, to_hearing; UUIDs only).
+    "hearing.link",
+    "hearing.unlink",
+    # DIAAT-562, D40: a judge's decision: its Word file downloaded, marked ready, issued, made a new version of after it
+    # was issued (reopen), or an older version restored. Object type "hearing", the hearing's id; detail holds ids,
+    # states and counts only, never decision text.
+    "decision.export",
+    "decision.ready",
+    "decision.issue",
+    "decision.reopen",
+    "decision.restore",
     # DIAAT-461: a report of a problem or feedback was sent (its kind; never its text); a
     # SystemAdministrator read the reports kept (which kind, how many), or played one's recording.
     "feedback.submit",
