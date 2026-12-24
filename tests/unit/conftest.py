@@ -113,6 +113,22 @@ def isolate_test_environment(monkeypatch: pytest.MonkeyPatch):
     _clear_settings_caches()
 
 
+from tests.unit import database_guard  # noqa: E402
+
+database_guard.install_database_guard()
+
+
+@pytest.fixture(autouse=True)
+def no_test_reaches_a_database_it_did_not_set_up():
+    """Fails a test that connected to the developer's Postgres (port 5432) or to a database it did not set up
+    itself, even if the code under test swallowed the refusal (tests/unit/database_guard.py)."""
+    database_guard.database_refusals.clear()
+    yield
+    refused, database_guard.database_refusals[:] = list(database_guard.database_refusals), []
+    if refused:
+        pytest.fail("; ".join(refused), pytrace=False)
+
+
 @pytest.fixture(autouse=True)
 def every_user_is_an_iac_judge(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch):
     """DIAAT-322, DIAAT-390: every request acts in the IAC (as a Judge, or as the admin role a fake
@@ -168,6 +184,40 @@ def every_user_is_an_iac_judge(request: pytest.FixtureRequest, monkeypatch: pyte
 
 
 @pytest.fixture(autouse=True)
+def jurisdiction_lookups_have_no_database(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch):
+    """The telemetry lookup of a jurisdiction's code by ID (``jurisdiction_code_for_id``: a poller's job
+    has no request to take it from) queries the database and, by design, answers None when that fails.
+    A test that does not set up a jurisdiction database would otherwise reach the one the suite's
+    DATABASE_CONNECTION_STRING names (the developer's own, port 5432) and only pass because it is
+    unreachable. Here the lookup finds no database: its answer is None, as in CI. A test that needs the
+    codes uses ``jurisdiction_db``, or patches ``jurisdictions.get_engine`` itself."""
+    if request.node.get_closest_marker("real_jurisdictions"):
+        return
+    from transcribe_api.domain import jurisdictions
+
+    def no_database():
+        raise RuntimeError("no jurisdiction database in this test: use jurisdiction_db, or patch jurisdictions.get_engine")
+
+    monkeypatch.setattr(jurisdictions, "get_engine", no_database)
+
+
+@pytest.fixture(autouse=True)
+def the_audit_trail_has_no_database_unless_a_test_gives_it_one(monkeypatch: pytest.MonkeyPatch):
+    """The audit writers (domain/audit.py) persist to the database and, by design, fail open: a refusal a
+    test provokes (a request for another jurisdiction's record, a permission denied) is audited from a worker
+    thread, and without this reached the database the suite's DATABASE_CONNECTION_STRING names (the
+    developer's own, port 5432), the failure only logged. A test that reads the audit rows gives the writer
+    its engine (``jurisdiction_db``, ``fresh_postgres``, or ``monkeypatch.setattr(audit, "get_engine", ...)``)
+    or captures the rows itself."""
+    from transcribe_api.domain import audit
+
+    def no_database():
+        raise RuntimeError("no audit database in this test: give audit.get_engine an engine, or capture the rows")
+
+    monkeypatch.setattr(audit, "get_engine", no_database)
+
+
+@pytest.fixture(autouse=True)
 def no_jurisdiction_has_been_warned_about(monkeypatch: pytest.MonkeyPatch):
     """DIAAT-409: parse_settings warns about a jurisdiction's unknown settings once per process, so a test
     that expects the warning would pass or fail by the order the tests ran in."""
@@ -194,6 +244,11 @@ def feature_flags_are_not_stored(request: pytest.FixtureRequest, monkeypatch: py
     monkeypatch.setattr(feature_flags, "_stored_value", lambda name: (None, True))
     yield
     feature_flags.invalidate_cache()
+    # A test that turned a redesign flag on through the environment (tests/unit/flag_helpers.py) must not leave the
+    # settings it read behind for the next test.
+    from transcribe_api.runtime import settings_dictation
+
+    settings_dictation.get_settings.cache_clear()
 
 
 class _EmptyBlobStore:
