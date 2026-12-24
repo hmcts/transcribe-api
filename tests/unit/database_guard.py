@@ -27,7 +27,7 @@ class DatabaseNotSetUpByTest(BaseException):
 database_refusals: list[str] = []
 
 
-def throwaway_postgres_target() -> tuple[str, int] | None:
+def throwaway_postgres_target() -> tuple[str, int, str] | None:
     from sqlalchemy.engine import make_url
 
     url = os.getenv("TEST_POSTGRES_URL")
@@ -35,7 +35,9 @@ def throwaway_postgres_target() -> tuple[str, int] | None:
         return None
     parsed = make_url(url)
     port = parsed.port or DEV_POSTGRES_PORT
-    return (parsed.host or "localhost", port) if port != DEV_POSTGRES_PORT else None
+    # libpq's own default for a URL that names no database is the user's name.
+    database = parsed.database or parsed.username or ""
+    return (parsed.host or "localhost", port, database) if port != DEV_POSTGRES_PORT else None
 
 
 def refuse_unplanned_database_connection(dialect, _conn_rec, cargs, cparams):
@@ -43,15 +45,17 @@ def refuse_unplanned_database_connection(dialect, _conn_rec, cargs, cparams):
         return
     host = cparams.get("host") or (cargs[0] if cargs and isinstance(cargs[0], str) else "?")
     port = int(cparams.get("port") or DEV_POSTGRES_PORT)
-    if (str(host), port) == throwaway_postgres_target():
+    # psycopg2 is given ``dbname``, asyncpg ``database``.
+    database = cparams.get("dbname") or cparams.get("database") or cparams.get("user") or ""
+    if (str(host), port, str(database)) == throwaway_postgres_target():
         return
     why = (
         f"port {DEV_POSTGRES_PORT} is the developer's own Postgres"
         if port == DEV_POSTGRES_PORT
-        else "only SQLite and the throwaway TEST_POSTGRES_URL are allowed"
+        else "only SQLite and the throwaway TEST_POSTGRES_URL, the database it names, are allowed"
     )
     message = (
-        f"a test connected to a {dialect.name} database at {host}:{port} ({why}). "
+        f"a test connected to a {dialect.name} database at {host}:{port}/{database} ({why}). "
         "Stub the database call, use an in-memory SQLite engine, or the fresh_postgres fixture."
     )
     database_refusals.append(message)

@@ -1197,6 +1197,15 @@ def test_a_template_change_names_both_templates_or_both_versions():
     assert decision_changes.summary_lines(a, a) == []
 
 
+def test_a_change_to_another_template_with_the_same_file_and_fields_is_a_template_change():
+    """The revision is of the file and the fields alone, so the two templates share it."""
+    one = snapshot_of(template={"id": "1", "revision": "same"}, name="Decision and reasons", number=1)
+    two = snapshot_of(template={"id": "2", "revision": "same"}, name="Decision (copy)", number=1)
+
+    assert decision_changes.summary_lines(one, two) == ["Changed template: Decision and reasons to Decision (copy)"]
+    assert decision_changes.summary_lines(one, one) == []
+
+
 def test_lines_follow_the_order_of_the_template_after_the_template_line():
     before = snapshot_of(template={"revision": "a"}, name="One")
     after = snapshot_of(

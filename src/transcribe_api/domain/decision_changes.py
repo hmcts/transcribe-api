@@ -73,7 +73,10 @@ def _blocks(snapshot: dict[str, Any]) -> dict[str, dict[str, Any]]:
 
 def _template_line(previous: dict[str, Any], new: dict[str, Any]) -> str | None:
     before, after = previous.get("template"), new.get("template")
-    if not isinstance(before, dict) or not isinstance(after, dict) or before.get("revision") == after.get("revision"):
+    if not isinstance(before, dict) or not isinstance(after, dict):
+        return None
+    # The id too: two templates made from the same file with the same fields have the same revision.
+    if (before.get("id"), before.get("revision")) == (after.get("id"), after.get("revision")):
         return None
     info_before = (previous.get("document") or {}).get("template") or {}
     info_after = (new.get("document") or {}).get("template") or {}

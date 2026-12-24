@@ -53,11 +53,14 @@ def test_the_refusal_cannot_be_swallowed_by_the_code_under_test(refusals_are_exp
         pass
 
 
-def _connect_as(dialect_name, host, port):
+def _connect_as(dialect_name, host, port, **database):
     from types import SimpleNamespace
 
     return guard.refuse_unplanned_database_connection(
-        SimpleNamespace(name=dialect_name), None, (), {"host": host, "port": port}
+        SimpleNamespace(name=dialect_name),
+        None,
+        (),
+        {"host": host, "port": port, **(database or {"dbname": "transcribe_test"})},
     )
 
 
@@ -65,6 +68,13 @@ def test_the_throwaway_postgres_on_the_conventions_port_is_not_refused(monkeypat
     monkeypatch.setenv("TEST_POSTGRES_URL", "postgresql://postgres@127.0.0.1:55432/transcribe_test")
     assert _connect_as("postgresql", "127.0.0.1", 55432) is None
     assert guard.database_refusals == []
+
+
+@pytest.mark.parametrize("named", [{"dbname": "developer_data"}, {"database": "developer_data"}, {"user": "postgres"}])
+def test_another_database_on_the_throwaway_server_is_refused(named, monkeypatch, refusals_are_expected):
+    monkeypatch.setenv("TEST_POSTGRES_URL", "postgresql://postgres@127.0.0.1:55432/transcribe_test")
+    with pytest.raises(guard.DatabaseNotSetUpByTest):
+        _connect_as("postgresql", "127.0.0.1", 55432, **named)
 
 
 def test_a_throwaway_postgres_on_5432_is_no_exception(monkeypatch, refusals_are_expected):

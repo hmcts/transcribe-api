@@ -15,6 +15,8 @@ The submission with a ``hearing_id`` is tests/unit/dictation/unit/api/test_submi
 from __future__ import annotations
 
 import json
+import os
+import threading
 from datetime import UTC, datetime, timedelta
 from uuid import UUID, uuid4
 
@@ -858,3 +860,70 @@ def test_the_backfill_reads_nothing_but_the_id_and_the_title_of_a_dictation(engi
 
     selects = [s for s in statements if "FROM transcription" in s]
     assert selects and all("transcription.title" in s and "transcription.jurisdiction_id" not in s for s in selects)
+
+
+@pytest.mark.skipif(not os.getenv("TEST_POSTGRES_URL"), reason="needs TEST_POSTGRES_URL (a throwaway Postgres)")
+def test_on_postgres_a_link_made_during_a_save_waits_for_it_and_is_kept(monkeypatch):
+    """``save_transcription`` holds the row (``_ensure_owner_unchanged``) from before it reads the link until its commit,
+    so a link confirmed meanwhile comes after the save and the save cannot put the old value back."""
+    from sqlalchemy import create_engine
+
+    from alembic import command
+    from transcribe_api.runtime import migrations
+
+    engine = create_engine(os.environ["TEST_POSTGRES_URL"], pool_size=4)
+    with engine.begin() as connection:
+        connection.execute(text("DROP SCHEMA public CASCADE; CREATE SCHEMA public"))
+    try:
+        with engine.begin() as connection:
+            config = migrations.alembic_config()
+            config.attributes["connection"] = connection
+            command.upgrade(config, "head")
+        with Session(engine) as session:
+            judge = User(email="judge@example.test", azure_user_id="oid-judge")
+            jurisdiction = Jurisdiction(code="PG", name="Postgres test", settings={})
+            session.add_all([judge, jurisdiction])
+            session.commit()
+            judge_id, place_id = judge.id, jurisdiction.id
+            hearing = Hearing(user_id=judge_id, jurisdiction_id=place_id, metadata_={})
+            dictation = Transcription(user_id=judge_id, jurisdiction_id=place_id, title="Before")
+            session.add_all([hearing, dictation])
+            session.commit()
+            hearing_id, dictation_id = hearing.id, dictation.id
+
+        read, may_write = threading.Event(), threading.Event()
+
+        class PausedBeforeTheMerge(Session):
+            def merge(self, *args, **kwargs):
+                read.set()
+                assert may_write.wait(20)
+                return super().merge(*args, **kwargs)
+
+        monkeypatch.setattr(interface_dictation, "engine", engine)
+        monkeypatch.setattr(interface_dictation, "Session", PausedBeforeTheMerge)
+        outcomes = []
+
+        def save():
+            interface_dictation.save_transcription(Transcription(id=dictation_id, title="After"), judge_id, place_id)
+
+        def link():
+            with Session(engine) as session:
+                record = hearings.find_hearing(session, hearing_id)
+                outcomes.append(hearings.link_dictation(session, record, dictation_id, judge_id, place_id).status)
+
+        saving, linking = threading.Thread(target=save), threading.Thread(target=link)
+        saving.start()
+        assert read.wait(20)
+        linking.start()
+        linking.join(0.5)
+        waited = linking.is_alive()
+        may_write.set()
+        saving.join(20)
+        linking.join(20)
+
+        assert (waited, outcomes) == (True, ["linked"])
+        with Session(engine) as session:
+            row = session.get(Transcription, dictation_id)
+            assert (row.title, row.hearing_id) == ("After", hearing_id)
+    finally:
+        engine.dispose()
