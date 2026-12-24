@@ -542,6 +542,13 @@ class TestHandleSucceeded:
 
 
 class TestHandleFailed:
+    @pytest.fixture(autouse=True)
+    def _batch_job_is_deleted(self):
+        """A failed job's batch job is deleted from Azure Speech: without this the tests made the real
+        HTTP call, and (it failing) recorded the clean-up failure in the database."""
+        with patch("transcribe_api.stt.polling_service.delete_batch_job", new_callable=AsyncMock) as deleted:
+            yield deleted
+
     @pytest.mark.asyncio
     async def test_records_error_and_dispatches_webhook(self, service):
         job = _make_pending_job()

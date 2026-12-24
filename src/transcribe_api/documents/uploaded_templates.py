@@ -78,7 +78,7 @@ from decimal import Decimal, InvalidOperation
 from html.parser import HTMLParser
 from itertools import groupby
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, NamedTuple
 from xml.etree import ElementTree
 
 from docx import Document
@@ -355,6 +355,8 @@ Prefill = Literal["judge_name"]
 # How several things print in one box: on one line, comma-separated; one per line; or
 # as a list, (a), (b), (c).
 PrintAs = Literal["comma", "lines", "letters"]
+# The kind of setting that fixes a problem (ProblemItem): the web focuses that control.
+ProblemSetting = Literal["field", "label", "options", "list", "question", "same_as", "rule", "dictated", "other"]
 # Values BenchNotes knows, for written text: the signed-in judge's name, the
 # jurisdiction's name, and the year and date the document is made (not the hearing's).
 BUILT_IN_VALUES = ("Judge", "Jurisdiction", "Year", "Today")
@@ -421,6 +423,10 @@ class TemplateField(BaseModel):
     every_question: bool = False
     # A Same as another box box: the tag of the box whose printed content it repeats.
     same_as: str | None = Field(default=None, max_length=200)
+    # The headed section of the judge's form the question is in. None: the default group
+    # (shown as "Questions"). Groups exist only as this value on the fields; their order is
+    # that of first appearance in the template's fields.
+    group: str | None = Field(default=None, max_length=64)
 
     def stored(self) -> dict[str, Any]:
         """As kept with the template: the settings added since the first release only when
@@ -437,10 +443,16 @@ class TemplateField(BaseModel):
             "heading",
             "text_before",
             "same_as",
+            "group",
         )
         unset = {name for name in optional if getattr(self, name) is None}
         unset |= {name for name in ("hide_label", "every_question", "other") if not getattr(self, name)}
         return self.model_dump(exclude=unset)
+
+    @field_validator("group")
+    @classmethod
+    def _blank_group_is_none(cls, group: str | None) -> str | None:
+        return group or None
 
     @field_validator("options")
     @classmethod
@@ -611,55 +623,103 @@ def merge_fields(boxes: list[Box], fields: list[TemplateField]) -> list[Template
     return [f for f in fields if f.tag in keys]
 
 
-def field_problems(boxes: list[Box], fields: list[TemplateField]) -> list[str]:
-    """What stops the fields being saved, in plain words; empty when they can be. Whether
-    their content lists and parts exist is the jurisdiction's (list_problems)."""
+class ProblemItem(NamedTuple):
+    """One thing that stops the fields being saved: the box it is about (None for the
+    template as a whole), the kind of setting that fixes it (the web focuses that control),
+    which paragraph of a written text box (1-based, ``rule`` only; else None), and the
+    sentence for the admin."""
+
+    tag: str | None
+    setting: ProblemSetting
+    index: int | None
+    message: str
+
+
+def field_problem_items(boxes: list[Box], fields: list[TemplateField]) -> list[ProblemItem]:
+    """What stops the fields being saved, each with where to fix it. Whether their content
+    lists and parts exist is the jurisdiction's (list_problem_items)."""
     fields = modernise(fields)
-    problems: list[str] = []
+    problems: list[ProblemItem] = []
     by_tag: dict[str, TemplateField] = {}
     for f in fields:
         if f.tag in by_tag:
-            problems.append(f"“{f.label}” is linked to the box {f.tag} more than once.")
+            problems.append(
+                ProblemItem(f.tag, "field", None, f"“{f.label}” is linked to the box {f.tag} more than once.")
+            )
         by_tag[f.tag] = f
     keys = {b.key for b in boxes}
     for box in boxes:
         if box.key not in by_tag:
-            problems.append(f"The box “{box.label}” ({box.key}) has no field linked to it.")
+            problems.append(
+                ProblemItem(box.key, "field", None, f"The box “{box.label}” ({box.key}) has no field linked to it.")
+            )
     for f in fields:
         if f.tag not in keys:
-            problems.append(f"“{f.label}” ({f.tag}) is not a box in the template: fields cannot be added.")
+            problems.append(
+                ProblemItem(
+                    f.tag, "field", None, f"“{f.label}” ({f.tag}) is not a box in the template: fields cannot be added."
+                )
+            )
         if f.type in LIST_TYPES and not f.content_list and not f.options:
-            problems.append(f"“{f.label}” needs at least one option, or a content list to choose from.")
+            problems.append(
+                ProblemItem(
+                    f.tag, "options", None, f"“{f.label}” needs at least one option, or a content list to choose from."
+                )
+            )
         if f.type in LIST_TYPES and len(set(f.options)) != len(f.options):
-            problems.append(f"“{f.label}” has the same option twice.")
+            problems.append(ProblemItem(f.tag, "options", None, f"“{f.label}” has the same option twice."))
         if f.type in LIST_TYPES and not f.content_list:
             problems.extend(
-                f"Option {number} of “{f.label}” is {len(o)} characters: an option can be up to {MAX_OPTION_LENGTH}."
+                ProblemItem(
+                    f.tag,
+                    "options",
+                    number - 1,
+                    f"Option {number} of “{f.label}” is {len(o)} characters: an option can be up to {MAX_OPTION_LENGTH}.",
+                )
                 for number, o in enumerate(f.options, start=1)
                 if len(o) > MAX_OPTION_LENGTH
             )
         if f.type == "from_list":
             question = by_tag.get(f.question or "")
             if question is None or question.type not in LIST_TYPES or not question.content_list:
-                problems.append(f"Choose the question whose answers “{f.label}” prints: one that chooses from a list.")
+                problems.append(
+                    ProblemItem(
+                        f.tag,
+                        "question",
+                        None,
+                        f"Choose the question whose answers “{f.label}” prints: one that chooses from a list.",
+                    )
+                )
         if f.type == "written":
             problems.extend(_rule_problems(f, fields))
         if f.type == "same_as":
             problems.extend(_same_as_problems(f, by_tag))
     dictated = [f.label for f in fields if f.type == "dictated"]
     if not dictated:
-        problems.append("Link at least one box to the dictated text.")
+        problems.append(ProblemItem(None, "dictated", None, "Link at least one box to the dictated text."))
     names = [d.strip().casefold() for d in dictated]
     repeated = list(dict.fromkeys(d for d, n in zip(dictated, names, strict=True) if names.count(n) > 1))
     if repeated:
         problems.append(
-            "Each box for the dictated text is a section judges choose by its name, so each needs"
-            " its own: " + ", ".join(f"“{d}”" for d in repeated) + "."
+            ProblemItem(
+                None,
+                "dictated",
+                None,
+                "Each box for the dictated text is a section judges choose by its name, so each needs"
+                " its own: " + ", ".join(f"“{d}”" for d in repeated) + ".",
+            )
         )
     return problems
 
 
-def list_problems(fields: list[TemplateField], lists: list[ContentList], *, judges_choose: bool) -> list[str]:
+def field_problems(boxes: list[Box], fields: list[TemplateField]) -> list[str]:
+    """What stops the fields being saved, in plain words; empty when they can be."""
+    return [item.message for item in field_problem_items(boxes, fields)]
+
+
+def list_problem_items(
+    fields: list[TemplateField], lists: list[ContentList], *, judges_choose: bool
+) -> list[ProblemItem]:
     """What stops the fields being saved in their jurisdiction: each content list chosen
     from, and each part printed, must be one of its own; and a template judges can choose
     (not a draft) cannot ask a required question whose list has nothing to offer
@@ -667,30 +727,54 @@ def list_problems(fields: list[TemplateField], lists: list[ContentList], *, judg
     fields = modernise(fields)
     known = by_id(lists)
     by_tag = {f.tag: f for f in fields}
-    problems: list[str] = []
+    problems: list[ProblemItem] = []
     for f in fields:
         lst = known.get(f.content_list or "") if f.type in LIST_TYPES else None
         if f.type in LIST_TYPES and f.content_list:
             if lst is None:
                 problems.append(
-                    f"“{f.label}” chooses from a list this jurisdiction does not have: choose one of its lists."
+                    ProblemItem(
+                        f.tag,
+                        "list",
+                        None,
+                        f"“{f.label}” chooses from a list this jurisdiction does not have: choose one of its lists.",
+                    )
                 )
                 continue
             if judges_choose and f.required and not lst.offered:
                 problems.append(
-                    f"“{f.label}” must be answered, but the list “{lst.name}” has nothing to choose from yet."
-                    " Ask the Legal Text Manager to add to it in Document Content, or make the question optional."
+                    ProblemItem(
+                        f.tag,
+                        "list",
+                        None,
+                        f"“{f.label}” must be answered, but the list “{lst.name}” has nothing to choose from yet."
+                        " Ask the Legal Text Manager to add to it in Document Content, or make the question optional.",
+                    )
                 )
         if f.type == "from_list":
             question = by_tag.get(f.question or "")
             lst = known.get(question.content_list or "") if question else None
+        # A From a list box's part is set with its question; a question's own print settings are its list's.
+        setting: ProblemSetting = "question" if f.type == "from_list" else "list"
         if lst is not None:
             for what, part in (("prints", f.part), ("heads each item with", f.heading)):
                 if part and part != TITLE and lst.part(part) is None:
-                    problems.append(f"“{f.label}” {what} a part the list “{lst.name}” no longer has: choose another.")
+                    problems.append(
+                        ProblemItem(
+                            f.tag,
+                            setting,
+                            None,
+                            f"“{f.label}” {what} a part the list “{lst.name}” no longer has: choose another.",
+                        )
+                    )
             if f.heading and lst.kind_of(f.heading) not in (None, "short_text"):
                 problems.append(
-                    f"“{f.label}” heads each item with a part that is not short text: choose its title or a short text."
+                    ProblemItem(
+                        f.tag,
+                        setting,
+                        None,
+                        f"“{f.label}” heads each item with a part that is not short text: choose its title or a short text.",
+                    )
                 )
     for f in fields:
         for number, rule in enumerate(f.rules or [], start=1):
@@ -698,16 +782,28 @@ def list_problems(fields: list[TemplateField], lists: list[ContentList], *, judg
             lst = known.get(question.content_list or "") if question and question.type in LIST_TYPES else None
             if lst is not None and rule.answer and lst.item(rule.answer) is None:
                 problems.append(
-                    f"Paragraph {number} of “{f.label}” depends on an item the list “{lst.name}” no longer has:"
-                    " choose another."
+                    ProblemItem(
+                        f.tag,
+                        "rule",
+                        number,
+                        f"Paragraph {number} of “{f.label}” depends on an item the list “{lst.name}” no longer has:"
+                        " choose another.",
+                    )
                 )
     return problems
+
+
+def list_problems(fields: list[TemplateField], lists: list[ContentList], *, judges_choose: bool) -> list[str]:
+    """list_problem_items, in plain words."""
+    return [item.message for item in list_problem_items(fields, lists, judges_choose=judges_choose)]
 
 
 def normalise_fields(fields: list[TemplateField]) -> list[TemplateField]:
     """Drop settings that do not apply to a field's type (options of a text field...)."""
     normalised = []
-    for f in modernise(fields):
+    modern = modernise(fields)
+    by_tag = {f.tag: f for f in modern}
+    for f in modern:
         choice = f.type in LIST_TYPES
         printing = f.type == "from_list" or (choice and bool(f.content_list))
         normalised.append(
@@ -729,6 +825,9 @@ def normalise_fields(fields: list[TemplateField]) -> list[TemplateField]:
                     "heading": f.heading if printing else None,
                     "text_before": ((f.text_before or "").strip() or None) if choice or printing else None,
                     "same_as": f.same_as if f.type == "same_as" else None,
+                    # A question, or a Same as box repeating one (its copy on the judge's
+                    # form is in this group); no other box is on the form.
+                    "group": f.group if f.type not in NOT_ASKED or asked_copy(f, by_tag) is not None else None,
                 }
             )
         )
@@ -754,6 +853,7 @@ def asked_copy(f: TemplateField, by_tag: dict[str, TemplateField]) -> TemplateFi
             "prefill": None,
             "hide_label": False,
             "same_as": source.tag,
+            "group": f.group,
         }
     )
 
@@ -772,49 +872,57 @@ def asked_fields(fields: list[TemplateField]) -> list[TemplateField]:
     return asked
 
 
-def _same_as_problems(f: TemplateField, by_tag: dict[str, TemplateField]) -> list[str]:
+def _same_as_problems(f: TemplateField, by_tag: dict[str, TemplateField]) -> list[ProblemItem]:
     """What stops a Same as another box box being saved: it must repeat another box of the
     template, one that prints something of its own (not another Same as box)."""
     if not f.same_as:
-        return [f"Choose the box whose content “{f.label}” prints."]
+        return [ProblemItem(f.tag, "same_as", None, f"Choose the box whose content “{f.label}” prints.")]
     source = by_tag.get(f.same_as)
     if f.same_as == f.tag:
-        return [f"“{f.label}” cannot print the same as itself: choose another box."]
+        return [
+            ProblemItem(f.tag, "same_as", None, f"“{f.label}” cannot print the same as itself: choose another box.")
+        ]
     if source is None:
-        return [f"“{f.label}” prints the same as {f.same_as}, which is not a box of this template: choose another."]
+        msg = f"“{f.label}” prints the same as {f.same_as}, which is not a box of this template: choose another."
+        return [ProblemItem(f.tag, "same_as", None, msg)]
     if source.type == "same_as":
         copied = f"“{f.label}” prints the same as “{source.label}”, which is itself a copy"
-        return [f"{copied}: choose the box “{source.label}” prints the same as."]
+        msg = f"{copied}: choose the box “{source.label}” prints the same as."
+        return [ProblemItem(f.tag, "same_as", None, msg)]
     return []
 
 
-def _rule_problems(f: TemplateField, fields: list[TemplateField]) -> list[str]:
+def _rule_problems(f: TemplateField, fields: list[TemplateField]) -> list[ProblemItem]:
     """What stops a written text box's paragraphs being saved."""
     if not f.rules:
-        return [f"Write the text BenchNotes prints in “{f.label}”."]
+        return [ProblemItem(f.tag, "rule", None, f"Write the text BenchNotes prints in “{f.label}”.")]
     by_tag = {o.tag: o for o in fields}
     asked = {o.tag for o in fields if o.type not in NOT_ASKED}
-    problems: list[str] = []
+    problems: list[ProblemItem] = []
     for number, rule in enumerate(f.rules, start=1):
         which = f"paragraph {number} of “{f.label}”"
         rule_name = f"Paragraph {number} of “{f.label}”"
+
+        def problem(message: str, number: int = number) -> None:
+            problems.append(ProblemItem(f.tag, "rule", number, message))
+
         question = by_tag.get(rule.field)
         if not rule.field:
             pass  # printed always
         elif question is None or question.type not in ANSWER_TYPES:
-            problems.append(f"{rule_name} depends on a question that is not a choose or yes/no question.")
+            problem(f"{rule_name} depends on a question that is not a choose or yes/no question.")
         elif not rule.answer:
-            problems.append(f"Choose the answer of “{question.label}” {which} depends on.")
+            problem(f"Choose the answer of “{question.label}” {which} depends on.")
         elif not question.content_list and rule.answer not in (
             YES_NO_ANSWERS if question.type == "yes_no" else question.options
         ):
-            problems.append(f"{rule_name} depends on an answer “{question.label}” no longer has: choose another.")
+            problem(f"{rule_name} depends on an answer “{question.label}” no longer has: choose another.")
         if not rule.text:
-            problems.append(f"{rule_name} has no text to print.")
+            problem(f"{rule_name} has no text to print.")
         for unknown in dict.fromkeys(
             n for n in PLACEHOLDER.findall(rule.text) if n not in asked and built_in_value_name(n) is None
         ):
-            problems.append(f"{rule_name} prints the answer to “{unknown}”, which is not a question the judge answers.")
+            problem(f"{rule_name} prints the answer to “{unknown}”, which is not a question the judge answers.")
     return problems
 
 
@@ -839,27 +947,82 @@ def _empty(value: Value) -> bool:
     return value is None or value == [] or (isinstance(value, str) and not value.strip())
 
 
+class ValueProblem(NamedTuple):
+    """One thing wrong with the values sent: ``tag`` is the box it is about (for ``unknown``, the tag sent, which is
+    none of the template's); ``kind`` is ``unknown`` (a tag that is not a field the judge is asked for), ``required``
+    (a required answer is missing) or ``invalid`` (an answer that does not fit its field); ``message`` is the sentence
+    ``check_values`` has always given."""
+
+    tag: str
+    kind: Literal["unknown", "required", "invalid"]
+    message: str
+
+
+def check_values_detailed(
+    fields: list[TemplateField], values: dict[str, Value], lists: dict[str, ContentList]
+) -> tuple[dict[str, Value], list[TemplateField], list[ValueProblem]]:
+    """The judge's values, checked against the fields, with what is wrong told apart:
+    (the values kept, the required fields left empty, every problem in ``check_values``' order).
+
+    ``problems`` holds all of them, the missing required answers too, as ``check_values`` lists them (the tags that are no
+    field first, then each asked field in the admin's order); the second item is those of kind ``required``, as
+    fields. The decision preview (documents/decision_preview.py) turns the second and the ``invalid`` ones into gaps
+    and refuses ``unknown`` ones. Only fields the judge is asked for (asked_fields); ``lists`` are the
+    jurisdiction's, by id."""
+    asked = {f.tag: f for f in asked_fields(fields)}
+    problems = [
+        ValueProblem(tag, "unknown", f"“{tag}” is not a field of this template.") for tag in values if tag not in asked
+    ]
+    missing: list[TemplateField] = []
+    kept: dict[str, Value] = {}
+    for tag, f in asked.items():
+        value = values.get(tag)
+        if _empty(value):
+            if f.required:
+                missing.append(f)
+                problems.append(ValueProblem(tag, "required", f"“{f.label}” is required."))
+            continue
+        problem = _value_problem(f, value, lists)
+        if problem:
+            problems.append(ValueProblem(tag, "invalid", problem))
+        else:
+            kept[tag] = _kept(value)
+    return kept, missing, problems
+
+
 def check_values(
     fields: list[TemplateField], values: dict[str, Value], lists: dict[str, ContentList]
 ) -> tuple[dict[str, Value], list[str]]:
     """The judge's values, checked against the fields: (the values kept, problems).
     Only fields the judge is asked for (asked_fields); ``lists`` are the jurisdiction's,
     by id."""
-    asked = {f.tag: f for f in asked_fields(fields)}
-    problems = [f"“{tag}” is not a field of this template." for tag in values if tag not in asked]
-    kept: dict[str, Value] = {}
-    for tag, f in asked.items():
-        value = values.get(tag)
-        if _empty(value):
-            if f.required:
-                problems.append(f"“{f.label}” is required.")
-            continue
-        problem = _value_problem(f, value, lists)
-        if problem:
-            problems.append(problem)
-        else:
-            kept[tag] = _kept(value)
-    return kept, problems
+    kept, _missing, problems = check_values_detailed(fields, values, lists)
+    return kept, [problem.message for problem in problems]
+
+
+def source_text(field: TemplateField, fields: list[TemplateField], lists: dict[str, ContentList]) -> str:
+    """Where a box BenchNotes fills gets its text, in a few words, for the decision's margin (the prototype's
+    ``srcText``): "Written here", "Written here, depends on “<question>”", "From “<list>”, as chosen in
+    “<question>”", "Same as “<box>”". Empty for any other kind of box. ``fields`` are the template's (modernised
+    here); ``lists`` the jurisdiction's, by id."""
+    by_tag = {f.tag: f for f in modernise(fields)}
+    field = by_tag.get(field.tag, field)
+    if field.type == "written":
+        dependent = next((rule for rule in field.rules or [] if rule.field), None)
+        if dependent is None:
+            return "Written here"
+        question = by_tag.get(dependent.field)
+        return f"Written here, depends on “{question.label if question else dependent.field}”"
+    if field.type == "from_list":
+        question = by_tag.get(field.question or "")
+        if question is None:
+            return "From a list, not linked yet"
+        shown = lists.get(question.content_list or "")
+        return f"From “{shown.name if shown else 'a list'}”, as chosen in “{question.label}”"
+    if field.type == "same_as":
+        source = by_tag.get(field.same_as or "")
+        return f"Same as “{source.label}”" if source else "Same as another box, not chosen yet"
+    return ""
 
 
 def _kept(value: Value) -> Value:

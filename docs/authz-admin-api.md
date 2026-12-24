@@ -239,11 +239,19 @@ A send that fails is logged with the exception's type only. Seeding the key in K
 only). Both answer `{"flags": [{name, value, description, updated_at, updated_by, requires, in_effect}]}`; `updated_by` is the email of whoever set it
 last (null while it has its default, which comes from configuration: `DICTATION_ENABLED`). `requires` (DIAAT-433) lists the flags that must also be on
 for this one to do anything (empty for most; `long_recordings_enabled` requires `async_upload_preparation`), and `in_effect` is true when the flag is on
-and so is every flag it requires: a flag can be on and not in effect. The PUT does not refuse such a combination. The flags are `dictation_enabled`, and, from DIAAT-408, `async_upload_preparation` and
+and so is every flag it requires: a flag can be on and not in effect. The PUT does not refuse such a combination. The flags listed (and settable) are `dictation_enabled`, and, from DIAAT-408, `async_upload_preparation` and
 `long_recordings_enabled` (both off by default; defaults `ASYNC_UPLOAD_PREPARATION`, `LONG_RECORDINGS_ENABLED`; see [long-recordings.md](long-recordings.md)), and, from DIAAT-428,
 `multi_day_hearings` (off by default; `MULTI_DAY_HEARINGS`), and, from DIAAT-458, `transcript_announcements`
 (off by default; `TRANSCRIPT_ANNOUNCEMENTS`), and, from DIAAT-461, `feedback_reports` (off by default; `FEEDBACK_REPORTS`), and, from DIAAT-531,
-`hearing_assistant` (off by default; `HEARING_ASSISTANT`). 404 `flag_not_found`;
+`hearing_assistant` (off by default; `HEARING_ASSISTANT`), and, from DIAAT-547, `redesign`
+(off by default; `REDESIGN`): the one redesign switch, the rollout and the rollback in one step. On: everyone gets the redesigned app. Off: everyone gets the app as it
+was before the redesign, and nothing saved is deleted. It is the only redesign flag in the list and the only one a PUT accepts. The 15 other redesign flags follow it and are
+**not** in the list: `redesign_shell`, `redesign_front_door`, `redesign_hearings`, `redesign_today`, `redesign_add_recording`, `redesign_new_hearing`, `redesign_manage`, `hearing_workspace`
+and `templates_redesign` each equal `redesign` (no setting, no stored value), and `hearing_records`, `union_roles`, `hearing_draft_routes`, `transcript_export`, `decision_tab`
+and `template_versioning` are each on only when their environment setting (`HEARING_RECORDS`, `UNION_ROLES`, `HEARING_DRAFT_ROUTES`, `TRANSCRIPT_EXPORT`, `DECISION_TAB`,
+`TEMPLATE_VERSIONING`) is true **and** `redesign` is on; set per environment after the sign-off the README records for each, not by an administrator. A stored row of
+any of the 15 is ignored, and a PUT of one of their names is refused exactly as an unknown flag is (404 `flag_not_found`, nothing written, nothing audited). `GET /api/flags` still
+sends all 15 as effective values (`hearing_records` is also guarded by D38: false in production until the retention rule is agreed). 404 `flag_not_found`;
 a value that is not a JSON boolean is 422. Audited as `feature_flag.changed` with `flag`, `from`, `to` and `acted_as`.
 
 ```json
@@ -276,6 +284,34 @@ edits it, here; the in-jurisdiction route `/api/jurisdictions/wording` was remov
 
 A jurisdiction's uploaded Word templates (`/api/admin/jurisdictions/{code}/templates...`, DIAAT-344) are `templates.manage`: a JurisdictionAdministrator, in the
 jurisdiction it acts in only (403 `jurisdiction_not_in_scope` for another).
+
+`POST /api/admin/jurisdictions/{code}/templates/inspect` (DIAAT-563, `templates.manage`) takes the same raw `application/octet-stream` body and
+URL-encoded `X-Upload-Filename` as the upload, and creates nothing. It returns `{file_name, size, name_suggestion, boxes: [{key, label, kind, count}],
+counts: {text, dropdown, date}, proposals: {box key: field}}`. It refuses what the upload refuses, with the same words: 413 over 2 MB, 400 for a name
+that is not `.docx`, and 400 for a file that is not a Word document, has macros, embedded objects or fetching fields, or has no fill-in boxes.
+`POST .../templates` also reads the optional URL-encoded headers `X-Template-Name` (trimmed, 1 to 200 characters; 400 "There is already a template
+called “…” in this jurisdiction." when taken, nothing stored) and `X-Template-Service`. Without a name the name comes from the file's name and is
+numbered when taken, as before.
+
+`POST /api/admin/jurisdictions/{code}/templates/{template_id}/preview-blocks` (DIAAT-563, D10, `templates.manage`) takes the body of `.../preview`
+(`{values, version}`), fills the template exactly as it does (the same refusals: 400 `template_not_ready` and `template_values_invalid` with
+`problems`, 409 when it changed since `version`) and returns the filled document as blocks for the on-screen preview, in document order:
+`{blocks: [{kind: heading | paragraph | list_item | table_row, level?, text, runs?: [{text, bold?, italic?, underline?}], cells?, dictated?, tag?}],
+dictated_tags, truncated}`. Body paragraphs and table rows are read; headers, footers, images and shapes are left out, and so is a block with no text.
+Where the judge's dictation goes the block carries the preview's sample text and `dictated: true` with the section's `tag`. The text is cut at a block
+at 200 KB (`truncated: true`). It is an approximation of the Word file: the .docx from `.../preview` stays the document a judge would get. Nothing is
+created or stored.
+
+`POST /api/admin/jurisdictions/{code}/templates/{template_id}/revision/discard` (DIAAT-563, D32, `templates.manage`) takes `{version}` (the concurrency token, 409
+`edit_conflict` when stale) and throws away the version in progress: the live version's name, service, file and fields are put back as the working copy as a new
+numbered version (the history is not rewritten), and `live_version` and `revision_stage` are cleared. What judges get, the template's own stage, its sign-off and
+its sharing do not change. 409 `edit_conflict` ("There is no version in progress to discard.") when none is in progress. It works whatever `template_versioning`
+says, so versions can be discarded before the flag is switched off. The audit record is `template.edit` with `{change: "version_discarded", version, live, stage,
+sign_off}`: `version` is the number the discard made and `live` the live version it went back to.
+`POST .../templates/{template_id}/history/{number}/restore` (Go back) with `template_versioning` (and `templates_redesign`) on does not reach judges for a Live template: it
+starts a version in draft with that content (or, with a version in progress, replaces its working copy and puts it back to draft); the working copy may carry
+problems as a draft does. Its audit record is `template.edit` with `change` `version_started`, `version_saved` or `version_moved`, `restored_from` and, as for a save, `live_version`,
+`revision_stage` and `version`. With the flags off, or for a Draft or Test template with none in progress, it is as before (`change: "restored"`).
 
 ## Feedback (DIAAT-461)
 
@@ -315,10 +351,21 @@ or why the body ended early) if it is not all sent.
 ```
 
 `action` is one of `job.submit`, `transcript.view`, `transcript.edit` (a correction, a merge, a baseline), `transcript.rename_speaker`, `transcript.rollback`,
-`transcript.accept`, `audio.export`, `job.delete`. `actor_label` is the owner's name for their own actions; an action by anyone else (a refused attempt) is
+`transcript.accept`, `audio.export`, `transcript.export` (a hearing's transcript file, DIAAT-561; the row is about the hearing, so it is in
+`GET /api/v1/hearings/{id}/history`; the dictation `/download` rows of the same name are for a document and are not listed), `job.delete`, and for a hearing `hearing.add_recording`,
+`hearing.edit`, `hearing.delete`. `actor_label` is the owner's name for their own actions; an action by anyone else (a refused attempt) is
 "Another user" with no role. **No transcript text** is in the answer or in what is audited (a row holds a kind of edit, a segment id, word positions). Anyone
 but the owner gets the 404 of a recording they cannot see (another Judge, or the owner acting in another jurisdiction); a role without the permission gets 403
 `permission_denied`, as on every recording route. The history of a deleted recording cannot be read (the recording is gone).
+
+## A hearing's transcript export
+
+`GET /api/v1/hearings/{id}/transcript-export?format=docx|txt&day=all|<job_id>` (`recording.own`, the hearing's owner in its jurisdiction; DIAAT-561, behind the
+`transcript_export` flag): the hearing's corrected transcript as a Word or text file, every day or one. One `transcript.export` audit row (object type `hearing`)
+says who, which days, the format and how it ended; never the reference or any text. A refusal other than "not your hearing" is
+`{"detail": {"code": ..., "message": ...}}`: 404 `transcript_export_off` (flag off), 404 `day_not_found` (`day` is not a day of this hearing), 409
+`no_transcript`, 413 `export_too_large` (export a day at a time), 503 `export_timeout` (with `Retry-After`). A hearing that is not the caller's, or one of
+whose days is not, is the plain 404 `Hearing not found`.
 
 Each new entry of a segment's own correction history (`correction_history` in the stored transcript) now also records `actor_id` and `actor_role`; they are
 not sent to the browser.

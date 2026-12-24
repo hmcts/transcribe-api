@@ -58,7 +58,28 @@ class Settings(BaseSettings):
     # DIAAT-461: the default of the flag `feedback_reports` (reports of a problem or feedback from
     # inside BenchNotes).
     FEEDBACK_REPORTS: bool = False
+    # DIAAT-531: the default of the flag `hearing_assistant` (a Judge asks about a hearing). See docs/ask-governance-gate.md:
+    # tests/unit/test_ask_gate.py fails if a chart, a compose file or a workflow sets it before the sign-off is recorded.
     HEARING_ASSISTANT: bool = False
+    # DIAAT-547: the default of the flag `redesign`, the one redesign switch: on, everyone gets the redesigned app; off,
+    # everyone gets the app as it was before. The nine page flags follow it and have no setting of their own.
+    REDESIGN: bool = False
+    # DIAAT-547: the six flags that each need a sign-off first. Each is on only when its setting here is true AND
+    # `redesign` is on (domain/feature_flags.SIGN_OFF_FLAGS). They are set per environment (a chart or the environment),
+    # not by an administrator, once the sign-off is recorded. All off. `hearing_records` (durable notes and answers per
+    # hearing, D30, D38) also does nothing in production until HEARING_RETENTION_AGREED; `union_roles` (D1);
+    # `hearing_draft_routes` (D34); `transcript_export` (D8); `decision_tab` (D33);
+    # `template_versioning` (D32).
+    HEARING_RECORDS: bool = False
+    UNION_ROLES: bool = False
+    HEARING_DRAFT_ROUTES: bool = False
+    TRANSCRIPT_EXPORT: bool = False
+    DECISION_TAB: bool = False
+    TEMPLATE_VERSIONING: bool = False
+    # D38: set only once the retention rule for notes, decisions and exports exists (information governance, the
+    # DPO and a judicial lead agree it). Until then `hearing_records` does nothing outside local, dev, test,
+    # preview and aat. Deployment configuration only: no admin switch, no flag row.
+    HEARING_RETENTION_AGREED: bool = False
     # DIAAT-461: how many days a feedback report and its screen recording are kept.
     FEEDBACK_RETENTION_DAYS: int = Field(default=30, ge=1, le=365)
     # DIAAT-373: signs the BenchNotes access token (domain/auth/app_token.py). Required

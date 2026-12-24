@@ -174,13 +174,14 @@ def test_a_jurisdiction_administrator_is_in_scope_only_in_the_jurisdiction_they_
     assert args == ("ACCESS_DENIED",) and kwargs["outcome"] == "denied" and kwargs["detail"]["code"] == "ET"
 
 
-def test_a_super_administrator_is_in_scope_everywhere_and_a_system_administrator_nowhere():
+def test_a_super_administrator_is_in_scope_everywhere_and_a_system_administrator_nowhere(audit_rows):
     super_admin = _user("JurisdictionSuperAdministrator", None)
     for code in ("IAC", "ET", "SSCS"):
         assert_jurisdiction_in_scope(super_admin, code)
     with pytest.raises(Exception) as refused:
         assert_jurisdiction_in_scope(_user(None, sysadmin=True), "IAC")
     assert refused.value.detail["code"] == "jurisdiction_not_in_scope"
+    assert [kwargs["outcome"] for _args, kwargs in audit_rows] == ["denied"]  # the refusal was audited, into the stub
 
 
 def test_ensure_permission_is_the_second_check_of_a_route(audit_rows):

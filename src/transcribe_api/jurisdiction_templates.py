@@ -22,21 +22,44 @@ filled once, when it is submitted, and kept as it was made. A draft keeps the ve
 the template it was started with (its ``revision``): submitting it fills that version
 from the history, even once the template has changed or been switched off, provided
 the judge could choose that version (template_version).
+
+DIAAT-563 (D32, SD-3): a template with a version in progress (``live_version`` set) keeps
+serving its live version, read from the history (setting_history.snapshot_template_version),
+while the row's own columns are the working copy. Every reader of a template's content says
+which copy it means: what judges get (``available_templates``, ``available_template``, what is
+shared as a base, what a list's last item is kept for) is the live version; what an
+administrator previews and what a Legal Text Manager's change would affect also include the
+working copy. The columns are set by the lifecycle (not here); the pointer is honoured whenever
+it is set, whatever the flag's state, so switching ``template_versioning`` off never shows
+judges a version that is still being worked on.
+
+DIAAT-563 (D32, T-12): the lifecycle that sets them, behind ``template_versioning``. Saving a Live
+template's content, or giving it a new file, starts a version in Draft (``live_version`` is the
+version judges keep, the row is the working copy) instead of reaching judges; the version moves Draft,
+Test, Live (``revision_stage``) and is published, with the service lead's sign-off, by moving it to Live:
+the pointer is cleared and the working copy is what judges get from then on. The template's own stage
+cannot move while a version is in progress. Concurrency is the existing ``version`` token (D42): no
+lock, no second approver, and no shortcut for a typo in a Live template (D32).
+
+DIAAT-563 (D32, unit 32): Go back (``restore_template``) on a Live template, or on one with a version in
+progress, puts the earlier content in the working copy as a Draft version and does not reach judges;
+``discard_revision`` throws the version in progress away, putting the live version back as the working
+copy as a new numbered version (history is never rewritten).
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 from uuid import UUID
 
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import defer
-from sqlmodel import Session, select
+from sqlmodel import Session, func, select
 
 from transcribe_api import setting_history
 from transcribe_api.documents.content_lists import (
@@ -46,6 +69,7 @@ from transcribe_api.documents.content_lists import (
     content_lists,
 )
 from transcribe_api.documents.content_loader import WordingLock, document_content_in, get_document_content
+from transcribe_api.documents.docx_blocks import read_blocks
 from transcribe_api.documents.uploaded_templates import (
     LIST_TYPES,
     Box,
@@ -58,10 +82,12 @@ from transcribe_api.documents.uploaded_templates import (
     check_template_file,
     check_values,
     dictation_sections,
+    field_problem_items,
     field_problems,
     fill_template,
     find_boxes,
     link_lists,
+    list_problem_items,
     list_problems,
     merge_fields,
     modernise,
@@ -78,10 +104,13 @@ from transcribe_api.domain.models_dictation import (
     RoleAssignment,
     SettingVersion,
 )
+from transcribe_api.domain.models_recording import Hearing, HearingWorkspace
 from transcribe_api.jurisdictions_admin import (
+    MAX_SIGN_OFF_NAME,
     AdminError,
     ConflictError,
     NotFoundError,
+    NotSignedOffError,
     SignOff,
     _jurisdiction,
     set_stage,
@@ -99,6 +128,10 @@ class TemplateProblemsError(AdminError):
     def __init__(self, problems: list[str], *, action: str = "saved") -> None:
         self.problems = problems
         super().__init__(f"The template cannot be {action} yet. " + " ".join(problems))
+
+
+class VersionInProgressError(AdminError):
+    """A version of a Live template is being worked on (DIAAT-563, D32), which the request cannot go past."""
 
 
 class TemplateValuesError(AdminError):
@@ -199,18 +232,81 @@ def _unique_name(session: Session, jurisdiction_id: UUID, name: str) -> str:
     return unique
 
 
+def inspect_file(
+    data: bytes, lists: list[ContentList], *, file_name: str, taken_names: set[str] | None = None
+) -> dict[str, Any]:
+    """What is in a Word file, for the admin to see before anything is created (DIAAT-563, S-6.10):
+    its boxes, how many of each kind, a suggested name and the field each box would start with.
+    A file that cannot be used is refused as an upload refuses it (AdminError, the same words).
+    Reads only; nothing is stored. ``taken_names`` are the jurisdiction's template names, so the
+    suggestion is one that is free."""
+    boxes = _read_file(data)
+    proposed = link_lists([propose_field(b, lists) for b in boxes])
+    suggestion = _default_name(file_name)
+    taken = taken_names or set()
+    unique, n = suggestion, 2
+    while unique in taken:
+        suffix = f" ({n})"
+        unique = f"{suggestion[: MAX_NAME_LENGTH - len(suffix)]}{suffix}"
+        n += 1
+    return {
+        "file_name": file_name,
+        "size": len(data),
+        "name_suggestion": unique,
+        "boxes": [{"key": b.key, "label": b.label, "kind": b.kind, "count": b.count} for b in boxes],
+        "counts": {kind: sum(1 for b in boxes if b.kind == kind) for kind in ("text", "dropdown", "date")},
+        "proposals": {f.tag: f.stored() for f in proposed},
+    }
+
+
+def inspect_upload(session: Session, code: str, file_name: str, data: bytes) -> dict[str, Any]:
+    """``inspect_file`` for a jurisdiction: its content lists (read without a lock, as a list call
+    does) and the names its templates already have."""
+    jurisdiction = _jurisdiction(session, code)
+    names = set(
+        session.exec(
+            select(JurisdictionTemplate.name).where(JurisdictionTemplate.jurisdiction_id == jurisdiction.id)
+        ).all()
+    )
+    return inspect_file(data, lists_in(session, jurisdiction, lock=None), file_name=file_name, taken_names=names)
+
+
 def add_template(
-    session: Session, code: str, file_name: str, data: bytes, *, saved_by: UUID | None = None
+    session: Session,
+    code: str,
+    file_name: str,
+    data: bytes,
+    *,
+    saved_by: UUID | None = None,
+    name: str | None = None,
+    service: str | None = None,
 ) -> JurisdictionTemplate:
     """A new template from an upload, with a proposed field for each box: a draft, not
-    available to judges until the admin has checked its fields and moved it on."""
+    available to judges until the admin has checked its fields and moved it on.
+
+    With ``name`` (DIAAT-563, S-6.10) the template is called that: trimmed, 1 to 200 characters,
+    and refused in plain words, before anything is stored, when the jurisdiction already has a
+    template called it. Without one the name comes from the file's name and is numbered when it
+    is taken, as it always was. ``service`` is the service it is for (blank is none)."""
     jurisdiction = _jurisdiction(session, code)
     boxes = _read_file(data)
-    unique = _unique_name(session, jurisdiction.id, _default_name(file_name))
+    if name is not None and name.strip():
+        unique = _name(name)
+        taken = session.exec(
+            select(JurisdictionTemplate.id).where(
+                JurisdictionTemplate.jurisdiction_id == jurisdiction.id, JurisdictionTemplate.name == unique
+            )
+        ).first()
+        if taken is not None:
+            msg = f"There is already a template called \u201c{unique}\u201d in this jurisdiction."
+            raise AdminError(msg)
+    else:
+        unique = _unique_name(session, jurisdiction.id, _default_name(file_name))
     lists = lists_in(session, jurisdiction)
     row = JurisdictionTemplate(
         jurisdiction_id=jurisdiction.id,
         name=unique,
+        service=(service or "").strip()[:MAX_NAME_LENGTH] or None,
         file_name=file_name[:255] or "template.docx",
         content=data,
         sha256=hashlib.sha256(data).hexdigest(),
@@ -235,17 +331,46 @@ def replace_file(
     expected_version: str,
     *,
     saved_by: UUID | None = None,
+    versioning: bool = False,
+    outcome: SaveOutcome | None = None,
 ) -> JurisdictionTemplate:
     """A new file for a template: fields kept for the boxes it still has; a new box
     has no field until the admin links one. Until it is complete it is a draft again,
     which judges do not see, and goes live again only with a new sign-off; and, if it
     was shared as a base, it is no longer shared until its admin shares it again. One
-    started from a shared base no longer has the base's layout, so no longer says it did."""
+    started from a shared base no longer has the base's layout, so no longer says it did.
+
+    With ``versioning`` (DIAAT-563, D32) a Live template is not changed for judges: the file goes into
+    the working copy, starting a version (in Draft) when none is in progress, and the template's own stage,
+    sign-off and sharing are left as they are. The new file's problems are the working copy's alone; one
+    in Test goes back to Draft for them, as a template does."""
     boxes = _read_file(data)
     row = _template(session, code, template_id, lock=True)
     _check_version(row, expected_version)
     setting_history.catch_up(session, row)
     fields = merge_fields(boxes, fields_of(row))
+    if row.live_version is not None or (versioning and row.stage == STAGE_LIVE):
+        outcome = outcome if outcome is not None else SaveOutcome()
+        if row.live_version is None:
+            _start_revision(session, row)
+            outcome.change = "version_started"
+        else:
+            outcome.change = "version_saved"
+        row.file_name = file_name[:255] or row.file_name
+        row.content = data
+        row.sha256 = hashlib.sha256(data).hexdigest()
+        row.boxes = [b.to_record() for b in boxes]
+        row.fields = [f.stored() for f in fields]
+        row.started_from = None
+        if row.revision_stage == STAGE_TEST and field_problems(boxes, fields):
+            row.revision_stage = STAGE_DRAFT
+            outcome.change = outcome.change if outcome.change == "version_started" else "version_moved"
+        row.updated_datetime = datetime.now(UTC)
+        session.add(row)
+        setting_history.record(session, row, saved_by)
+        _commit(session, row.name)
+        session.refresh(row)
+        return row
     row.file_name = file_name[:255] or row.file_name
     row.content = data
     row.sha256 = hashlib.sha256(data).hexdigest()
@@ -276,6 +401,114 @@ def _move(row: JurisdictionTemplate, stage: str, sign_off: SignOff | None) -> No
     row.enabled = row.stage == STAGE_LIVE
 
 
+@dataclass
+class SaveOutcome:
+    """What a save did about versions, for the audit record (DIAAT-563, D40): ``change`` is
+    ``version_started`` (the save began a new version), ``version_published``, ``version_moved`` (to
+    another stage) or ``version_saved`` (more work on the version in progress), None when the save
+    did nothing about versions. ``previous_live`` is the live version a publish replaced."""
+
+    change: str | None = None
+    previous_live: int | None = None
+
+
+def _start_revision(session: Session, row: JurisdictionTemplate) -> None:
+    """Begin a version of a Live template: the version judges keep is the latest one, as it is after
+    ``catch_up`` (it is the row as it is now) and before this save's own, which is the working copy."""
+    latest = setting_history.latest_number(session, row)
+    if latest is None:  # catch_up has recorded the row, so this is a broken history, not a request to refuse
+        msg = f"Template {row.id} has no saved version to keep live"
+        raise RuntimeError(msg)
+    row.live_version = latest
+    row.revision_stage = STAGE_DRAFT
+
+
+def _in_progress_error(session: Session, row: JurisdictionTemplate) -> VersionInProgressError:
+    number = setting_history.latest_number(session, row)
+    return VersionInProgressError(f"Discard version {number} or publish it first.")
+
+
+def _sign_off_version(row: JurisdictionTemplate, sign_off: SignOff | None) -> None:
+    """The service lead's sign-off for the version being published: a typed name, recorded with
+    who recorded it and when, replacing the one the live version went live with."""
+    name = " ".join((sign_off.service_lead if sign_off else "").split())
+    if not name:
+        raise NotSignedOffError
+    row.signed_off_by = name[:MAX_SIGN_OFF_NAME]
+    row.signed_off_at = datetime.now(UTC)
+    row.signed_off_recorded_by = sign_off.recorded_by if sign_off else None
+
+
+def _save_revision(
+    session: Session,
+    row: JurisdictionTemplate,
+    *,
+    name: str,
+    service: str | None,
+    fields: list[TemplateField],
+    lists: list[ContentList],
+    revision_stage: str | None,
+    sign_off: SignOff | None,
+    shared_as_base: bool | None,
+    saved_by: UUID | None,
+    outcome: SaveOutcome,
+) -> JurisdictionTemplate:
+    """A save of a Live template (DIAAT-563, D32): the row's own columns are the working copy, so what
+    judges get does not change. It starts a version (in Draft) when none is in progress, saves the work
+    on it, and moves it when ``revision_stage`` says so: Draft or Test as unit 5 does (Test is refused
+    with every problem, nothing saved), Live publishes it with ``sign_off``. ``row`` is locked and
+    ``catch_up`` has run. A Draft version may carry problems; the Live template's stage does not move."""
+    new_name = _name(name)
+    new_service = (service or "").strip()[:MAX_NAME_LENGTH] or None
+    stored = [f.stored() for f in fields]
+    starting = row.live_version is None
+    # Against the fields as the editor shows them (modernised): a row saved before content lists never
+    # equals what the web sends back, which would make an unchanged save look like new work.
+    changed = (new_name, new_service, stored) != (row.name, row.service, [f.stored() for f in fields_of(row)])
+    if starting and not changed:
+        # Nothing to put in a version: there is none to move, and only what is not versioned (sharing) can be saved.
+        if revision_stage is not None:
+            msg = "There is no version in progress to move."
+            raise AdminError(msg)
+        if shared_as_base is not None:
+            row.shared_as_base = shared_as_base
+            row.updated_datetime = datetime.now(UTC)
+            session.add(row)
+            _commit(session, row.name)
+            session.refresh(row)
+        return row
+    target = revision_stage or (STAGE_DRAFT if starting else row.revision_stage) or STAGE_DRAFT
+    if target != STAGE_DRAFT:
+        problems = field_problems(boxes_of(row), fields) + list_problems(fields, lists, judges_choose=True)
+        if problems:
+            raise TemplateProblemsError(problems)
+    if target == STAGE_LIVE:
+        _sign_off_version(row, sign_off)  # before anything is changed
+    if starting:
+        _start_revision(session, row)
+        outcome.change = "version_started"
+    elif changed:
+        outcome.change = "version_saved"
+    row.name, row.service, row.fields = new_name, new_service, stored
+    if target == STAGE_LIVE:
+        outcome.previous_live = row.live_version
+        row.live_version = None
+        row.revision_stage = None
+        outcome.change = "version_published"
+    else:
+        if target != row.revision_stage:
+            outcome.change = outcome.change or "version_moved"
+        row.revision_stage = target
+    if shared_as_base is not None:
+        row.shared_as_base = shared_as_base
+    row.updated_datetime = datetime.now(UTC)
+    session.add(row)
+    setting_history.record(session, row, saved_by)
+    _commit(session, row.name)
+    session.refresh(row)
+    return row
+
+
 def update_template(
     session: Session,
     code: str,
@@ -289,19 +522,57 @@ def update_template(
     sign_off: SignOff | None = None,
     shared_as_base: bool | None = None,
     saved_by: UUID | None = None,
+    draft_with_problems: bool = False,
+    revision_stage: str | None = None,
+    versioning: bool = False,
+    outcome: SaveOutcome | None = None,
 ) -> JurisdictionTemplate:
     """Save the admin's fields and who can choose it (``stage``): every box linked and
     every field complete, or nothing is saved (TemplateProblemsError names what is
     missing). It goes live only with ``sign_off`` (NotSignedOffError). ``shared_as_base``
     shares it with other jurisdictions or stops sharing it (DIAAT-336); None leaves it
-    as it is."""
+    as it is.
+
+    With ``draft_with_problems`` (``templates_redesign``, DIAAT-563, S-6.9) a save whose ``stage`` is
+    Draft is stored whatever the problems of its boxes and fields, so work can be kept before every
+    box is complete; the problems stay on the record and judges are not offered a template that has
+    any (``available_templates``). Test and Live are refused with the problems, saving nothing, as
+    without it, so a Live template is never moved to Draft silently: only a save that asks for
+    Draft carries problems. Fields that cannot be stored at all are refused before this is reached.
+
+    With ``versioning`` (``template_versioning`` and ``templates_redesign``, DIAAT-563, D32) a save of a
+    Live template that keeps it Live (``stage`` live) is a save of a version in progress: it starts one
+    (``_save_revision``) and judges keep the live version. ``revision_stage`` then moves that version
+    (draft, test or live, which publishes it with ``sign_off``). While a version is in progress the
+    template's own ``stage`` cannot differ from the one it has (VersionInProgressError); the same stage is
+    accepted, as the editor always sends it. ``outcome`` says what was done about versions."""
     row = _template(session, code, template_id, lock=True)
     _check_version(row, expected_version)
     setting_history.catch_up(session, row)
     fields = normalise_fields(fields)
     lists = lists_in(session, _jurisdiction(session, code))
+    outcome = outcome if outcome is not None else SaveOutcome()
+    if row.live_version is not None and stage != row.stage:
+        raise _in_progress_error(session, row)
+    if row.live_version is not None or (versioning and row.stage == STAGE_LIVE and stage == STAGE_LIVE):
+        return _save_revision(
+            session,
+            row,
+            name=name,
+            service=service,
+            fields=fields,
+            lists=lists,
+            revision_stage=revision_stage,
+            sign_off=sign_off,
+            shared_as_base=shared_as_base,
+            saved_by=saved_by,
+            outcome=outcome,
+        )
+    if versioning and revision_stage is not None:
+        msg = "There is no version in progress to move."
+        raise AdminError(msg)
     problems = field_problems(boxes_of(row), fields) + list_problems(fields, lists, judges_choose=stage != STAGE_DRAFT)
-    if problems:
+    if problems and not (draft_with_problems and stage == STAGE_DRAFT):
         raise TemplateProblemsError(problems)
     row.name = _name(name)
     row.service = (service or "").strip()[:MAX_NAME_LENGTH] or None
@@ -328,11 +599,19 @@ def restore_template(
     *,
     expected_version: str,
     saved_by: UUID | None = None,
+    versioning: bool = False,
+    outcome: SaveOutcome | None = None,
 ) -> JurisdictionTemplate:
     """Go back to version ``number`` (DIAAT-348): its name, file and fields saved again,
     as a new version. Who can choose the template (its stage and sign-off) stays as it is
     now, so judges get the earlier version from then on. One past draft must still have
-    every box linked (TemplateProblemsError)."""
+    every box linked (TemplateProblemsError).
+
+    With ``versioning`` (DIAAT-563, D32) a Live template is not changed for judges: the content goes
+    into the working copy, starting a version in Draft when none is in progress, as a save does. With a
+    version in progress (whatever the flag says, as for a save) it replaces the working copy and puts
+    the version back to Draft. The working copy may carry problems, as a Draft does; the template's own
+    stage, sign-off and sharing stay as they are. ``outcome`` says what was done about versions."""
     row = _template(session, code, template_id, lock=True)
     _check_version(row, expected_version)
     earlier = setting_history.version_of(session, setting_history.KIND_TEMPLATE, row.id, number)
@@ -350,12 +629,22 @@ def restore_template(
     except ValueError as exc:
         msg = f"Version {number} cannot be put back: {exc}"
         raise AdminError(msg) from None
-    problems = field_problems(boxes, fields) + list_problems(
-        fields, lists_in(session, _jurisdiction(session, code)), judges_choose=row.stage != STAGE_DRAFT
-    )
-    if problems and row.stage != STAGE_DRAFT:
-        raise TemplateProblemsError(problems)
+    revising = row.live_version is not None or (versioning and row.stage == STAGE_LIVE)
+    if not revising:
+        problems = field_problems(boxes, fields) + list_problems(
+            fields, lists_in(session, _jurisdiction(session, code)), judges_choose=row.stage != STAGE_DRAFT
+        )
+        if problems and row.stage != STAGE_DRAFT:
+            raise TemplateProblemsError(problems)
     setting_history.catch_up(session, row)
+    if revising:
+        outcome = outcome if outcome is not None else SaveOutcome()
+        if row.live_version is None:
+            _start_revision(session, row)
+            outcome.change = "version_started"
+        else:
+            outcome.change = "version_moved" if row.revision_stage not in (None, STAGE_DRAFT) else "version_saved"
+        row.revision_stage = STAGE_DRAFT
     row.name = _name(snapshot["name"])
     row.service = snapshot.get("service")
     row.file_name = snapshot["file_name"]
@@ -371,9 +660,118 @@ def restore_template(
     return row
 
 
-def shared_templates(session: Session) -> list[tuple[JurisdictionTemplate, Jurisdiction]]:
+def discard_revision(
+    session: Session,
+    code: str,
+    template_id: UUID,
+    *,
+    expected_version: str,
+    saved_by: UUID | None = None,
+) -> tuple[JurisdictionTemplate, int]:
+    """Throw away the version in progress (DIAAT-563, D32): the live version's name, service, file and
+    fields are put back as the working copy, as a new numbered version (the history is not rewritten),
+    and the pointer and the version's stage are cleared. What judges get, the template's stage, its
+    sign-off and its sharing are untouched. With no version in progress nothing is changed
+    (ConflictError, 409). Honoured whatever the flags say, so a version can be discarded after
+    ``template_versioning`` is switched off. Returns the row and the live version's number."""
+    row = _template(session, code, template_id, lock=True)
+    _check_version(row, expected_version)
+    live_number = row.live_version
+    if live_number is None:
+        msg = "There is no version in progress to discard."
+        raise ConflictError(msg)
+    setting_history.catch_up(session, row)
+    live = setting_history.version_of(session, setting_history.KIND_TEMPLATE, row.id, live_number)
+    snapshot = live.snapshot if live is not None else None
+    content = None
+    if snapshot is not None:
+        content = (
+            row.content if snapshot["sha256"] == row.sha256 else setting_history.file_of(session, snapshot["sha256"])
+        )
+    if snapshot is None or content is None:
+        msg = f"The live version {live_number} is not kept, so the version in progress cannot be discarded"
+        raise NotFoundError(msg)
+    row.name = snapshot["name"]
+    row.service = snapshot.get("service")
+    row.file_name = snapshot["file_name"]
+    row.content = content
+    row.sha256 = snapshot["sha256"]
+    row.boxes = snapshot["boxes"]
+    row.fields = snapshot["fields"]
+    row.live_version = None
+    row.revision_stage = None
+    row.updated_datetime = datetime.now(UTC)
+    session.add(row)
+    setting_history.record(session, row, saved_by, restored_from=live_number)
+    _commit(session, row.name)
+    session.refresh(row)
+    return row, live_number
+
+
+class Stored(NamedTuple):
+    """A version of a template as it is stored (name, file, boxes and fields), read for a copy:
+    the row itself, or its live version from the history while a new one is being worked on."""
+
+    id: UUID
+    name: str
+    service: str | None
+    file_name: str
+    sha256: str
+    boxes: list[dict[str, Any]]
+    fields: list[dict[str, Any]]
+    content: bytes | None = None
+
+
+def stored_problems(boxes: list[dict[str, Any]], fields: list[dict[str, Any]]) -> list[str]:
+    """``problems_of`` for stored boxes and fields. A version whose fields cannot be read has
+    a problem: it is not shared."""
+    try:
+        return field_problems(
+            [Box.from_record(b) for b in boxes], modernise([TemplateField.model_validate(f) for f in fields])
+        )
+    except ValueError as exc:
+        return [f"Its fields cannot be read: {exc}"]
+
+
+def _live_stored(session: Session, row: JurisdictionTemplate, *, with_file: bool = False) -> Stored | None:
+    """What judges get of the row, as stored: the row itself, or its live version while a new one is
+    being worked on. None when the live version cannot be found (or, with ``with_file``, its file),
+    so nothing is shared or copied from a damaged history."""
+    if row.live_version is None:
+        return Stored(
+            row.id,
+            row.name,
+            row.service,
+            row.file_name,
+            row.sha256,
+            row.boxes,
+            row.fields,
+            row.content if with_file else None,
+        )
+    found = setting_history.version_of(session, setting_history.KIND_TEMPLATE, row.id, row.live_version)
+    if found is None:
+        return None
+    snapshot = found.snapshot
+    content = setting_history.file_of(session, snapshot["sha256"]) if with_file else None
+    if with_file and content is None:
+        return None
+    return Stored(
+        row.id,
+        snapshot["name"],
+        snapshot.get("service"),
+        snapshot["file_name"],
+        snapshot["sha256"],
+        snapshot["boxes"],
+        snapshot["fields"],
+        content,
+    )
+
+
+def shared_templates(session: Session) -> list[tuple[Stored, Jurisdiction]]:
     """The templates shared as a base (DIAAT-336), each with its jurisdiction: complete
-    ones only, so a copy starts from one that works."""
+    ones only, so a copy starts from one that works. While a template has a version in progress
+    its live version is what is offered (DIAAT-563): another jurisdiction never copies untested
+    content."""
     rows = session.exec(
         select(JurisdictionTemplate, Jurisdiction)
         .join(Jurisdiction, Jurisdiction.id == JurisdictionTemplate.jurisdiction_id)  # type: ignore[arg-type]
@@ -382,10 +780,15 @@ def shared_templates(session: Session) -> list[tuple[JurisdictionTemplate, Juris
         # Listed by name: the files are not read.
         .options(defer(JurisdictionTemplate.content))  # type: ignore[arg-type]
     ).all()
-    return [(row, jurisdiction) for row, jurisdiction in rows if not problems_of(row)]
+    offered = [(_live_stored(session, row), jurisdiction) for row, jurisdiction in rows]
+    return [
+        (stored, jurisdiction)
+        for stored, jurisdiction in offered
+        if stored is not None and not stored_problems(stored.boxes, stored.fields)
+    ]
 
 
-def shared_template_record(row: JurisdictionTemplate, jurisdiction: Jurisdiction) -> dict[str, Any]:
+def shared_template_record(row: Stored, jurisdiction: Jurisdiction) -> dict[str, Any]:
     """What an admin chooses a base by."""
     return {
         "id": str(row.id),
@@ -410,10 +813,16 @@ def add_from_base(session: Session, code: str, base_id: UUID, *, saved_by: UUID 
     if shared is None:
         msg = "That template is no longer shared as a base."
         raise NotFoundError(msg)
-    base, home = shared
-    problems = problems_of(base)
+    shared_row, home = shared
+    # The live version while a new one is in progress (DIAAT-563): never untested content.
+    base = _live_stored(session, shared_row, with_file=True)
+    if base is None:
+        msg = "That template is no longer shared as a base."
+        raise NotFoundError(msg)
+    problems = stored_problems(base.boxes, base.fields)
     if problems:
         raise TemplateProblemsError(problems, action="copied")
+    assert base.content is not None
     unique = _unique_name(session, jurisdiction.id, base.name)
     row = JurisdictionTemplate(
         jurisdiction_id=jurisdiction.id,
@@ -425,7 +834,9 @@ def add_from_base(session: Session, code: str, base_id: UUID, *, saved_by: UUID 
         fields=[
             f.stored()
             for f in _with_own_lists(
-                fields_of(base), lists_in(session, home, lock=None), lists_in(session, jurisdiction)
+                modernise([TemplateField.model_validate(f) for f in base.fields]),
+                lists_in(session, home, lock=None),
+                lists_in(session, jurisdiction),
             )
         ],
         stage=STAGE_DRAFT,
@@ -487,20 +898,37 @@ def _with_own_lists(
     return copied
 
 
-def delete_template(session: Session, code: str, template_id: UUID) -> str:
+class DeletedTemplate(NamedTuple):
+    """What a delete removed: the name, the stage it was in, and its last saved version number."""
+
+    name: str
+    stage: str
+    version: int | None
+
+
+def delete_template(session: Session, code: str, template_id: UUID) -> DeletedTemplate:
     """Delete a template. Its history is kept, with it as it was last (catch_up), so a
-    judge's draft started with it can still be finished (DIAAT-339). Only a draft
-    (DIAAT-528): one judges can choose, live or in test, is refused (TemplateNotDraftError)
-    until it is moved back to draft, checked under the row's lock so a change of stage
-    meanwhile is seen."""
+    judge's draft started with it can still be finished (DIAAT-339).
+
+    Only a draft (DIAAT-528, DIAAT-563): one judges can choose, live or in test, is refused
+    (TemplateNotDraftError) until it is moved back to draft, checked under the row's lock so a change of
+    stage meanwhile is seen. One with a version in progress is refused first (VersionInProgressError):
+    discard the version, then move it to Draft."""
     row = _template(session, code, template_id, lock=True)
-    if row.stage != STAGE_DRAFT:
-        raise TemplateNotDraftError(row.stage)
-    name = row.name
+    name, stage = row.name, row.stage
+    if row.live_version is not None:  # DIAAT-563, D32: a version in progress comes first
+        msg = (
+            f"\u201c{name}\u201d has a version in progress. "
+            "Discard it, then move the template to Draft, then delete it."
+        )
+        raise VersionInProgressError(msg)
+    if stage != STAGE_DRAFT:
+        raise TemplateNotDraftError(stage)
     setting_history.catch_up(session, row)
+    version_number = setting_history.latest_number(session, row)
     session.delete(row)
     session.commit()
-    return name
+    return DeletedTemplate(name, stage, version_number)
 
 
 def templates_of(session: Session, code: str) -> list[JurisdictionTemplate]:
@@ -514,8 +942,72 @@ def templates_of(session: Session, code: str) -> list[JurisdictionTemplate]:
     )
 
 
-def template_record(row: JurisdictionTemplate) -> dict[str, Any]:
-    """The admin area's view of a template: everything but the file itself."""
+def lists_for_records(session: Session, code: str) -> list[ContentList]:
+    """The jurisdiction's content lists for the admin area's records (template_record):
+    read once for every record of a call, and without the share lock a save takes, since
+    listing is a read and must not hold up the Legal Text Manager."""
+    return lists_in(session, _jurisdiction(session, code), lock=None)
+
+
+def _iso_utc(stamp: datetime | None) -> str | None:
+    if stamp is None:
+        return None
+    return (stamp.replace(tzinfo=UTC) if stamp.tzinfo is None else stamp.astimezone(UTC)).isoformat()
+
+
+def proposals_for(row: JurisdictionTemplate, fields: list[TemplateField], lists: list[ContentList]) -> dict[str, Any]:
+    """A starting field for each box the template has no field for (after a new file), as
+    an upload proposes it, by box key. Linked with the template's own questions, so a
+    From a list box finds the question it prints the answers of. Empty when every box has one."""
+    linked = {f.tag for f in fields}
+    unlinked = [b for b in boxes_of(row) if b.key not in linked]
+    if not unlinked:
+        return {}
+    proposed = {f.tag: f for f in link_lists([*fields, *(propose_field(b, lists) for b in unlinked)])}
+    return {b.key: proposed[b.key].stored() for b in unlinked}
+
+
+def latest_numbers(session: Session, template_ids: list[UUID]) -> dict[UUID, int]:
+    """The number of each template's latest saved version, for all of them in one query
+    (a template with no saved version is not in it)."""
+    if not template_ids:
+        return {}
+    return dict(
+        session.exec(
+            select(SettingVersion.object_id, func.max(SettingVersion.number))
+            .where(SettingVersion.kind == setting_history.KIND_TEMPLATE, SettingVersion.object_id.in_(template_ids))  # type: ignore[attr-defined]
+            .group_by(SettingVersion.object_id)
+        ).all()
+    )
+
+
+def records_of(session: Session, code: str, rows: list[JurisdictionTemplate]) -> list[dict[str, Any]]:
+    """template_record for each of ``rows`` of ``code``: the content lists and the latest version
+    numbers are read once for all of them."""
+    lists = lists_for_records(session, code)
+    numbers = latest_numbers(session, [row.id for row in rows])
+    return [template_record(row, lists, version_number=numbers.get(row.id)) for row in rows]
+
+
+def template_record(
+    row: JurisdictionTemplate, lists: list[ContentList], *, version_number: int | None = None
+) -> dict[str, Any]:
+    """The admin area's view of a template: everything but the file itself. ``lists`` are
+    the jurisdiction's content lists (lists_for_records): its problems include those a
+    save would also refuse for them.
+
+    DIAAT-563: ``version_number`` is the number of its latest saved version (records_of reads it
+    for a list in one query), the version the row's own columns are. ``live_version`` is the one
+    judges get while a new version is being worked on and ``revision_stage`` that version's
+    stage (both None when none is); ``live_stage`` is the stage of the live version (``stage``
+    and the sign-off always are). The rest is the row's own columns, the working copy while a
+    version is in progress."""
+    fields = fields_of(row)
+    field_items = field_problem_items(boxes_of(row), fields)
+    items = [
+        *field_items,
+        *list_problem_items(fields, lists, judges_choose=row.stage != STAGE_DRAFT),
+    ]
     return {
         "id": str(row.id),
         "name": row.name,
@@ -526,13 +1018,32 @@ def template_record(row: JurisdictionTemplate) -> dict[str, Any]:
         # Live; what the previous web release shows (DIAAT-344).
         "enabled": row.stage == STAGE_LIVE,
         "boxes": row.boxes,
-        "fields": row.fields,
-        "problems": problems_of(row),
+        # As the types that replace the legacy ones, so the editor meets only the 11.
+        # Storage is unchanged until the next save.
+        "fields": [f.stored() for f in fields],
+        # Field problems only: what the previous web release shows.
+        "problems": [item.message for item in field_items],
+        # Every problem a save would refuse, each with the setting that fixes it.
+        "problem_items": [{"tag": i.tag, "setting": i.setting, "index": i.index, "message": i.message} for i in items],
+        "proposals": proposals_for(row, fields, lists),
         "version": version(row),  # type: ignore[arg-type]
+        "updated_at": _iso_utc(row.updated_datetime),
         # DIAAT-336.
         "shared_as_base": row.shared_as_base,
         "started_from": row.started_from,
+        # DIAAT-563 (D32).
+        "version_number": version_number,
+        "live_version": row.live_version,
+        "revision_stage": row.revision_stage,
+        "live_stage": row.stage if row.live_version is not None else None,
     }
+
+
+def record_of(session: Session, code: str, row: JurisdictionTemplate) -> dict[str, Any]:
+    """template_record for one row of ``code``, reading the jurisdiction's content lists."""
+    return template_record(
+        row, lists_for_records(session, code), version_number=setting_history.latest_number(session, row)
+    )
 
 
 def in_test_group(session: Session, user_id: UUID, jurisdiction_id: UUID) -> bool:
@@ -547,31 +1058,70 @@ def in_test_group(session: Session, user_id: UUID, jurisdiction_id: UUID) -> boo
     return any(tester or role == ROLE_JURISDICTION_ADMIN for role, tester in rows)
 
 
-def available_templates(session: Session, jurisdiction_id: UUID, user_id: UUID) -> list[JurisdictionTemplate]:
+def _offered_to(row: JurisdictionTemplate, testing: bool) -> str:
+    """Which copy of the row a user is offered (DIAAT-563): ``"working"`` (the row itself: the
+    version in progress, for the test group while it is in Test), ``"live"`` (the row's live version,
+    from the history) or ``""`` (none). With no version in progress the row is the only copy."""
+    if row.stage == STAGE_DRAFT:
+        return ""
+    if row.live_version is None:
+        return "working" if sees_template(row.stage, testing) else ""
+    if testing and row.revision_stage == STAGE_TEST:
+        return "working"
+    return "live" if sees_template(row.stage, testing) else ""
+
+
+def _served(
+    session: Session, row: JurisdictionTemplate, testing: bool, *, with_file: bool = True
+) -> TemplateVersion | None:
+    """The version of the row the user gets, if any: complete, checked on the copy served and not on
+    the working copy (an incomplete working copy must not hide the live version from judges). A tester
+    whose working copy in Test is incomplete gets the live version instead."""
+    offered = _offered_to(row, testing)
+    if offered == "working" and not problems_of(row):
+        # Stored stage of the copy served: the row's own, or Test for the version in progress.
+        return replace(TemplateVersion.of(row), stage=row.stage if row.live_version is None else STAGE_TEST)
+    if row.live_version is None or not sees_template(row.stage, testing):
+        return None
+    live = setting_history.snapshot_template_version(session, row, row.live_version, with_file=with_file)
+    # The live version of a template is Live (a Draft is never reached here: sees_template).
+    return replace(live, stage=row.stage) if live is not None else None
+
+
+def _tested(row: JurisdictionTemplate) -> bool:
+    """Whether a version of the row is in Test, which only the test group is offered."""
+    return row.stage == STAGE_TEST or (row.live_version is not None and row.revision_stage == STAGE_TEST)
+
+
+def available_templates(session: Session, jurisdiction_id: UUID, user_id: UUID) -> list[TemplateVersion]:
     """What the user can choose in the jurisdiction (DIAAT-347): live ones, and those in
-    test when they are in its test group, with every box linked."""
+    test when they are in its test group, with every box linked. With a version in
+    progress (DIAAT-563) a judge gets the live version, a tester the one in Test; the
+    versions are complete as they are served, whatever the other copy is."""
     rows = session.exec(
         select(JurisdictionTemplate)
         .where(JurisdictionTemplate.jurisdiction_id == jurisdiction_id, JurisdictionTemplate.stage != STAGE_DRAFT)
         .order_by(JurisdictionTemplate.name)
     ).all()
-    testing = any(row.stage == STAGE_TEST for row in rows) and in_test_group(session, user_id, jurisdiction_id)
-    return [row for row in rows if sees_template(row.stage, testing) and not problems_of(row)]
+    testing = any(_tested(row) for row in rows) and in_test_group(session, user_id, jurisdiction_id)
+    served = (_served(session, row, testing, with_file=False) for row in rows)
+    return [version for version in served if version is not None]
 
 
 def available_template(
     session: Session, jurisdiction_id: UUID, template_id: UUID, user_id: UUID
-) -> JurisdictionTemplate | None:
+) -> TemplateVersion | None:
+    """The version of one template the user can choose now (``available_templates``), with its file."""
     row = session.exec(
         select(JurisdictionTemplate).where(
             JurisdictionTemplate.id == template_id,
             JurisdictionTemplate.jurisdiction_id == jurisdiction_id,
         )
     ).first()
-    if row is None or problems_of(row):
+    if row is None:
         return None
-    testing = row.stage == STAGE_TEST and in_test_group(session, user_id, jurisdiction_id)
-    return row if sees_template(row.stage, testing) else None
+    testing = _tested(row) and in_test_group(session, user_id, jurisdiction_id)
+    return _served(session, row, testing)
 
 
 def judge_fields(fields: list[TemplateField]) -> list[TemplateField]:
@@ -601,6 +1151,10 @@ class TemplateVersion:
     fields: list[TemplateField]
     revision: str
     content: bytes | None = None
+    # The stored stage this copy is at, "live" or "test", when known (what the judge's New hearing
+    # page labels a template in Test by); never a Draft, which is offered to no judge. Set where a
+    # copy is served (``_served``), from the row, not from a request.
+    stage: str | None = None
 
     @classmethod
     def of(cls, row: JurisdictionTemplate) -> TemplateVersion:
@@ -624,10 +1178,14 @@ def template_version(
     choose it, else an earlier one from the history: kept once the template has changed
     or been switched off, so long as they could choose that version then (live, or in
     test while they are in its test group) and it was complete. None when there is none
-    they may use. The file is read with it."""
+    they may use. The file is read with it.
+
+    DIAAT-563: a snapshot of a working copy carries the stage of that version, so one made while
+    a version was in Draft is served to no one by this lookup, and one in Test to the test group
+    only; a version that was live is served as before."""
     current = available_template(session, jurisdiction_id, template_id, user_id)
-    if current is not None and (revision is None or revision_of(current.sha256, current.fields) == revision):
-        return TemplateVersion.of(current)
+    if current is not None and (revision is None or current.revision == revision):
+        return current
     if revision is None:
         return None
     versions = session.exec(
@@ -648,24 +1206,29 @@ def template_version(
         if not sees_template(stage, bool(testing)):
             continue
         # Every match has the same file and fields: one that cannot be used, none can.
-        try:
-            fields = modernise([TemplateField.model_validate(f) for f in snapshot["fields"]])
-        except ValueError:
-            return None
-        if field_problems([Box.from_record(b) for b in snapshot["boxes"]], fields):
-            return None
-        content = setting_history.file_of(session, snapshot["sha256"])
-        if content is None:
-            return None
-        return TemplateVersion(
-            id=template_id,
-            name=snapshot["name"],
-            service=snapshot.get("service"),
-            sha256=snapshot["sha256"],
-            fields=fields,
-            revision=revision,
-            content=content,
+        found = setting_history.version_from_snapshot(session, template_id, snapshot, revision=revision)
+        if found is not None and stage in (STAGE_LIVE, STAGE_TEST):
+            found = replace(found, stage=stage)
+        return found
+    return None
+
+
+def template_version_number(session: Session, jurisdiction_id: UUID, template_id: UUID, revision: str) -> int | None:
+    """The number of the newest saved version of the template whose content is ``revision`` (a later save that changed
+    only a name or stage has the same revision, DIAAT-339), as the history shows it; None when no saved version has it
+    (a template never saved since versions began). "Built from <name> (version n)" on the decision (DIAAT-539)."""
+    versions = session.exec(
+        select(SettingVersion)
+        .where(
+            SettingVersion.kind == setting_history.KIND_TEMPLATE,
+            SettingVersion.object_id == template_id,
+            SettingVersion.jurisdiction_id == jurisdiction_id,
         )
+        .order_by(SettingVersion.number.desc())  # type: ignore[attr-defined]
+    ).all()
+    for saved in versions:
+        if revision_of(saved.snapshot["sha256"], saved.snapshot["fields"]) == revision:
+            return saved.number
     return None
 
 
@@ -707,9 +1270,38 @@ class FrameworksNeeded:
         return bool(self.templates or self.drafts)
 
 
+def _live_content(session: Session, row: JurisdictionTemplate) -> tuple[str, list[TemplateField]]:
+    """The name and fields of what judges get of the row: the row itself, or its live version from
+    the history while a new one is being worked on (DIAAT-563). A live version that cannot be read
+    falls back to the row's own, which keeps more lists in use, not fewer."""
+    if row.live_version is not None:
+        found = setting_history.version_of(session, setting_history.KIND_TEMPLATE, row.id, row.live_version)
+        if found is not None:
+            try:
+                return found.snapshot["name"], modernise(
+                    [TemplateField.model_validate(f) for f in found.snapshot["fields"]]
+                )
+            except ValueError:
+                pass
+    return row.name, fields_of(row)
+
+
 def frameworks_needed(session: Session, jurisdiction_id: UUID, list_id: str) -> FrameworksNeeded:
+    """What keeps the list's last item. A template with a version in progress (DIAAT-563) counts
+    by its live version, which judges choose, and by its working copy while that is in Test (the
+    test group chooses it): not by a working copy in Draft, so a list the live version uses cannot
+    be emptied because the working copy dropped it."""
     rows = _templates_without_files(session, jurisdiction_id)
-    templates = [row.name for row in rows if row.stage != STAGE_DRAFT and _requires_from(fields_of(row), list_id)]
+    templates: list[str] = []
+    for row in rows:
+        if row.stage == STAGE_DRAFT:
+            continue
+        name, fields = _live_content(session, row)
+        if _requires_from(fields, list_id):
+            templates.append(name)
+        in_test = row.live_version is not None and row.revision_stage == STAGE_TEST
+        if in_test and _requires_from(fields_of(row), list_id):
+            templates.append(row.name)
     return FrameworksNeeded(templates=templates, drafts=_drafts_needing(session, jurisdiction_id, rows, list_id))
 
 
@@ -726,8 +1318,8 @@ def _templates_without_files(session: Session, jurisdiction_id: UUID) -> list[Ju
 
 def _live_forms(session: Session, jurisdiction_id: UUID) -> list[dict[str, Any]]:
     """The form (hearing details, and the template part) of each unfinished decision in
-    the jurisdiction."""
-    return [
+    the jurisdiction: each unexpired live draft, and each hearing's workspace (DIAAT-554, D30)."""
+    forms = [
         draft.form_data
         for draft in session.exec(
             select(LiveTranscriptDraft)
@@ -736,6 +1328,38 @@ def _live_forms(session: Session, jurisdiction_id: UUID) -> list[dict[str, Any]]
         )
         if not _draft_expired(draft) and isinstance(draft.form_data, dict)
     ]
+    return [*forms, *_workspace_forms(session, jurisdiction_id)]
+
+
+def _workspace_forms(session: Session, jurisdiction_id: UUID) -> list[dict[str, Any]]:
+    """The form of each hearing's workspace in the jurisdiction. A workspace never expires, so it always counts
+    (a draft's 24 hours do not apply), and it is a draft of the hearing's template: the hearing's pin
+    (``template_id``, ``template_revision``) says which version its answers are for, and the ``template`` the
+    web stored with them is not trusted (only its ``values`` are read). A hearing with no pin gives a template
+    part with no id, so every answer counts as a choice (the safe reading, as for a template that cannot be
+    found). Only ``form_data`` is read, never ``transcript``."""
+    forms: list[dict[str, Any]] = []
+    rows = session.exec(
+        select(HearingWorkspace.form_data, Hearing.template_id, Hearing.template_revision)
+        .join(Hearing, Hearing.id == HearingWorkspace.hearing_id)  # type: ignore[arg-type]
+        .where(Hearing.jurisdiction_id == jurisdiction_id)
+    )
+    for form_data, template_id, template_revision in rows:
+        if not isinstance(form_data, dict):
+            continue
+        form = dict(form_data)
+        stored = form.get("template")
+        values = stored.get("values") if isinstance(stored, dict) else None
+        if isinstance(values, dict):
+            form["template"] = {
+                "id": str(template_id) if template_id is not None else None,
+                "revision": template_revision,
+                "values": values,
+            }
+        else:
+            form.pop("template", None)
+        forms.append(form)
+    return forms
 
 
 def _live_drafts(session: Session, jurisdiction_id: UUID) -> list[dict[str, Any]]:
@@ -833,7 +1457,13 @@ def list_usage(session: Session, jurisdiction_id: UUID) -> ListUsage:
     lists: dict[str, set[str]] = {}
     parts: dict[str, dict[str, set[str]]] = {}
     rows = _templates_without_files(session, jurisdiction_id)
-    versions = [(row.name, fields_of(row)) for row in rows] + _draft_versions(session, jurisdiction_id, rows)
+    # Both copies of a template with a version in progress (DIAAT-563): the working copy, and the live
+    # version judges still get.
+    versions = [
+        *((row.name, fields_of(row)) for row in rows),
+        *(_live_content(session, row) for row in rows if row.live_version is not None),
+        *_draft_versions(session, jurisdiction_id, rows),
+    ]
     for name, fields in versions:
         by_tag = {f.tag: f for f in fields}
         for f in fields:
@@ -866,7 +1496,9 @@ def items_chosen_in_drafts(session: Session, jurisdiction_id: UUID, list_id: str
     is now); every answer counts when neither can be found."""
     drafts = _live_drafts(session, jurisdiction_id)
     rows = _templates_without_files(session, jurisdiction_id)
-    current = {row.id: fields_of(row) for row in rows}
+    # A draft with no version follows the template as judges get it now: its live version while a
+    # new one is in progress (DIAAT-563).
+    current = {row.id: _live_content(session, row)[1] for row in rows}
     versions = _started_versions(session, jurisdiction_id, rows, drafts)
     chosen: set[str] = set()
     for template in drafts:
@@ -985,3 +1617,47 @@ def preview_template(
             "from it either. Check that it opens in Word, then upload it again."
         )
         raise AdminError(msg) from None
+
+
+def preview_blocks(
+    row: JurisdictionTemplate,
+    jurisdiction: Jurisdiction,
+    values: dict[str, Value],
+    directory: Path,
+    *,
+    judge_name: str = "",
+) -> dict[str, Any]:
+    """The preview's document for the screen (DIAAT-563, D10): the template filled exactly
+    as ``preview_template`` fills it (the same refusals, and the same file, so the text
+    on screen cannot drift from the download), read back as blocks in document order:
+    ``{"blocks": [...], "dictated_tags": [...], "truncated": bool}``, the tags being those
+    of the sections shown (one in a header or a shape is not).
+
+    Where the judge's dictation goes the blocks carry the preview's sample text, marked
+    ``dictated`` (and the section's ``tag``) so the page can show a placeholder. It is an
+    approximation of the Word file, which stays the document a judge would get."""
+    path = preview_template(row, jurisdiction, values, directory, judge_name=judge_name)
+    try:
+        read = read_blocks(path)
+    except Exception:
+        logger.exception("Template preview could not be read back")
+        msg = (
+            "BenchNotes could not show this Word file on screen. Download the preview to see "
+            "the document a judge would get."
+        )
+        raise AdminError(msg) from None
+    samples = preview_dictated_texts(fields_of(row))
+    # A section's sample is in the box, which may share its line with other text.
+    waiting = list(samples.items())
+    dictated: list[str] = []
+    blocks: list[dict[str, Any]] = []
+    for block in read.blocks:
+        out = block.as_dict()
+        match = next(((tag, sample) for tag, sample in waiting if sample in block.text), None)
+        if match is not None:
+            waiting.remove(match)
+            out["dictated"] = True
+            out["tag"] = match[0]
+            dictated.append(match[0])
+        blocks.append(out)
+    return {"blocks": blocks, "dictated_tags": dictated, "truncated": read.truncated}

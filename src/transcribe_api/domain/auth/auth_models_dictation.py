@@ -35,6 +35,9 @@ class AuthenticatedUser:
     assignments: tuple[Context, ...] = ()
     # Where the token's chain of re-mints ends (app_token.mint): a re-mint never outlives it.
     session_expires_at: datetime | None = None
+    # The ``union_roles`` flag (D1), read once when the request's user is resolved: with it on, what the user may
+    # do is the union of the roles they hold in the jurisdiction they act in (context.acting_roles).
+    union_roles: bool = False
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self.db_user, name)

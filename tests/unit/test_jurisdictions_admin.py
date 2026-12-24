@@ -182,3 +182,24 @@ def test_a_change_made_after_this_session_read_the_row_is_a_conflict(session, ju
     session.rollback()
     with Session(jurisdiction_db) as fresh:
         assert admin.wording_and_version(fresh, "ET")[0] == {"help.subtitle": "Theirs"}
+
+
+def test_the_command_line_put_mirrors_the_new_settings_to_the_old_keys(session, monkeypatch):
+    """DIAAT-564 (D36): the command line is a third writer of the same row."""
+    body = {"case_reference": {"name": "Claim number", "example": "6000123/2026"}, "dictation_stop_guidance": "Ask"}
+    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(body)))
+    admin.run(["put", "ET", "--name", "Employment Tribunal"], session)
+
+    stored = session.exec(select(Jurisdiction).where(Jurisdiction.code == "ET")).one().settings
+    assert stored["wording"] == {"records.column_title": "Claim number", "alerts.speech_lost_guidance": "Ask"}
+    assert stored["case_reference"] == {"name": "Claim number", "example": "6000123/2026"}
+
+
+def test_the_et_example_settings_still_put_and_resolve_from_the_old_keys(session, put):
+    put(session, "ET", "--name", "Employment Tribunal")
+    stored = session.exec(select(Jurisdiction).where(Jurisdiction.code == "ET")).one().settings
+    from transcribe_api.domain.jurisdictions import parse_settings, resolved_settings
+
+    resolved = resolved_settings(parse_settings(stored, "ET"))
+    assert resolved.case_reference_name == stored["wording"]["records.column_title"] != ""
+    assert resolved.case_reference_name == stored["case_reference"]["name"]  # mirrored on the save

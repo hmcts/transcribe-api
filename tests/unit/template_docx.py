@@ -61,6 +61,11 @@ def make_template(paragraphs: list[list[str | Sdt]], header: list[str | Sdt] | N
     return out.getvalue()
 
 
+def fill_paragraph(paragraph, parts: list[str | Sdt]) -> None:
+    """``parts`` (text and boxes, in order) in an existing paragraph, a table cell's say."""
+    _fill(paragraph, parts)
+
+
 def _fill(paragraph, parts: list[str | Sdt]) -> None:
     for part in parts:
         if isinstance(part, str):

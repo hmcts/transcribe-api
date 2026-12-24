@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import logging
 import os
+from contextlib import contextmanager
 from types import SimpleNamespace
 from uuid import UUID, uuid4
 
@@ -81,6 +82,16 @@ def jurisdiction(engine, code: str):
         return connection.execute(text("SELECT id, code FROM jurisdiction WHERE code = :code"), {"code": code}).one()
 
 
+@contextmanager
+def audit_rows_of_that_release(session: Session):
+    """The audit writer of today on the table of then: 0030 added ``active_roles``, which the migration
+    under test never sees."""
+    session.execute(text("ALTER TABLE audit_log ADD COLUMN active_roles jsonb"))
+    yield
+    session.flush()
+    session.execute(text("ALTER TABLE audit_log DROP COLUMN active_roles"))
+
+
 def remove_assignment(engine, actor: str, code: str, role: str, *, user: str | None = None, email: str | None = None):
     """What the admin screens do (user_admin.delete_assignment): delete the row and audit it, together."""
     where = "a.user_id = :who" if user else "a.user_id IS NULL AND a.pending_email = :who"
@@ -92,15 +103,17 @@ def remove_assignment(engine, actor: str, code: str, role: str, *, user: str | N
             ),
             {"code": code, "role": role, "who": user or email},
         )
-        audit_role_change(
-            session,
-            CHANGE_ASSIGNMENT_REMOVED,
-            SimpleNamespace(id=UUID(actor)),
-            jurisdiction=jurisdiction(engine, code),
-            target_user_id=UUID(user) if user else None,
-            target_email=email,
-            role=role,
-        )
+        removed_from = jurisdiction(engine, code)
+        with audit_rows_of_that_release(session):
+            audit_role_change(
+                session,
+                CHANGE_ASSIGNMENT_REMOVED,
+                SimpleNamespace(id=UUID(actor)),
+                jurisdiction=removed_from,
+                target_user_id=UUID(user) if user else None,
+                target_email=email,
+                role=role,
+            )
         session.commit()
 
 
@@ -112,15 +125,16 @@ def leave(engine, user: str, code: str) -> None:
             text("DELETE FROM role_assignment WHERE user_id = :uid AND jurisdiction_id = :jid"),
             {"uid": user, "jid": j.id},
         )
-        stage_audit(
-            session,
-            CHANGE_MEMBERSHIP_LEAVE,
-            actor_id=UUID(user),
-            outcome="success",
-            object_type="jurisdiction",
-            object_id=j.id,
-            detail={"code": code, "roles": ["Judge"]},
-        )
+        with audit_rows_of_that_release(session):
+            stage_audit(
+                session,
+                CHANGE_MEMBERSHIP_LEAVE,
+                actor_id=UUID(user),
+                outcome="success",
+                object_type="jurisdiction",
+                object_id=j.id,
+                detail={"code": code, "roles": ["Judge"]},
+            )
         session.commit()
 
 

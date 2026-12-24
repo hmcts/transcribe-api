@@ -229,3 +229,33 @@ def test_the_audit_compares_with_the_wording_the_save_replaced(jurisdiction_db, 
         [audit] = session.exec(select(AuditLog).where(AuditLog.event_type == "jurisdiction.edit")).all()
     # This save removed home.intro; the request began before it was added.
     assert audit.detail["wording_keys_changed"] == ["home.intro"]
+
+
+def test_a_wording_save_moves_the_new_settings_and_the_judges_see_them(
+    jurisdiction_db, jurisdiction_app, setup, as_super
+):
+    """DIAAT-564 (D36): the old editor's save of ``records.column_title`` is the new case reference name too."""
+    _, et_judge = setup
+    assert (
+        as_super.put(
+            ET_WORDING,
+            json={"wording": {"records.column_title": "Claim number", "alerts.speech_lost_guidance": "Ask the clerk"}},
+        ).status_code
+        == 200
+    )
+
+    stored = _settings(jurisdiction_db, "ET")
+    assert stored["case_reference"] == {"name": "Claim number"}
+    assert stored["dictation_stop_guidance"] == "Ask the clerk"
+    # the wording response is the old keys only, as for a page from before
+    # (read first: a second client_as on the app signs every client in as the second user)
+    assert as_super.get(ET_WORDING).json()["wording"] == {
+        "records.column_title": "Claim number",
+        "alerts.speech_lost_guidance": "Ask the clerk",
+    }
+    current = client_as(jurisdiction_app, jurisdiction_db, et_judge).get("/api/jurisdictions/current").json()
+    assert current["settings"] == {
+        "case_reference_name": "Claim number",
+        "case_reference_example": "",
+        "dictation_stop_guidance": "Ask the clerk",
+    }

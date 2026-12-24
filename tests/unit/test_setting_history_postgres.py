@@ -54,3 +54,28 @@ def test_a_template_and_its_file_are_kept_once_and_put_back(fresh_postgres, monk
         assert (template.file_name, template.content) == ("One.docx", first)
         assert session.exec(select(func.count()).select_from(TemplateFile)).one() == 2
         assert session.exec(select(func.count()).select_from(SettingVersion)).one() == 4  # 1 ET, 3 template
+
+
+def test_the_new_settings_are_kept_mirrored_and_put_back_on_postgres(fresh_postgres):
+    """DIAAT-564 (D36): the four-settings keys in the JSONB row and in its versions."""
+    with Session(fresh_postgres) as session:
+        jurisdictions_admin.put_jurisdiction(
+            session, "ET", "Employment Tribunal", {"wording": {"records.column_title": "Hearing"}}
+        )
+        jurisdictions_admin.put_jurisdiction(
+            session,
+            "ET",
+            "Employment Tribunal",
+            {"case_reference": {"name": "Claim number", "example": "6000123/2026"}},
+        )
+        et = session.exec(select(Jurisdiction).where(Jurisdiction.code == "ET")).one()
+        assert et.settings["wording"] == {"records.column_title": "Claim number"}  # mirrored to the old key
+        assert et.settings["case_reference"] == {"name": "Claim number", "example": "6000123/2026"}
+        current = jurisdictions_admin.version(et)
+
+        # Version 1 mirrored the old key into the new one; going back puts that back.
+        restored = jurisdictions_admin.restore_jurisdiction(session, "ET", 1, expected_version=current)
+        assert restored.settings["case_reference"] == {"name": "Hearing"}
+        assert restored.settings["wording"] == {"records.column_title": "Hearing"}
+    newest = _versions(fresh_postgres, et)[0]
+    assert (newest["restored_from"], newest["content_as_now"]) == (1, True)

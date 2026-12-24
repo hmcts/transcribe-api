@@ -19,6 +19,10 @@ Audited actions (the vocabulary is ``runtime/telemetry_schema.AUDIT_ACTIONS``):
   hearing's case reference was (``detail.kind`` ``case_reference``, DIAAT-459, also when refused), a hearing
   was deleted with all its days. Their object is the hearing (``object_type`` ``hearing``). ``job.delete`` of a day has
   ``detail.hearing_id``;
+* ``transcript.export`` (DIAAT-561, D8): a hearing's transcript was exported as a file (its object is the hearing;
+  ``detail``: ``format``, ``scope`` ``all`` or ``day``, ``days`` the job ids exported; never the reference or any text);
+  written when the body has been sent, ``failed`` with ``detail.reason`` when it was not, ``denied`` when it is not the
+  caller's hearing;
 * ``transcript.edit`` (a correction, a merge, a baseline), ``transcript.rename_speaker``, ``transcript.rollback`` and
   ``transcript.accept``: recorded when done (DIAAT-395; ``transcript.edit`` also when refused). ``detail`` has the kind of edit
   and a segment ID, never its text.
@@ -86,6 +90,7 @@ AuditAction = Literal[
     "transcript.rename_speaker",
     "transcript.rollback",
     "transcript.accept",
+    "transcript.export",
     "audio.export",
     "job.delete",
     "hearing.add_recording",

@@ -120,6 +120,20 @@ def fetch_pending_batch_jobs(session: Session) -> list[SpeechBatchJob]:
     return list(session.exec(stmt).all())
 
 
+def _touch_hearing_activity(session: Session, hearing_id: UUID | None) -> None:
+    """A day finished or failed: the hearing was active just now (``hearings.touch_activity``, 30 s guard).
+    Not committed here: the caller's commit carries it. A job from before hearings has no ``hearing_id``."""
+    if hearing_id is None:
+        return
+    from transcribe_api.domain.hearings import touch_activity  # hearings imports this module
+
+    touch_activity(session, hearing_id)
+
+
+def _hearing_id_of(session: Session, job_id: UUID) -> UUID | None:
+    return session.exec(select(SpeechBatchJob.hearing_id).where(SpeechBatchJob.id == job_id)).first()
+
+
 def update_job_batch_status(
     session: Session,
     job_id: UUID,
@@ -169,6 +183,7 @@ def save_job_results(
             )
         job.updated_datetime = now
         session.add(job)
+        _touch_hearing_activity(session, job.hearing_id)
         session.commit()
 
 
@@ -185,6 +200,7 @@ def mark_job_error(
         job.error_message = error_message
         job.updated_datetime = datetime.now(UTC)
         session.add(job)
+        _touch_hearing_activity(session, job.hearing_id)
         session.commit()
 
 
@@ -575,6 +591,7 @@ def mark_preparation_failed(session: Session, job_id: UUID, message: str) -> boo
     job.idempotency_key = None
     job.updated_datetime = datetime.now(UTC)
     session.add(job)
+    _touch_hearing_activity(session, job.hearing_id)
     session.commit()
     return True
 
@@ -979,6 +996,8 @@ def complete_multipart_job(
         .where(SpeechBatchJob.id == job_id, col(SpeechBatchJob.status).in_(_IN_FLIGHT_JOB))
         .values(**values)
     )
+    if changed.rowcount == 1:
+        _touch_hearing_activity(session, _hearing_id_of(session, job_id))
     session.commit()
     return changed.rowcount == 1
 
@@ -996,6 +1015,8 @@ def fail_multipart_job(session: Session, job_id: UUID, error_message: str) -> bo
             updated_datetime=datetime.now(UTC),
         )
     )
+    if changed.rowcount == 1:
+        _touch_hearing_activity(session, _hearing_id_of(session, job_id))
     session.commit()
     return changed.rowcount == 1
 

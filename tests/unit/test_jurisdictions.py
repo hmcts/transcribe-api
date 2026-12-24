@@ -279,6 +279,8 @@ def test_current_gives_the_jurisdiction_the_user_acts_in_with_its_wording(engine
         "template": None,  # retired: always null, for pages from before
         "features": {"hearing_recordings": True},
         "wording": {"records.column_title": "Hearing"},
+        # DIAAT-564: the four settings, resolved (here from the old key: dual-read)
+        "settings": {"case_reference_name": "Hearing", "case_reference_example": "", "dictation_stop_guidance": ""},
     }
 
 

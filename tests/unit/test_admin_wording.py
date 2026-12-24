@@ -171,3 +171,27 @@ def test_a_judge_promoted_to_administrator_still_edits_no_wording_and_loses_the_
 
     assert cast.jsuper.delete(f"/api/admin/assignments/{created.json()['id']}", role=SUPER).status_code == 204
     assert cast.judge.sign_in(("ET", ADMIN)).json()["me"]["active"] is None
+
+
+def test_a_wording_save_keeps_a_new_setting_it_does_not_touch(world, cast):
+    """DIAAT-564 (D36): the new editor's wording save sends the old keys back unchanged, and the old
+    editor's sends only its own: neither loses the example, which has no old key."""
+    et = world.engine
+    with Session(et) as session:
+        row = session.exec(select(Jurisdiction).where(Jurisdiction.code == "ET")).one()
+        row.settings = {**row.settings, "case_reference": {"name": "Claim number", "example": "6000123/2026"}}
+        session.add(row)
+        session.commit()
+    version = cast.jsuper.get("/api/admin/jurisdictions/ET/wording", role=SUPER).json()["version"]
+
+    saved = cast.jsuper.put(
+        "/api/admin/jurisdictions/ET/wording",
+        role=SUPER,
+        json={
+            "wording": {"help.subtitle": "Employment Tribunals", "records.column_title": "Claim number"},
+            "version": version,
+        },
+    )
+
+    assert saved.status_code == 200
+    assert stored(et, "ET")["case_reference"] == {"name": "Claim number", "example": "6000123/2026"}

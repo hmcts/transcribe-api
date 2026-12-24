@@ -1,7 +1,8 @@
 """Users and role assignments, as the administration endpoints work on them (DIAAT-383).
 
 Who may assign what is decided here, in one place, from what the caller's BenchNotes token
-says they hold (the permissions of the role they act in only, domain/auth/authorisation.py): the rules of the contract's section 1.
+says they hold (the permissions of the role they act in only, or with ``union_roles`` on the union of the roles they hold in the
+jurisdiction they act in, domain/auth/authorisation.py): the rules of the contract's section 1.
 
 * **Judge, LegalTextManager** in a jurisdiction: whoever holds ``users.manage`` there: a
   JurisdictionAdministrator, in the jurisdiction it acts in (403 ``jurisdiction_not_in_scope`` for another).
@@ -15,7 +16,8 @@ says they hold (the permissions of the role they act in only, domain/auth/author
   a JurisdictionSuperAdministrator JurisdictionAdministrator anywhere, a SystemAdministrator
   JurisdictionSuperAdministrator. A Judge or LegalTextManager gives nobody a role (they raise an access
   request, which a JurisdictionAdministrator decides).
-* Nobody takes away the role they are acting in, and nobody deactivates themselves, or an account that holds
+* Nobody takes away a role they are acting in (with ``union_roles`` on, any of the roles they hold in the
+  jurisdiction they act in: ask another administrator), and nobody deactivates themselves, or an account that holds
   SystemAdministrator (``user.sysadmin``, DIAAT-407).
 
 A user holds any combination of roles in any number of jurisdictions. A JurisdictionAdministrator sees and
@@ -62,7 +64,7 @@ from transcribe_api.domain.auth.permissions import (
     ROLE_SYSTEM_ADMIN,
     STORED_ROLES,
     TESTER_ROLES,
-    assignable_roles,
+    assignable_roles_for,
 )
 from transcribe_api.domain.models_dictation import AuditLog, Jurisdiction, RoleAssignment, User
 
@@ -152,8 +154,10 @@ def check_may_change_assignment(
     me = getattr(actor, "id", None)
     is_self = target_user_id is not None and target_user_id == me
 
+    # The role you act in: with ``union_roles`` on, every role you hold in the jurisdiction you act in (BD-C: you
+    # cannot remove any of them; ask another administrator).
     ctx = auth_context.context_of(actor)
-    if is_self and not adding and ctx is not None and ctx.role == role and (
+    if is_self and not adding and ctx is not None and role in auth_context.acting_roles(actor) and (
         role in GLOBAL_ROLES or (ctx.jurisdiction or "").upper() == (jurisdiction_code or "")
     ):
         raise refuse(
@@ -240,8 +244,7 @@ def _by_system_permission(actor: object, role: str | None) -> bool:
     permissions: the actor is one and the role they act in (if any) could not have made it."""
     if role is None or not auth_context.sysadmin_of(actor):
         return False
-    ctx = auth_context.context_of(actor)
-    return role not in assignable_roles(ctx.role if ctx else None, sysadmin=False)
+    return role not in assignable_roles_for(auth_context.acting_roles(actor), sysadmin=False)
 
 
 def audit_role_change(
@@ -449,8 +452,7 @@ def set_tester(session: Session, actor: object, assignment_id: UUID, *, tester: 
 def _role_may_assign(actor: object, role: str) -> bool:
     """Whether the stored role the actor acts in may assign ``role`` (permissions.assignable_roles, without
     the SystemAdministrator's additions: they are for assigning, not for switching someone off)."""
-    ctx = auth_context.context_of(actor)
-    return role in assignable_roles(ctx.role if ctx else None, sysadmin=False)
+    return role in assignable_roles_for(auth_context.acting_roles(actor), sysadmin=False)
 
 
 def set_user_active(session: Session, actor: object, user_id: UUID, *, active: bool) -> bool:
@@ -558,8 +560,7 @@ def visible_roles(actor: object) -> list[str] | None:
     JurisdictionAdministrator, in its jurisdiction), else only those it may assign."""
     if has_permission(actor, "users.manage"):
         return None
-    ctx = auth_context.context_of(actor)
-    return assignable_roles(ctx.role if ctx else None, auth_context.sysadmin_of(actor))
+    return assignable_roles_for(auth_context.acting_roles(actor), auth_context.sysadmin_of(actor))
 
 
 def list_users(

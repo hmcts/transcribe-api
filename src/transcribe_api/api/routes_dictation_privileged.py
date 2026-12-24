@@ -24,14 +24,14 @@ from typing import TYPE_CHECKING, Annotated, Any, Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
-from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse
-from pydantic import BaseModel, StringConstraints, ValidationError
+from pydantic import BaseModel, StringConstraints, model_serializer
 from pydantic import Field as PydanticField
 from sqlmodel import Session, select
 from starlette.background import BackgroundTask
 
 from transcribe_api import jurisdiction_templates, jurisdictions_admin, legal_text_history, setting_history
+from transcribe_api.api.request_body import body_openapi, read_json_body
 from transcribe_api.api.routes_jurisdictions import (
     AvailableTemplate,
     JurisdictionWording,
@@ -45,6 +45,7 @@ from transcribe_api.documents.content_loader import (
 )
 from transcribe_api.documents.content_loader import get_document_content as load_document_content
 from transcribe_api.documents.uploaded_templates import MAX_TEMPLATE_BYTES, TemplateField
+from transcribe_api.domain import feature_flags
 from transcribe_api.domain.audit import record_audit
 from transcribe_api.domain.auth import context as auth_context
 from transcribe_api.domain.auth.authorisation import (
@@ -57,12 +58,14 @@ from transcribe_api.domain.auth.dependencies_dictation import (
     get_active_jurisdiction,
     require_permission,
 )
-from transcribe_api.domain.auth.permissions import TESTER_ROLES, assignable_roles
+from transcribe_api.domain.auth.permissions import TESTER_ROLES, assignable_roles_for, primary_role
 from transcribe_api.domain.jurisdictions import (
+    NEW_SETTING_KEYS,
     STAGE_DRAFT,
     STAGE_LIVE,
     WORDING_KEYS,
     ActiveJurisdiction,
+    ResolvedSettings,
 )
 from transcribe_api.domain.models_dictation import (
     LIVE_DRAFT_MAX_AGE,
@@ -196,10 +199,10 @@ async def admin_me(
     as. Needs ``admin.access`` (LegalTextManager, JurisdictionAdministrator,
     JurisdictionSuperAdministrator in their context; SystemAdministrator for the system pages).
     ``role`` is the role of the caller's own context."""
-    ctx = auth_context.context_of(admin_user)
     return AdminUserResponse(
         email=admin_user.email,
-        role=ctx.role if ctx else None,
+        # One role to show: with ``union_roles`` on, the primary one of the roles that apply (Judge first).
+        role=primary_role(auth_context.acting_roles(admin_user)),
         user_id=str(admin_user.id),
     )
 
@@ -222,8 +225,7 @@ async def get_admin_roles(
     JurisdictionAdministrator; acting as SystemAdministrator JurisdictionSuperAdministrator. Never
     SystemAdministrator, which nobody can grant. ``tester_roles``: those of them that can be in a
     jurisdiction's test group."""
-    ctx = auth_context.context_of(admin_user)
-    roles = assignable_roles(ctx.role if ctx else None, auth_context.sysadmin_of(admin_user))
+    roles = assignable_roles_for(auth_context.acting_roles(admin_user), auth_context.sysadmin_of(admin_user))
     return RolesResponse(roles=roles, tester_roles=[role for role in roles if role in TESTER_ROLES])
 
 
@@ -557,6 +559,8 @@ class JurisdictionAdminRecord(BaseModel):
     sign_off: SignOffRecord | None = None
     enabled: bool
     settings: dict[str, Any]
+    # D36: the four settings as the screens read them (the new setting, else the old key).
+    resolved_settings: ResolvedSettings | None = None
     member_count: int
     # What stops it being switched on, in plain words; empty when it is ready.
     problems: list[str]
@@ -585,6 +589,7 @@ class WordingKeysResponse(BaseModel):
 
 JURISDICTION_NOT_READY = "jurisdiction_not_ready"
 TEMPLATE_NOT_READY = "template_not_ready"
+VERSION_IN_PROGRESS = "version_in_progress"
 SIGN_OFF_REQUIRED = "sign_off_required"
 TEMPLATE_VALUES_INVALID = "template_values_invalid"
 TEMPLATE_NOT_DRAFT = "template_not_draft"
@@ -601,6 +606,8 @@ def _admin_errors():
             status_code=400,
             detail={"code": TEMPLATE_NOT_READY, "message": str(exc), "problems": exc.problems},
         ) from None
+    except jurisdiction_templates.VersionInProgressError as exc:  # DIAAT-563: publish or discard it first
+        raise HTTPException(status_code=400, detail={"code": VERSION_IN_PROGRESS, "message": str(exc)}) from None
     except jurisdiction_templates.TemplateValuesError as exc:  # DIAAT-346: which value
         raise HTTPException(
             status_code=400,
@@ -738,6 +745,8 @@ def admin_put_jurisdiction(
             "template": settings.get("template"),
             "features": settings.get("features"),
             "wording_keys": sorted(settings.get("wording", {})),
+            # Which of the new settings are set, never their text.
+            "settings_set": sorted(key for key in NEW_SETTING_KEYS if settings.get(key)),
         },
     )
     return JurisdictionAdminRecord(**record)
@@ -819,6 +828,18 @@ class StartedFrom(BaseModel):
     copied_at: datetime
 
 
+class TemplateProblemItem(BaseModel):
+    """One thing that stops a template being saved, with where to fix it (DIAAT-563)."""
+
+    # The box it is about; None for the template as a whole (the dictated text).
+    tag: str | None
+    # The kind of setting that fixes it, so the editor can focus that control.
+    setting: Literal["field", "label", "options", "list", "question", "same_as", "rule", "dictated", "other"]
+    # Which paragraph of a written text box (from 1), for ``rule``; else None.
+    index: int | None = None
+    message: str
+
+
 class TemplateAdminRecord(BaseModel):
     id: str
     name: str
@@ -835,10 +856,27 @@ class TemplateAdminRecord(BaseModel):
     # What stops it being saved or enabled; empty when it is complete.
     problems: list[str]
     version: str
+    # DIAAT-563. When the template last changed (ISO 8601, UTC), for the list's Updated column.
+    updated_at: str | None = None
+    # ``problems`` and then what a save also checks of the jurisdiction's content lists,
+    # same words and order, each with the setting that fixes it. The editor's problem count.
+    problem_items: list[TemplateProblemItem] = PydanticField(default_factory=list)
+    # A starting field, as an upload proposes it, for each box with no field yet (after a
+    # new file), by box key. Empty when every box has one.
+    proposals: dict[str, dict[str, Any]] = PydanticField(default_factory=dict)
     # DIAAT-336: shared as a base for other jurisdictions, and the shared template it
     # was copied from, if it was.
     shared_as_base: bool = False
     started_from: StartedFrom | None = None
+    # DIAAT-563 (D32, SD-3). The number of its latest saved version, which the fields above are
+    # (the working copy while a version is in progress); ``live_version`` is the version judges get
+    # while a new one is being worked on, ``revision_stage`` the stage of that new version and
+    # ``live_stage`` the stage of the live version (``stage`` and ``sign_off`` always are). None
+    # when no version is in progress.
+    version_number: int | None = None
+    live_version: int | None = None
+    revision_stage: Literal["draft", "test"] | None = None
+    live_stage: Literal["draft", "test", "live"] | None = None
 
 
 class SharedTemplateRecord(BaseModel):
@@ -878,6 +916,10 @@ class TemplateWrite(BaseModel):
     enabled: bool = False
     # DIAAT-336: share it as a base, or stop; left out (the previous web release), kept.
     shared_as_base: bool | None = None
+    # DIAAT-563 (D32, ``template_versioning``): move the version of a Live template that is in progress
+    # to draft or test, or publish it (live, which needs ``sign_off``). Left out: not moved. The
+    # template's own ``stage`` cannot differ from what it has while a version is in progress.
+    revision_stage: Literal["draft", "test", "live"] | None = None
     version: str
 
     @property
@@ -890,49 +932,33 @@ class TemplateWrite(BaseModel):
 # A save's JSON comes as application/octet-stream too, like the uploads: Front Door's WAF
 # reads a JSON body and blocks the admin's free text when it looks like code ("select
 # the reason from", "--", <u>, {{Tag}}), and lets this one through (azure-platform-terraform).
-_SAVE_CONTENT_TYPES = (UPLOAD_CONTENT_TYPE, "application/json")
-
-
+# The body is read by the helper every such route shares (api/request_body.py).
 async def _template_write(request: Request) -> TemplateWrite:
     """The save's body: JSON, as application/octet-stream or (the previous web release)
     application/json. 415 for another Content-Type, 422 as for any invalid body."""
-    content_type = (request.headers.get("content-type") or "").split(";")[0].strip().lower()
-    if content_type not in _SAVE_CONTENT_TYPES:
-        raise HTTPException(status_code=415, detail=f"Send the template as {UPLOAD_CONTENT_TYPE}.")
-    try:
-        return TemplateWrite.model_validate_json(await request.body())
-    except ValidationError as exc:
-        # Without the input: raw bytes that are not UTF-8 cannot be put in the response.
-        raise RequestValidationError(
-            [{**e, "loc": ("body", *e["loc"])} for e in exc.errors(include_url=False, include_input=False)]
-        ) from None
-
-
-def _inlined_schema(model: type[BaseModel]) -> dict[str, Any]:
-    """``model``'s JSON schema with its nested models written out in place, for an
-    operation's own request body (its ``$defs`` would not resolve there)."""
-    schema = model.model_json_schema()
-    defs = schema.pop("$defs", {})
-
-    def inline(node: Any) -> Any:
-        if isinstance(node, dict):
-            if "$ref" in node:
-                return inline(defs[node["$ref"].rsplit("/", 1)[-1]])
-            return {key: inline(value) for key, value in node.items()}
-        if isinstance(node, list):
-            return [inline(value) for value in node]
-        return node
-
-    return inline(schema)
+    return await read_json_body(request, TemplateWrite, what="template")
 
 
 # The body _template_write reads, which FastAPI cannot see in a dependency on Request.
-_TEMPLATE_WRITE_BODY = {
-    "requestBody": {
-        "required": True,
-        "content": {content_type: {"schema": _inlined_schema(TemplateWrite)} for content_type in _SAVE_CONTENT_TYPES},
+_TEMPLATE_WRITE_BODY = body_openapi(TemplateWrite)
+
+
+def _versioning_enabled() -> bool:
+    """Whether a save of a Live template starts a version (D32): ``template_versioning``, which has
+    no effect without ``templates_redesign``. Read before the session takes its lock."""
+    return feature_flags.is_templates_redesign_enabled() and feature_flags.is_template_versioning_enabled()
+
+
+def _version_detail(record: dict[str, Any]) -> dict[str, Any]:
+    """The audit detail for a template with a version in progress (D40): the version judges keep, the
+    stage of the new one and its number; nothing for a template with none."""
+    if record["live_version"] is None:
+        return {}
+    return {
+        "live_version": record["live_version"],
+        "revision_stage": record["revision_stage"],
+        "version": record["version_number"],
     }
-}
 
 
 def _audit_template_change(action: str, admin_user: User, code: str, row_id: str, detail: dict[str, Any]) -> None:
@@ -974,10 +1000,57 @@ def admin_list_templates(
 ) -> list[TemplateAdminRecord]:
     """A jurisdiction's templates, each with its boxes, fields and what is missing."""
     assert_jurisdiction_in_scope(admin_user, code)
-    rows = _admin_session_run(
-        lambda s: [jurisdiction_templates.template_record(r) for r in jurisdiction_templates.templates_of(s, code)]
+
+    def listed(s: Session) -> list[dict]:
+        # The content lists and the latest version numbers once for every row.
+        return jurisdiction_templates.records_of(s, code, jurisdiction_templates.templates_of(s, code))
+
+    return [TemplateAdminRecord(**row) for row in _admin_session_run(listed)]
+
+
+class TemplateInspectBox(BaseModel):
+    key: str
+    label: str
+    kind: Literal["text", "dropdown", "date"]
+    count: int
+
+
+class TemplateInspectCounts(BaseModel):
+    text: int
+    dropdown: int
+    date: int
+
+
+class TemplateInspection(BaseModel):
+    """What is in a Word file, before any template is made from it (DIAAT-563, S-6.10)."""
+
+    file_name: str
+    size: int
+    # A name for the template that no template of the jurisdiction has.
+    name_suggestion: str
+    boxes: list[TemplateInspectBox]
+    # How many boxes of each kind.
+    counts: TemplateInspectCounts
+    # The field each box would start with, by box key, as an upload proposes it.
+    proposals: dict[str, dict[str, Any]]
+
+
+@router.post("/jurisdictions/{code}/templates/inspect", response_model=TemplateInspection)
+async def admin_inspect_template(
+    code: str,
+    request: Request,
+    admin_user: User = Depends(_TEMPLATE_ADMIN),
+) -> TemplateInspection:
+    """Say what is in a Word file without creating anything: its boxes, how many of each kind, a
+    suggested name and a field proposed for each box. Takes the file as an upload does and refuses
+    what an upload refuses: 413 over 2 MB, 400 for a name that is not .docx, a file that is not a
+    Word document, has macros, embedded objects or fetching fields, or has no boxes."""
+    assert_jurisdiction_in_scope(admin_user, code)
+    file_name, data = await _read_template_upload(request)
+    result = await asyncio.to_thread(
+        _admin_session_run, lambda session: jurisdiction_templates.inspect_upload(session, code, file_name, data)
     )
-    return [TemplateAdminRecord(**row) for row in rows]
+    return TemplateInspection(**result)
 
 
 @router.post("/jurisdictions/{code}/templates", response_model=TemplateAdminRecord)
@@ -994,15 +1067,31 @@ async def admin_upload_template(
     fields of the boxes it still has. A file BenchNotes cannot use is refused (400)."""
     assert_jurisdiction_in_scope(admin_user, code)
     file_name, data = await _read_template_upload(request)
+    # DIAAT-563: a new template may be named, and say its service, in headers (URL-encoded as the
+    # file's name is, so the WAF sees no admin-typed text in a header it would block).
+    name = urllib.parse.unquote(request.headers.get("x-template-name") or "")
+    service = urllib.parse.unquote(request.headers.get("x-template-service") or "")
+    versioning = _versioning_enabled()  # read before the session takes its lock
+    outcome = jurisdiction_templates.SaveOutcome()
 
     def upload(session: Session) -> dict:
         if replace is None:
-            row = jurisdiction_templates.add_template(session, code, file_name, data, saved_by=admin_user.id)
+            row = jurisdiction_templates.add_template(
+                session, code, file_name, data, saved_by=admin_user.id, name=name, service=service
+            )
         else:
             row = jurisdiction_templates.replace_file(
-                session, code, replace, file_name, data, version or "", saved_by=admin_user.id
+                session,
+                code,
+                replace,
+                file_name,
+                data,
+                version or "",
+                saved_by=admin_user.id,
+                versioning=versioning,
+                outcome=outcome,
             )
-        return jurisdiction_templates.template_record(row)
+        return jurisdiction_templates.record_of(session, code, row)
 
     record = await asyncio.to_thread(_admin_session_run, upload)
     if replace is None:
@@ -1019,6 +1108,9 @@ async def admin_upload_template(
             "boxes": len(record["boxes"]),
             "stage": record["stage"],
             "sign_off": record["sign_off"],
+            # With a version in progress the file is its working copy; judges keep the live version.
+            **_version_detail(record),
+            **({"version_started": True} if outcome.change == "version_started" else {}),
         },
     )
     return TemplateAdminRecord(**record)
@@ -1039,10 +1131,28 @@ def admin_update_template(
     """Save a template's name, fields and who can choose it (``stage``, DIAAT-347).
     Refused (400, ``template_not_ready``, with ``problems`` naming each box) unless
     every box has a complete field; (400, ``sign_off_required``) live without the
-    service lead's sign-off; 409 if it changed since ``version``."""
+    service lead's sign-off; 409 if it changed since ``version``.
+
+    With ``templates_redesign`` on, a save whose ``stage`` is ``draft`` is kept whatever its problems
+    (the record's ``problems`` and ``problem_items`` say what is left, and the audit record says how
+    many); a save for ``test`` or ``live`` is still refused with them, and saves nothing (DIAAT-563,
+    S-6.9). A save without ``stage`` follows ``enabled``: off is a draft.
+
+    With ``template_versioning`` (and ``templates_redesign``) on, a save of a Live template that keeps
+    ``stage`` live does not change what judges get: it starts a version in draft (``live_version``,
+    ``revision_stage`` and ``version_number`` in the answer). ``revision_stage`` moves that version to
+    draft or test, or publishes it (live: needs ``sign_off``, refused with the problems of the working
+    copy). Moving the template's own ``stage`` while a version is in progress is refused (400,
+    ``version_in_progress``); the same ``stage`` is accepted. Publishing is audited with the version
+    number and the one it replaced (DIAAT-563, D32, D40)."""
     assert_jurisdiction_in_scope(admin_user, code)
+    draft_with_problems = feature_flags.is_templates_redesign_enabled()  # read before the session takes its lock
+    versioning = _versioning_enabled()
+    outcome = jurisdiction_templates.SaveOutcome()
     record = _admin_session_run(
-        lambda s: jurisdiction_templates.template_record(
+        lambda s: jurisdiction_templates.record_of(
+            s,
+            code,
             jurisdiction_templates.update_template(
                 s,
                 code,
@@ -1055,21 +1165,26 @@ def admin_update_template(
                 sign_off=_sign_off(body.sign_off, admin_user),
                 shared_as_base=body.shared_as_base,
                 saved_by=admin_user.id,
-            )
+                draft_with_problems=draft_with_problems,
+                revision_stage=body.revision_stage,
+                versioning=versioning,
+                outcome=outcome,
+            ),
         )
     )
-    _audit_template_change(
-        "template.edit",
-        admin_user,
-        code,
-        record["id"],
-        {
-            "change": "fields",
-            "stage": record["stage"],
-            "sign_off": record["sign_off"],
-            "shared_as_base": record["shared_as_base"],
-        },
-    )
+    detail: dict[str, Any] = {
+        "change": outcome.change or "fields",
+        "stage": record["stage"],
+        "sign_off": record["sign_off"],
+        "shared_as_base": record["shared_as_base"],
+        **_version_detail(record),
+    }
+    if outcome.change == "version_published":
+        # The version the publish made, and the live one it replaced (``live_version`` is now none).
+        detail |= {"version": record["version_number"], "previous_live": outcome.previous_live}
+    if record["problem_items"]:  # only a Draft saved with problems (D40): how many were left
+        detail["problems"] = len(record["problem_items"])
+    _audit_template_change("template.edit", admin_user, code, record["id"], detail)
     return TemplateAdminRecord(**record)
 
 
@@ -1143,8 +1258,8 @@ def admin_add_template_from_base(
     change the copy."""
     assert_jurisdiction_in_scope(admin_user, code)
     record = _admin_session_run(
-        lambda s: jurisdiction_templates.template_record(
-            jurisdiction_templates.add_from_base(s, code, body.template_id, saved_by=admin_user.id)
+        lambda s: jurisdiction_templates.record_of(
+            s, code, jurisdiction_templates.add_from_base(s, code, body.template_id, saved_by=admin_user.id)
         )
     )
     _audit_template_change(
@@ -1212,17 +1327,84 @@ def admin_preview_template(
     )
 
 
+class PreviewRun(BaseModel):
+    text: str
+    bold: bool | None = None
+    italic: bool | None = None
+    underline: bool | None = None
+
+
+class PreviewBlock(BaseModel):
+    kind: Literal["heading", "paragraph", "list_item", "table_row"]
+    # A heading's or a list item's level (a heading from 1, a list item from 0).
+    level: int | None = None
+    text: str
+    # Only where some of the text is bold, italic or underlined.
+    runs: list[PreviewRun] | None = None
+    # A table row: the text of each cell, which ``text`` has side by side.
+    cells: list[str] | None = None
+    # The sample text where the judge's dictation goes, and whose section it is.
+    dictated: bool | None = None
+    tag: str | None = None
+
+
+class PreviewBlocks(BaseModel):
+    blocks: list[PreviewBlock]
+    # The tags of the dictation sections shown, in the order shown.
+    dictated_tags: list[str]
+    # True when the document was longer than the screen version carries and was cut at a block.
+    truncated: bool = False
+
+
+@router.post(
+    "/jurisdictions/{code}/templates/{template_id}/preview-blocks",
+    response_model=PreviewBlocks,
+    response_model_exclude_none=True,
+)
+def admin_preview_template_blocks(
+    code: str,
+    template_id: UUID,
+    body: TemplatePreviewRequest,
+    response: Response,
+    admin_user: User = Depends(_TEMPLATE_ADMIN),
+) -> PreviewBlocks:
+    """DIAAT-563 (D10): the document the preview shows on screen. The template is filled
+    exactly as ``.../preview`` fills it, with the same body and the same refusals
+    (``template_not_ready``, ``template_values_invalid``, 409 if it changed since
+    ``version``), and the filled .docx is read back as blocks in document order: headings,
+    paragraphs, list items and table rows, with bold, italic and underline. Headers,
+    footers and images are left out. The .docx from ``.../preview`` stays the document a
+    judge would get; this is an approximation of it, cut at 200 KB of text (``truncated``).
+    Nothing is created."""
+    assert_jurisdiction_in_scope(admin_user, code)
+    row, jurisdiction = _admin_session_run(
+        lambda s: jurisdiction_templates.preview_source(s, code, template_id, body.version)
+    )
+    directory = Path(tempfile.mkdtemp(prefix="template-preview-"))
+    try:
+        with _admin_errors():
+            blocks = jurisdiction_templates.preview_blocks(
+                row, jurisdiction, body.values, directory, judge_name=judge_display_name(admin_user)
+            )
+    finally:
+        shutil.rmtree(directory, ignore_errors=True)
+    response.headers["Cache-Control"] = "no-store"
+    return PreviewBlocks(**blocks)
+
+
 @router.delete("/jurisdictions/{code}/templates/{template_id}", status_code=204)
 def admin_delete_template(
     code: str,
     template_id: UUID,
     admin_user: User = Depends(_TEMPLATE_ADMIN),
 ) -> None:
-    """Delete a template. Documents already made from it are kept. Only a draft: one that is
-    live or in test is refused (409 ``template_not_draft``, DIAAT-528)."""
+    """Delete a template. Documents already made from it are kept, and so are its history and file. Only a draft:
+    one that is live or in test is refused (409 ``template_not_draft``, DIAAT-528), and so is one with a version in
+    progress (400 ``version_in_progress``, DIAAT-563). The audit record says the stage and version it was deleted at."""
     assert_jurisdiction_in_scope(admin_user, code)
-    _admin_session_run(lambda s: jurisdiction_templates.delete_template(s, code, template_id))
-    _audit_template_change("template.delete", admin_user, code, str(template_id), {})
+    deleted = _admin_session_run(lambda s: jurisdiction_templates.delete_template(s, code, template_id))
+    detail = {"stage": deleted.stage, "version": deleted.version}
+    _audit_template_change("template.delete", admin_user, code, str(template_id), detail)
 
 
 # ---------------------------------------------------------------------------
@@ -1244,6 +1426,18 @@ class HistoryChange(BaseModel):
     setting: str
     before: Any
     after: Any
+    # The new settings (D36) in words: their name, and "Name: was “x”, now “y”". None for the rest.
+    label: str | None = None
+    summary: str | None = None
+
+    @model_serializer(mode="wrap")
+    def _omit_absent_words(self, handler: Any) -> dict[str, Any]:
+        """Left out when there are none, so a change to any other setting reads as it always did."""
+        data = handler(self)
+        for key in ("label", "summary"):
+            if data.get(key) is None:
+                data.pop(key, None)
+        return data
 
 
 class HistoryVersion(BaseModel):
@@ -1352,13 +1546,30 @@ def admin_restore_template(
 ) -> TemplateAdminRecord:
     """Go back to version ``number``: its name, file and fields saved again; who can choose
     it stays as it is, so judges get the earlier version from then on. Refused (400,
-    ``template_not_ready``) when that would leave a template past draft with a box unlinked."""
+    ``template_not_ready``) when that would leave a template past draft with a box unlinked.
+
+    With ``template_versioning`` (and ``templates_redesign``) on, Go back on a Live template does not
+    reach judges: it starts a version in draft with that content (``live_version``, ``revision_stage`` and
+    ``version_number`` in the answer), which may carry problems as a Draft does. With a version already in
+    progress it replaces that version's working copy and puts it back to draft, whatever the flags say.
+    It is audited as a version change (DIAAT-563, D32, D40)."""
     assert_jurisdiction_in_scope(admin_user, code)
+    versioning = _versioning_enabled()  # read before the session takes its lock
+    outcome = jurisdiction_templates.SaveOutcome()
     record = _admin_session_run(
-        lambda s: jurisdiction_templates.template_record(
+        lambda s: jurisdiction_templates.record_of(
+            s,
+            code,
             jurisdiction_templates.restore_template(
-                s, code, template_id, number, expected_version=body.version, saved_by=admin_user.id
-            )
+                s,
+                code,
+                template_id,
+                number,
+                expected_version=body.version,
+                saved_by=admin_user.id,
+                versioning=versioning,
+                outcome=outcome,
+            ),
         )
     )
     _audit_template_change(
@@ -1366,6 +1577,53 @@ def admin_restore_template(
         admin_user,
         code,
         record["id"],
-        {"change": "restored", "restored_from": number, "stage": record["stage"], "sign_off": record["sign_off"]},
+        {
+            "change": outcome.change or "restored",
+            "restored_from": number,
+            "stage": record["stage"],
+            "sign_off": record["sign_off"],
+            **_version_detail(record),
+        },
+    )
+    return TemplateAdminRecord(**record)
+
+
+@router.post("/jurisdictions/{code}/templates/{template_id}/revision/discard", response_model=TemplateAdminRecord)
+def admin_discard_template_revision(
+    code: str,
+    template_id: UUID,
+    body: RestoreRequest,
+    admin_user: User = Depends(_TEMPLATE_ADMIN),
+) -> TemplateAdminRecord:
+    """Discard the version in progress (DIAAT-563, D32, ``templates.manage``): the live version's name,
+    service, file and fields are put back as the working copy, as a new numbered version, and
+    ``live_version`` and ``revision_stage`` are cleared. What judges get, the template's stage, sign-off and
+    sharing do not change. 409 ``edit_conflict`` if nothing is in progress, or if it changed since
+    ``version``; 404 for an unknown template. Audited as ``version_discarded`` with the version it made and
+    the live one it went back to. Works whatever ``template_versioning`` says, so a version can be discarded
+    before the flag is switched off."""
+    assert_jurisdiction_in_scope(admin_user, code)
+    live_number = 0
+
+    def discard(s: Session) -> dict:
+        nonlocal live_number
+        row, live_number = jurisdiction_templates.discard_revision(
+            s, code, template_id, expected_version=body.version, saved_by=admin_user.id
+        )
+        return jurisdiction_templates.record_of(s, code, row)
+
+    record = _admin_session_run(discard)
+    _audit_template_change(
+        "template.edit",
+        admin_user,
+        code,
+        record["id"],
+        {
+            "change": "version_discarded",
+            "version": record["version_number"],
+            "live": live_number,
+            "stage": record["stage"],
+            "sign_off": record["sign_off"],
+        },
     )
     return TemplateAdminRecord(**record)

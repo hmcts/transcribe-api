@@ -16,12 +16,13 @@ History starts with each jurisdiction's and template's first save after DIAAT-34
 from __future__ import annotations
 
 from datetime import UTC, datetime
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from uuid import UUID
 
 from sqlalchemy.dialects import postgresql, sqlite
 from sqlmodel import Session, func, select
 
+from transcribe_api.documents.uploaded_templates import Box, TemplateField, field_problems, modernise
 from transcribe_api.domain.models_dictation import (
     Jurisdiction,
     JurisdictionTemplate,
@@ -29,6 +30,9 @@ from transcribe_api.domain.models_dictation import (
     TemplateFile,
     User,
 )
+
+if TYPE_CHECKING:
+    from transcribe_api.jurisdiction_templates import TemplateVersion
 
 KIND_JURISDICTION = "jurisdiction"
 KIND_TEMPLATE = "template"
@@ -50,16 +54,28 @@ def _jurisdiction_id(row: Jurisdiction | JurisdictionTemplate) -> UUID:
 
 def snapshot_of(row: Jurisdiction | JurisdictionTemplate) -> dict[str, Any]:
     """What a version keeps: everything an admin sets. A template's file by its SHA-256
-    (template_file)."""
+    (template_file).
+
+    A template with a version in progress (``live_version`` set, DIAAT-563, D32) keeps the working
+    copy, as the row's own columns are it: its ``stage`` is the version's own (``revision_stage``,
+    not the live version's, which the row's ``stage`` is), so a Draft or Test version is never
+    taken for a Live one, and ``revision_stage`` and ``live_version`` are written, only when set,
+    so every other snapshot is as it always was."""
     common = {"name": row.name, "service": row.service, "stage": row.stage, "signed_off_by": row.signed_off_by}
     if isinstance(row, JurisdictionTemplate):
-        return {
+        snapshot = {
             **common,
             "file_name": row.file_name,
             "sha256": row.sha256,
             "boxes": row.boxes,
             "fields": row.fields,
         }
+        if row.live_version is not None:
+            snapshot["stage"] = row.revision_stage or row.stage
+            snapshot["live_version"] = row.live_version
+            if row.revision_stage is not None:
+                snapshot["revision_stage"] = row.revision_stage
+        return snapshot
     return {**common, "display_name": row.display_name, "enabled": row.enabled, "settings": row.settings or {}}
 
 
@@ -70,6 +86,12 @@ def _latest(session: Session, kind: str, object_id: UUID) -> SettingVersion | No
         .order_by(SettingVersion.number.desc())  # type: ignore[attr-defined]
         .limit(1)
     ).first()
+
+
+def latest_number(session: Session, row: Jurisdiction | JurisdictionTemplate) -> int | None:
+    """The number of the row's latest saved version, or None when it has none."""
+    latest = _latest(session, kind_of(row), row.id)
+    return latest.number if latest is not None else None
 
 
 def _add(
@@ -176,12 +198,34 @@ def _flat(kind: str, snapshot: dict[str, Any]) -> dict[str, Any]:
     return flat
 
 
+# The new settings (D36), in words. The old wording keys keep the phrases the admin area has
+# for them (the web names them from GET /admin/jurisdictions/wording-keys).
+SETTING_WORDS = {
+    "settings.case_reference.name": "Case reference name",
+    "settings.case_reference.example": "Example case reference",
+    "settings.dictation_stop_guidance": "What to do if dictation stops",
+}
+
+
+def _quoted(value: Any) -> str:
+    return "none" if value in (None, "") else f"\u201c{value}\u201d"
+
+
+def _in_words(setting: str, before: Any, after: Any) -> dict[str, str]:
+    """``label`` and ``summary`` for a new setting ("Case reference name: was “Title”, now
+    “Appeal number”"); nothing for any other."""
+    label = SETTING_WORDS.get(setting)
+    if label is None:
+        return {}
+    return {"label": label, "summary": f"{label}: was {_quoted(before)}, now {_quoted(after)}"}
+
+
 def changes(kind: str, before: dict[str, Any] | None, after: dict[str, Any]) -> list[dict[str, Any]]:
     """What a version changed from the one before: each setting with what it was and
     what it became. None for the first version: nothing is known from before it."""
     old, new = _flat(kind, before or {}), _flat(kind, after)
     return [
-        {"setting": key, "before": old.get(key), "after": new.get(key)}
+        {"setting": key, "before": old.get(key), "after": new.get(key), **_in_words(key, old.get(key), new.get(key))}
         for key in [*new, *(k for k in old if k not in new)]
         if old.get(key) != new.get(key)
     ]
@@ -217,3 +261,51 @@ def history(session: Session, row: Jurisdiction | JurisdictionTemplate) -> list[
         )
         previous = v
     return out[::-1]
+
+
+def snapshot_template_version(
+    session: Session, row: JurisdictionTemplate, number: int, *, with_file: bool = True
+) -> TemplateVersion | None:
+    """Version ``number`` of the template as a judge's form and document are made from it
+    (``TemplateVersion``), read from the history: how a Live template's live version is served
+    while a new one is being worked on (DIAAT-563, D32), and a version a draft started with
+    (jurisdiction_templates.template_version). None when it cannot be used: there is no such
+    version, its fields cannot be read, a box has no complete field, or its file is not kept
+    (a version is never deleted, so only the last is possible for a damaged history). The file
+    is read with it unless ``with_file`` is false (a list of templates does not need it)."""
+    found = version_of(session, KIND_TEMPLATE, row.id, number)
+    if found is None:
+        return None
+    return version_from_snapshot(session, row.id, found.snapshot, with_file=with_file)
+
+
+def version_from_snapshot(
+    session: Session,
+    template_id: UUID,
+    snapshot: dict[str, Any],
+    *,
+    revision: str | None = None,
+    with_file: bool = True,
+) -> TemplateVersion | None:
+    """``snapshot_template_version`` for a snapshot already read. ``revision`` is the one the
+    caller matched it by, else it is worked out from the snapshot's file and fields."""
+    from transcribe_api.jurisdiction_templates import TemplateVersion, revision_of
+
+    try:
+        fields = modernise([TemplateField.model_validate(f) for f in snapshot["fields"]])
+    except ValueError:
+        return None
+    if field_problems([Box.from_record(b) for b in snapshot["boxes"]], fields):
+        return None
+    content = file_of(session, snapshot["sha256"]) if with_file else None
+    if with_file and content is None:
+        return None
+    return TemplateVersion(
+        id=template_id,
+        name=snapshot["name"],
+        service=snapshot.get("service"),
+        sha256=snapshot["sha256"],
+        fields=fields,
+        revision=revision or revision_of(snapshot["sha256"], snapshot["fields"]),
+        content=content,
+    )

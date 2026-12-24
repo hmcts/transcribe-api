@@ -260,9 +260,12 @@ def test_missing_screen_wording_blocks_switching_on_and_says_what_is_missing(jur
     assert detail["code"] == "jurisdiction_not_ready"
     assert detail["problems"] == [
         (
-            "Add the screen wording for: Subtitle of the help page; Title column of the documents list; "
+            "Add the screen wording for: Subtitle of the help page; "
             "Type column of the documents list, and its filter; What dictation is saved to, e.g. 'case record'."
-        )
+        ),
+        # DIAAT-564: the case reference name is required as well; it covers the old key (records.column_title),
+        # so that key is not named in the wording line too.
+        "Add what a case reference is called.",
     ]
     assert detail["message"].startswith("ET is not ready to be switched on.")
     # Nothing was saved: still a draft, without the wording sent.
@@ -295,7 +298,8 @@ def test_a_jurisdiction_cannot_be_created_switched_on(as_admin):
 
 def test_the_list_says_what_stops_each_draft_being_switched_on(jurisdiction_db, as_admin):
     as_admin.put("/api/admin/jurisdictions/ET", json={"name": "Employment Tribunals", "settings": {}})
-    assert len(_et(as_admin)["problems"]) == 2
+    # The screen wording, what a case reference is called (DIAAT-564), and an administrator.
+    assert len(_et(as_admin)["problems"]) == 3
 
     as_admin.put("/api/admin/jurisdictions/ET", json=ET)
     _members(jurisdiction_db, ("lead@example.test", "admin", False))
