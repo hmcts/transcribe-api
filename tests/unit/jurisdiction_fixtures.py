@@ -42,7 +42,15 @@ from transcribe_api.domain.models_dictation import (
     UploadJurisdiction,
     User,
 )
-from transcribe_api.domain.models_recording import Caller, SpeechBatchJob, TranscriptionJobPart
+from transcribe_api.domain.models_recording import (
+    Caller,
+    Hearing,
+    HearingDecision,
+    HearingDecisionVersion,
+    HearingWorkspace,
+    SpeechBatchJob,
+    TranscriptionJobPart,
+)
 
 IAC_JURISDICTION_ID = UUID("6a1c0f3e-3b7d-4c2a-9e51-1ac000000001")
 
@@ -69,6 +77,10 @@ JURISDICTION_TABLES = [
     SpeechBatchJob.__table__,
     TranscriptionJobPart.__table__,  # DIAAT-435: read for every job's progress
     LiveTranscriptDraft.__table__,  # DIAAT-415: a draft keeps its template version's framework
+    Hearing.__table__,  # DIAAT-554: a hearing's workspace is a draft that never expires
+    HearingWorkspace.__table__,
+    HearingDecision.__table__,  # DIAAT-562: a hearing's stored decision (deleting a hearing reads it)
+    HearingDecisionVersion.__table__,
 ]
 
 

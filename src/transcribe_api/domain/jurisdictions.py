@@ -19,10 +19,11 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
+from typing import Annotated, Any
 from uuid import UUID
 
 from fastapi import Depends, HTTPException
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator, model_validator
 from sqlmodel import Session, select
 
 from transcribe_api.domain.assignments import claim_pending_assignments
@@ -103,6 +104,22 @@ RECORDINGS_WORDING_KEY = "nav.recordings"
 
 _MAX_WORDING_LENGTH = 500
 
+# DIAAT-547 (D36): four settings are to replace the 16 screen-wording keys. This release adds
+# two of them, beside the wording and never instead of it (the old keys stay stored and valid
+# for the whole dual-read period, so the previous release's pods keep working through a rolling
+# deploy; they go in manageother-23):
+#   settings.case_reference = {name, example}   was records.column_title (name only)
+#   settings.dictation_stop_guidance            was alerts.speech_lost_guidance
+# Reserved, with no storage, no API and no UI until D11 and D12 are unblocked:
+#   settings.show_party_names (hidden party names, D12) and settings.welsh (D11).
+MAX_CASE_REFERENCE_LENGTH = 40
+MAX_DICTATION_GUIDANCE_LENGTH = _MAX_WORDING_LENGTH
+CASE_REFERENCE_WORDING_KEY = "records.column_title"
+DICTATION_GUIDANCE_WORDING_KEY = "alerts.speech_lost_guidance"
+
+_CaseReferenceText = Annotated[str, StringConstraints(strip_whitespace=True, max_length=MAX_CASE_REFERENCE_LENGTH)]
+_GuidanceText = Annotated[str, StringConstraints(strip_whitespace=True, max_length=MAX_DICTATION_GUIDANCE_LENGTH)]
+
 
 class JurisdictionFeatures(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -112,13 +129,28 @@ class JurisdictionFeatures(BaseModel):
     hearing_recordings: bool = False
 
 
+class CaseReference(BaseModel):
+    """What a case reference is called in this jurisdiction ("Appeal number", "Claim number")
+    and, optionally, an example of one."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: _CaseReferenceText = ""
+    example: _CaseReferenceText = ""
+
+
 class JurisdictionSettings(BaseModel):
-    """``jurisdiction.settings``: validated before it is written, read leniently."""
+    """``jurisdiction.settings``: validated before it is written, read leniently.
+
+    ``case_reference`` and ``dictation_stop_guidance`` are the first of the four settings that
+    replace the screen wording (see above); blank means not set, and is not stored."""
 
     model_config = ConfigDict(extra="forbid")
 
     wording: dict[str, str] = Field(default_factory=dict)
     features: JurisdictionFeatures = Field(default_factory=JurisdictionFeatures)
+    case_reference: CaseReference = Field(default_factory=CaseReference)
+    dictation_stop_guidance: _GuidanceText = ""
 
     @model_validator(mode="before")
     @classmethod
@@ -154,15 +186,165 @@ def parse_settings(raw: dict | None, code: str = "") -> JurisdictionSettings:
     kept = {key: value for key, value in wording.items() if key in WORDING_KEYS and isinstance(value, str)}
     features = raw.get("features") if isinstance(raw.get("features"), dict) else {}
     hearing_recordings = features.get("hearing_recordings", False)
+    stored_reference = raw.get("case_reference")
+    reference = stored_reference if isinstance(stored_reference, dict) else {}
+    name, example = reference.get("name", ""), reference.get("example", "")
+    guidance = raw.get("dictation_stop_guidance", "")
+    new_values_ok = stored_reference is None or (
+        isinstance(stored_reference, dict) and all(isinstance(value, str) for value in (name, example))
+    )
+    new_values_ok = new_values_ok and isinstance(guidance, str)
     if (
-        len(kept) != len(wording) or not isinstance(hearing_recordings, bool)
+        len(kept) != len(wording) or not isinstance(hearing_recordings, bool) or not new_values_ok
     ) and code not in _warned_about:  # once per jurisdiction: this runs on every request
         _warned_about.add(code)
         logger.warning("Jurisdiction %s settings have values this release does not know; ignored", code)
     return JurisdictionSettings.model_construct(
         wording=kept,
         features=JurisdictionFeatures(hearing_recordings=hearing_recordings is True),
+        case_reference=CaseReference.model_construct(
+            name=name.strip() if isinstance(name, str) else "",
+            example=example.strip() if isinstance(example, str) else "",
+        ),
+        dictation_stop_guidance=guidance.strip() if isinstance(guidance, str) else "",
     )
+
+
+class ResolvedSettings(BaseModel):
+    """The four settings as the screens use them (``GET /jurisdictions/current``): each is
+    the new setting if it is set, else what the old wording key says, else blank (the web
+    app has the neutral default)."""
+
+    case_reference_name: str = ""
+    case_reference_example: str = ""
+    dictation_stop_guidance: str = ""
+
+
+def resolved_settings(settings: JurisdictionSettings) -> ResolvedSettings:
+    """Dual-read (D36): the new setting when it is not blank, else the old wording key it
+    replaces, else blank. The example has no old key."""
+    return ResolvedSettings(
+        case_reference_name=settings.case_reference.name.strip()
+        or settings.wording.get(CASE_REFERENCE_WORDING_KEY, "").strip(),
+        case_reference_example=settings.case_reference.example.strip(),
+        dictation_stop_guidance=settings.dictation_stop_guidance.strip()
+        or settings.wording.get(DICTATION_GUIDANCE_WORDING_KEY, "").strip(),
+    )
+
+
+def _mirror_one(stored_new: str, new: str, stored_old: str, old: str, new_max: int) -> tuple[str, str]:
+    """One (new, old) pair against the stored row. Only the old changed: the new copies it
+    (blank clears it; a value too long to be a new setting clears it too, so the old key,
+    which is then the one that is set, is what is read). Only the new changed: the old
+    copies it. Both changed: the new wins. Neither: as they are."""
+    new, old = new.strip(), old.strip()
+    if new != stored_new.strip():
+        return new, new
+    if old != stored_old.strip():
+        return (old if len(old) <= new_max else ""), old
+    return new, old
+
+
+def _with_wording(wording: dict[str, str], key: str, text: str) -> dict[str, str]:
+    kept = {k: v for k, v in wording.items() if k != key}
+    if text:
+        kept[key] = text
+    return kept
+
+
+def mirror_pairs(stored: JurisdictionSettings, incoming: JurisdictionSettings) -> JurisdictionSettings:
+    """Mirror-write (D36): on a save, keep each (new setting, old wording key) pair in step,
+    so the old and the new editors can both exist while ``redesign_manage`` is on in one
+    environment and off in another. ``stored`` is the row as it is; ``incoming`` what is to
+    be saved. Removed in manageother-23, with the old keys."""
+    name, name_old = _mirror_one(
+        stored.case_reference.name,
+        incoming.case_reference.name,
+        stored.wording.get(CASE_REFERENCE_WORDING_KEY, ""),
+        incoming.wording.get(CASE_REFERENCE_WORDING_KEY, ""),
+        MAX_CASE_REFERENCE_LENGTH,
+    )
+    guidance, guidance_old = _mirror_one(
+        stored.dictation_stop_guidance,
+        incoming.dictation_stop_guidance,
+        stored.wording.get(DICTATION_GUIDANCE_WORDING_KEY, ""),
+        incoming.wording.get(DICTATION_GUIDANCE_WORDING_KEY, ""),
+        MAX_DICTATION_GUIDANCE_LENGTH,
+    )
+    wording = _with_wording(incoming.wording, CASE_REFERENCE_WORDING_KEY, name_old)
+    wording = _with_wording(wording, DICTATION_GUIDANCE_WORDING_KEY, guidance_old)
+    return JurisdictionSettings.model_construct(
+        wording=wording,
+        features=incoming.features,
+        case_reference=CaseReference.model_construct(name=name, example=incoming.case_reference.example.strip()),
+        dictation_stop_guidance=guidance,
+    )
+
+
+def keep_unsent(
+    raw: dict[str, Any], validated: JurisdictionSettings, stored: JurisdictionSettings
+) -> JurisdictionSettings:
+    """A save from the previous release's page sends only ``wording`` and ``features``: a new
+    setting it does not send keeps its stored value, and only one sent blank clears it.
+    ``raw`` is the body as sent, ``validated`` that body checked."""
+    sent = raw.get("case_reference")
+    sent = sent if isinstance(sent, dict) else {}
+    return JurisdictionSettings.model_construct(
+        wording=validated.wording,
+        features=validated.features,
+        case_reference=CaseReference.model_construct(
+            name=validated.case_reference.name if "name" in sent else stored.case_reference.name,
+            example=validated.case_reference.example if "example" in sent else stored.case_reference.example,
+        ),
+        dictation_stop_guidance=(
+            validated.dictation_stop_guidance if "dictation_stop_guidance" in raw else stored.dictation_stop_guidance
+        ),
+    )
+
+
+def reconcile_pairs(settings: JurisdictionSettings) -> JurisdictionSettings:
+    """Settings put back from an earlier version (a restore), which may predate the new
+    keys: a new setting that is set wins over its old key (so a snapshot cannot disagree
+    with itself); one that is blank leaves the old key as the source until it is set."""
+    wording = settings.wording
+    if settings.case_reference.name.strip():
+        wording = _with_wording(wording, CASE_REFERENCE_WORDING_KEY, settings.case_reference.name.strip())
+    if settings.dictation_stop_guidance.strip():
+        wording = _with_wording(wording, DICTATION_GUIDANCE_WORDING_KEY, settings.dictation_stop_guidance.strip())
+    return JurisdictionSettings.model_construct(
+        wording=wording,
+        features=settings.features,
+        case_reference=settings.case_reference,
+        dictation_stop_guidance=settings.dictation_stop_guidance,
+    )
+
+
+def new_settings_record(settings: JurisdictionSettings) -> dict[str, Any]:
+    """The new settings as stored: only those that are set (blank is not kept, so a row
+    that never had them reads the same as one that cleared them)."""
+    record: dict[str, Any] = {}
+    reference = {
+        key: value.strip()
+        for key, value in (("name", settings.case_reference.name), ("example", settings.case_reference.example))
+        if value.strip()
+    }
+    if reference:
+        record["case_reference"] = reference
+    if settings.dictation_stop_guidance.strip():
+        record["dictation_stop_guidance"] = settings.dictation_stop_guidance.strip()
+    return record
+
+
+NEW_SETTING_KEYS = ("case_reference", "dictation_stop_guidance")
+
+
+def stored_settings(settings: JurisdictionSettings) -> dict[str, Any]:
+    """``settings`` as written to ``jurisdiction.settings``."""
+    return {
+        "wording": settings.wording,
+        "features": settings.features.model_dump(mode="json"),
+        **new_settings_record(settings),
+    }
 
 
 def missing_wording(settings: JurisdictionSettings) -> list[str]:
@@ -177,9 +359,15 @@ def readiness_problems(settings: JurisdictionSettings, *, admin_count: int) -> l
     """What stops a jurisdiction being switched on for its test group or everyone
     (DIAAT-345), in plain words; empty when it is ready."""
     problems = []
-    missing = missing_wording(settings)
+    # The case reference name is one requirement, met by the new setting or the old key it replaces
+    # (checked below), so the old key is not also named here: one gap, one message.
+    missing = [key for key in missing_wording(settings) if key != CASE_REFERENCE_WORDING_KEY]
     if missing:
         problems.append(f"Add the screen wording for: {'; '.join(WORDING_KEYS[key] for key in missing)}.")
+    # D36, phased: the case reference name (the new setting, else the old key it replaces)
+    # is required as well; manageother-23 drops the other required wording keys.
+    if not resolved_settings(settings).case_reference_name:
+        problems.append("Add what a case reference is called.")
     if admin_count == 0:
         problems.append("Assign at least one jurisdiction admin.")
     return problems

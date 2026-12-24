@@ -241,3 +241,15 @@ def test_the_read_is_bounded_by_database_side_timeouts(monkeypatch, writes, even
 
     assert session.executed == ["SET LOCAL lock_timeout = '5s'", "SET LOCAL statement_timeout = '5s'"]
     assert writes == []
+
+
+def test_the_four_settings_added_to_a_live_row_are_not_drift():
+    """DIAAT-564 (D36): ``case_reference`` and ``dictation_stop_guidance`` sit beside the wording, and the
+    old keys they mirror are still compared as before, so setting them is not a difference by itself."""
+    live = _shipped() | {"case_reference": {"name": "Hearing", "example": "PA/1"}, "dictation_stop_guidance": "Restart"}
+    assert not drift_check.compare_settings(live, drift_check.SHIPPED_IAC_SETTINGS)
+    # ...while changing a mirrored old key is still reported by its key name
+    live["wording"]["records.column_title"] = WORDING
+    assert drift_check.compare_settings(live, drift_check.SHIPPED_IAC_SETTINGS).wording_edited == [
+        "records.column_title"
+    ]

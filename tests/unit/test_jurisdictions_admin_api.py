@@ -348,3 +348,51 @@ def test_a_jurisdiction_administrator_cannot_see_or_go_back_in_a_jurisdictions_h
     with Session(jurisdiction_db) as session:
         row = session.exec(select(Jurisdiction).where(Jurisdiction.code == "IAC")).one()
         assert row.settings["wording"] == {"help.subtitle": "Second"}
+
+
+def test_the_list_gives_the_resolved_settings_and_a_page_from_before_keeps_the_new_ones(as_admin):
+    """DIAAT-564 (D36): the previous release's page sends only wording and features."""
+    _put(as_admin, "IAC", settings={"case_reference": {"name": "Appeal number", "example": "PA/1"}})
+    before = next(j for j in as_admin.get("/api/admin/jurisdictions").json() if j["code"] == "IAC")
+    assert before["resolved_settings"] == {
+        "case_reference_name": "Appeal number",
+        "case_reference_example": "PA/1",
+        "dictation_stop_guidance": "",
+    }
+
+    # The page loaded the row, so its wording has the old key the save mirrored; it sends it back.
+    saved = _put(
+        as_admin,
+        "IAC",
+        settings={
+            "wording": {"help.subtitle": "Asylum appeals", "records.column_title": "Appeal number"},
+            "features": {},
+        },
+    )
+
+    assert saved["settings"]["case_reference"] == {"name": "Appeal number", "example": "PA/1"}
+    assert saved["settings"]["wording"] == {"help.subtitle": "Asylum appeals", "records.column_title": "Appeal number"}
+
+
+def test_going_back_to_a_version_from_before_the_new_settings_reads_the_old_keys(jurisdiction_db, as_admin):
+    with Session(jurisdiction_db) as session:  # a row as the previous release left it: only the old keys
+        row = session.exec(select(Jurisdiction).where(Jurisdiction.code == "IAC")).one()
+        row.settings = {"wording": {"records.column_title": "Hearing"}, "features": {"hearing_recordings": False}}
+        session.add(row)
+        session.commit()
+    _put(as_admin, "IAC", settings={"case_reference": {"name": "Appeal number"}})
+    current = _put(as_admin, "IAC", settings={"case_reference": {"name": "Claim number"}})
+    assert current["settings"]["case_reference"] == {"name": "Claim number"}
+    number = next(v["number"] for v in _history(as_admin, "IAC") if v["first"])
+
+    restored = as_admin.post(
+        f"/api/admin/jurisdictions/IAC/history/{number}/restore", json={"version": current["version"]}
+    )
+
+    assert restored.status_code == 200, restored.json()
+    body = restored.json()
+    assert body["settings"] == {
+        "wording": {"records.column_title": "Hearing"},
+        "features": {"hearing_recordings": False},
+    }
+    assert body["resolved_settings"]["case_reference_name"] == "Hearing"

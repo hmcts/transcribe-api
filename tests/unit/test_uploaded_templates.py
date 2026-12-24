@@ -5,10 +5,13 @@ from __future__ import annotations
 
 import io
 import re
+import struct
 import zipfile
+import zlib
 
 import pytest
 from docx import Document
+from docx.enum.text import WD_BREAK
 from docx.oxml import parse_xml
 
 from tests.unit.template_docx import (
@@ -23,6 +26,7 @@ from tests.unit.template_docx import (
     with_part,
 )
 from transcribe_api.documents import content_lists as cl
+from transcribe_api.documents import docx_blocks
 from transcribe_api.documents import uploaded_templates as t
 
 # The file -------------------------------------------------------------------------
@@ -1686,3 +1690,526 @@ def test_an_uploaded_word_dropdown_with_a_longer_item_is_kept_as_a_draft_to_fix(
     boxes = t.find_boxes(data)
     fields = [t.propose_field(b) for b in boxes]
     assert "Option 2 of “Fee award” is 401 characters: an option can be up to 400." in t.field_problems(boxes, fields)
+
+
+# A field's optional group (DIAAT-563) ---------------------------------------------------------
+
+
+def _fields_before_groups() -> list[t.TemplateField]:
+    return [
+        t.TemplateField(tag="Reference", label="Case number"),
+        t.TemplateField(tag="HearingDate", label="Hearing date", type="date"),
+        t.TemplateField(tag="Party1", label="Party 1", prefill="judge_name", hide_label=True),
+        t.TemplateField(tag="Outcome", label="Outcome", type="dropdown", options=["Allowed", "Dismissed"]),
+        t.TemplateField(tag="Party1Again", label="Party again", type="same_as", same_as="Party1", required=False),
+        t.TemplateField(tag="JudgmentText", label="Judgment", type="dictated", required=False),
+    ]
+
+
+def test_a_template_with_no_groups_has_the_revision_it_had_before_groups_existed():
+    """P-4: a revision computed on the code before this setting (same fields, same file) is
+    still the revision, so no judge's draft says "the template changed"."""
+    from transcribe_api.jurisdiction_templates import revision_of
+
+    stored = [f.stored() for f in t.normalise_fields(_fields_before_groups())]
+
+    assert all("group" not in f for f in stored)
+    assert revision_of("a" * 64, stored) == "4334295bc0b85f2b5e8c49b9497280da"
+    # A save that reads the stored fields back and stores them again changes nothing.
+    again = [f.stored() for f in t.normalise_fields([t.TemplateField.model_validate(f) for f in stored])]
+    assert again == stored
+
+
+def test_a_field_saved_before_groups_is_read_with_no_group():
+    old = {"tag": "Reference", "label": "Case number", "type": "text", "required": True, "options": [], "source": None}
+
+    assert t.TemplateField.model_validate(old).group is None
+
+
+def test_a_group_is_stripped_blank_means_none_and_it_is_stored_only_when_set():
+    named, padded, blank = (
+        t.TemplateField(tag="A", label="A", group="Parties"),
+        t.TemplateField(tag="B", label="B", group="  The appeal  "),
+        t.TemplateField(tag="C", label="C", group="   "),
+    )
+
+    assert named.stored()["group"] == "Parties"
+    assert padded.group == "The appeal"
+    assert blank.group is None
+    assert "group" not in blank.stored()
+    assert "group" not in t.TemplateField(tag="D", label="D").stored()
+    with pytest.raises(ValueError, match="at most 64"):
+        t.TemplateField(tag="E", label="E", group="x" * 65)
+
+
+def test_a_grouped_template_round_trips_through_storage():
+    fields = [
+        t.TemplateField(tag="Reference", label="Case number", group="The case"),
+        t.TemplateField(tag="Party1", label="Party 1", group="Parties"),
+        t.TemplateField(tag="Party2", label="Party 2"),
+    ]
+
+    stored = [f.stored() for f in t.normalise_fields(fields)]
+    read = [t.TemplateField.model_validate(f) for f in stored]
+
+    assert [f.group for f in read] == ["The case", "Parties", None]
+    assert [f.stored() for f in t.normalise_fields(read)] == stored
+
+
+def test_a_group_applies_to_a_question_and_a_same_as_box_repeating_one_and_to_nothing_else():
+    asked = ["text", "long_text", "date", "number", "yes_no", "dropdown", "multi_select"]
+    fields = [
+        t.TemplateField(tag=f"Q{i}", label=f"Q{i}", type=kind, options=["x"], group="G") for i, kind in enumerate(asked)
+    ]
+    fields += [
+        t.TemplateField(tag="Written", label="Written", type="written", required=False, group="G"),
+        t.TemplateField(tag="Dictated", label="Dictated", type="dictated", required=False, group="G"),
+        t.TemplateField(tag="Known", label="Known", type="from_list", question="Q4", required=False, group="G"),
+        t.TemplateField(tag="Again", label="Again", type="same_as", same_as="Q0", group="G"),
+        t.TemplateField(tag="OfBenchNotes", label="BN", type="same_as", same_as="Written", group="G"),
+        t.TemplateField(tag="Gone", label="Gone", type="same_as", same_as="Nothing", group="G"),
+        t.TemplateField(tag="Itself", label="Itself", type="same_as", same_as="Itself", group="G"),
+    ]
+
+    kept = {f.tag: f.group for f in t.normalise_fields(fields)}
+
+    assert all(kept[f"Q{i}"] == "G" for i in range(len(asked)))
+    assert kept["Again"] == "G"
+    assert {tag: kept[tag] for tag in ("Written", "Dictated", "Known", "OfBenchNotes", "Gone", "Itself")} == {
+        tag: None for tag in ("Written", "Dictated", "Known", "OfBenchNotes", "Gone", "Itself")
+    }
+
+
+def test_a_same_as_copy_on_the_judges_form_is_in_its_own_boxs_group_not_the_questions():
+    fields = [
+        t.TemplateField(tag="Party1", label="Party 1", group="Claimant"),
+        t.TemplateField(tag="Party2Again", label="Party again", type="same_as", same_as="Party1", group="Respondent"),
+        t.TemplateField(tag="Plain", label="Plain", type="same_as", same_as="Party1"),
+    ]
+
+    asked = {f.tag: f.group for f in t.asked_fields(t.normalise_fields(fields))}
+
+    assert asked == {"Party1": "Claimant", "Party2Again": "Respondent", "Plain": None}
+
+
+def test_the_fields_kept_after_a_new_file_keep_their_group():
+    boxes = [_pbox("Reference"), _pbox("Party1")]
+    fields = [
+        _pfield("Reference", group="The case"),
+        _pfield("Party1", group="Parties"),
+        _pfield("Dropped", group="Parties"),
+    ]
+
+    kept = t.merge_fields(boxes, fields)
+
+    assert [(f.tag, f.group) for f in kept] == [("Reference", "The case"), ("Party1", "Parties")]
+
+
+# Problem items: each problem with where to fix it (DIAAT-563) -------------------------------
+
+
+def _pbox(tag: str, label: str | None = None) -> t.Box:
+    return t.Box(key=tag, label=label or tag, kind="text")
+
+
+def _pfield(tag: str, label: str | None = None, **settings) -> t.TemplateField:
+    return t.TemplateField(tag=tag, label=label or tag, **settings)
+
+
+_DICTATED = _pfield("JudgmentText", "Judgment text", type="dictated")
+_QUESTION = _pfield("Attendance", "Appellant", type="dropdown", options=["Attended", "Did not attend"])
+
+
+def _written(*rules: t.AnswerRule) -> t.TemplateField:
+    return _pfield("Rule28", "Rule 28", type="written", required=False, rules=list(rules))
+
+
+# (boxes, fields, expected (tag, setting, index, message) in order)
+PROBLEM_CASES = {
+    "linked twice": (
+        [_pbox("A"), _pbox("JudgmentText")],
+        [_pfield("A"), _pfield("A", "Again"), _DICTATED],
+        [("A", "field", None, "“Again” is linked to the box A more than once.")],
+    ),
+    "box without a field": (
+        [_pbox("A", "Case number"), _pbox("JudgmentText")],
+        [_DICTATED],
+        [("A", "field", None, "The box “Case number” (A) has no field linked to it.")],
+    ),
+    "field that is not a box": (
+        [_pbox("JudgmentText")],
+        [_pfield("Costs", "Costs awarded"), _DICTATED],
+        [("Costs", "field", None, "“Costs awarded” (Costs) is not a box in the template: fields cannot be added.")],
+    ),
+    "no options": (
+        [_pbox("Attendance"), _pbox("JudgmentText")],
+        [_pfield("Attendance", "Appellant", type="dropdown"), _DICTATED],
+        [("Attendance", "options", None, "“Appellant” needs at least one option, or a content list to choose from.")],
+    ),
+    "same option twice": (
+        [_pbox("Attendance"), _pbox("JudgmentText")],
+        [_pfield("Attendance", "Appellant", type="multi_select", options=["A", "A"]), _DICTATED],
+        [("Attendance", "options", None, "“Appellant” has the same option twice.")],
+    ),
+    "from a list without a question": (
+        [_pbox("Text"), _pbox("JudgmentText")],
+        [_pfield("Text", "Printed", type="from_list", question=""), _DICTATED],
+        [
+            (
+                "Text",
+                "question",
+                None,
+                "Choose the question whose answers “Printed” prints: one that chooses from a list.",
+            )
+        ],
+    ),
+    "written without paragraphs": (
+        [_pbox("Rule28", "Rule 28"), _pbox("JudgmentText")],
+        [_written(), _DICTATED],
+        [("Rule28", "rule", None, "Write the text BenchNotes prints in “Rule 28”.")],
+    ),
+    "paragraphs": (
+        [_pbox("Rule28", "Rule 28"), _pbox("Attendance"), _pbox("JudgmentText")],
+        [
+            _written(
+                t.AnswerRule(field="Gone", answer="1", text="Text."),
+                t.AnswerRule(field="Attendance", answer="", text="Text."),
+                t.AnswerRule(field="Attendance", answer="Absent", text="Text."),
+                t.AnswerRule(text=""),
+                t.AnswerRule(text="{{Nobody}}"),
+            ),
+            _QUESTION,
+            _DICTATED,
+        ],
+        [
+            (
+                "Rule28",
+                "rule",
+                1,
+                "Paragraph 1 of “Rule 28” depends on a question that is not a choose or yes/no question.",
+            ),
+            ("Rule28", "rule", 2, "Choose the answer of “Appellant” paragraph 2 of “Rule 28” depends on."),
+            (
+                "Rule28",
+                "rule",
+                3,
+                "Paragraph 3 of “Rule 28” depends on an answer “Appellant” no longer has: choose another.",
+            ),
+            ("Rule28", "rule", 4, "Paragraph 4 of “Rule 28” has no text to print."),
+            (
+                "Rule28",
+                "rule",
+                5,
+                "Paragraph 5 of “Rule 28” prints the answer to “Nobody”, which is not a question the judge answers.",
+            ),
+        ],
+    ),
+    "same as": (
+        [_pbox(tag) for tag in ("Name", "Empty", "Self", "Gone", "Chain", "JudgmentText")],
+        [
+            _pfield("Name"),
+            _pfield("Empty", type="same_as"),
+            _pfield("Self", type="same_as", same_as="Self"),
+            _pfield("Gone", type="same_as", same_as="Elsewhere"),
+            _pfield("Chain", type="same_as", same_as="Gone"),
+            _DICTATED,
+        ],
+        [
+            ("Empty", "same_as", None, "Choose the box whose content “Empty” prints."),
+            ("Self", "same_as", None, "“Self” cannot print the same as itself: choose another box."),
+            (
+                "Gone",
+                "same_as",
+                None,
+                "“Gone” prints the same as Elsewhere, which is not a box of this template: choose another.",
+            ),
+            (
+                "Chain",
+                "same_as",
+                None,
+                "“Chain” prints the same as “Gone”, which is itself a copy: choose the box “Gone” prints the same as.",
+            ),
+        ],
+    ),
+    "no dictated text": (
+        [_pbox("A")],
+        [_pfield("A")],
+        [(None, "dictated", None, "Link at least one box to the dictated text.")],
+    ),
+    "dictated text twice": (
+        [_pbox("A"), _pbox("B")],
+        [_pfield("A", "Judgment", type="dictated"), _pfield("B", " JUDGMENT", type="dictated")],
+        [
+            (
+                None,
+                "dictated",
+                None,
+                (
+                    "Each box for the dictated text is a section judges choose by its name, so each needs its own:"
+                    " “Judgment”, “JUDGMENT”."
+                ),
+            )
+        ],
+    ),
+}
+
+
+@pytest.mark.parametrize(("boxes", "fields", "expected"), PROBLEM_CASES.values(), ids=PROBLEM_CASES)
+def test_each_problem_says_which_box_and_which_setting_fixes_it(boxes, fields, expected):
+    items = t.field_problem_items(boxes, fields)
+
+    assert [tuple(item) for item in items] == expected
+    # The prose is the same words in the same order, so what the previous web release shows is unchanged.
+    assert t.field_problems(boxes, fields) == [message for *_, message in expected]
+
+
+def test_the_proposed_fields_of_a_template_have_no_problem_items():
+    assert t.field_problem_items(*_proposed()) == []
+
+
+def test_a_problem_in_the_content_lists_says_which_setting_fixes_it():
+    lists, _, fields = _documents_fields(part="gone", heading="gone too")
+    known = list(lists.values())
+
+    items = t.list_problem_items(fields, known, judges_choose=False)
+
+    assert [(i.tag, i.setting, i.index) for i in items] == [("DocsText", "question", None)] * 2
+    assert [i.message for i in items] == t.list_problems(fields, known, judges_choose=False)
+    elsewhere = [f.model_copy(update={"content_list": "other"}) if f.tag == "Docs" else f for f in fields]
+    (first, *_) = t.list_problem_items(elsewhere, known, judges_choose=False)
+    assert (first.tag, first.setting) == ("Docs", "list")
+    empty = [_pfield("Issues", type="multi_select", content_list=cl.LEGAL_FRAMEWORKS)]
+    (full,) = t.list_problem_items(empty, list(_frameworks({}).values()), judges_choose=True)
+    assert (full.tag, full.setting) == ("Issues", "list")
+    # A paragraph that depends on an item the list no longer has: the paragraph.
+    lists, _own, fields = _documents_fields()
+    written = _pfield("DocsText", "Documents text", type="written", rules=[t.AnswerRule(text="Always.")])
+    gone = written.model_copy(update={"rules": [*written.rules, t.AnswerRule(field="Docs", answer="gone", text="x")]})
+    (rule,) = t.list_problem_items([fields[0], gone], known, judges_choose=False)
+    assert (rule.tag, rule.setting, rule.index) == ("DocsText", "rule", 2)
+
+
+def test_a_template_saved_before_content_lists_is_checked_as_the_types_that_replace_its_own():
+    boxes = [_pbox("Issues"), _pbox("Plain"), _pbox("JudgmentText")]
+    legacy = [
+        _pfield("Issues", type="legal_issues"),
+        _pfield("Plain", type="benchnotes", source="answer_text"),
+        _DICTATED,
+    ]
+
+    assert [(i.tag, i.setting) for i in t.field_problem_items(boxes, legacy)] == [("Plain", "rule")]
+
+
+# DIAAT-563 (S-6.10): what is in a file, before anything is made from it ----------------------------------
+
+
+def test_inspect_file_counts_the_boxes_by_kind_and_proposes_what_an_upload_would():
+    from transcribe_api.jurisdiction_templates import inspect_file
+
+    data = make_template(JUDGMENT)
+    found = inspect_file(data, [], file_name="Some folder/ET judgment.docx")
+
+    boxes = t.find_boxes(data)
+    assert found["file_name"] == "Some folder/ET judgment.docx"
+    assert found["size"] == len(data)
+    assert found["name_suggestion"] == "ET judgment"
+    assert found["boxes"] == [{"key": b.key, "label": b.label, "kind": b.kind, "count": b.count} for b in boxes]
+    assert found["counts"] == {
+        "text": sum(b.kind == "text" for b in boxes),
+        "dropdown": sum(b.kind == "dropdown" for b in boxes),
+        "date": sum(b.kind == "date" for b in boxes),
+    }
+    assert found["proposals"] == {f.tag: f.stored() for f in t.link_lists([t.propose_field(b) for b in boxes])}
+    # How many are dictated sections, which the web says apart from the other text boxes.
+    assert sum(p["type"] == "dictated" for p in found["proposals"].values()) == 1
+
+
+def test_inspect_file_suggests_the_next_free_name_within_the_limit():
+    from transcribe_api.jurisdiction_templates import MAX_NAME_LENGTH, inspect_file
+
+    data = make_template([["Name: ", Sdt("Name")]])
+    assert inspect_file(data, [], file_name="A.docx", taken_names={"A", "A (2)"})["name_suggestion"] == "A (3)"
+    long = "x" * 300 + ".docx"
+    suggestion = inspect_file(data, [], file_name=long, taken_names={"x" * MAX_NAME_LENGTH})["name_suggestion"]
+    assert len(suggestion) == MAX_NAME_LENGTH and suggestion.endswith(" (2)")
+
+
+def test_inspect_file_refuses_what_an_upload_refuses():
+    from transcribe_api.jurisdiction_templates import inspect_file
+    from transcribe_api.jurisdictions_admin import AdminError
+
+    with pytest.raises(AdminError, match="no fill-in boxes"):
+        inspect_file(make_template([["No boxes"]]), [], file_name="t.docx")
+    with pytest.raises(AdminError):
+        inspect_file(b"not a zip", [], file_name="t.docx")
+
+
+# The filled document as blocks for the screen (DIAAT-563, D10) -----------------------
+
+
+def _docx(build) -> bytes:
+    document = Document()
+    build(document)
+    out = io.BytesIO()
+    document.save(out)
+    return out.getvalue()
+
+
+def test_blocks_are_the_body_in_order_with_headings_lists_and_formatting():
+    def build(document):
+        document.add_heading("Reasons", level=2)
+        paragraph = document.add_paragraph("The claim ")
+        paragraph.add_run("succeeds").bold = True
+        paragraph.add_run(" in ")
+        paragraph.add_run("part").italic = True
+        paragraph.add_run(".")
+        document.add_paragraph("First", style="List Bullet")
+        document.add_paragraph("(a) written label")
+        document.add_paragraph("• written bullet")
+        document.add_paragraph("   ")  # nothing to show
+
+    result = docx_blocks.read_blocks(_docx(build))
+
+    assert [b.as_dict() for b in result.blocks] == [
+        {"kind": "heading", "level": 2, "text": "Reasons"},
+        {
+            "kind": "paragraph",
+            "text": "The claim succeeds in part.",
+            "runs": [
+                {"text": "The claim "},
+                {"text": "succeeds", "bold": True},
+                {"text": " in "},
+                {"text": "part", "italic": True},
+                {"text": "."},
+            ],
+        },
+        {"kind": "list_item", "level": 0, "text": "First"},
+        {"kind": "list_item", "level": 0, "text": "(a) written label"},
+        {"kind": "list_item", "level": 0, "text": "• written bullet"},
+    ]
+    assert result.truncated is False
+
+
+def test_underline_and_runs_that_say_nothing_extra_are_kept_apart():
+    def build(document):
+        paragraph = document.add_paragraph()
+        paragraph.add_run("one ")
+        paragraph.add_run("two").underline = True
+        plain = document.add_paragraph()
+        plain.add_run("split ")
+        plain.add_run("but plain")
+
+    first, second = (b.as_dict() for b in docx_blocks.read_blocks(_docx(build)).blocks)
+
+    assert first["runs"] == [{"text": "one "}, {"text": "two", "underline": True}]
+    assert "runs" not in second  # nothing formatted: the text says it all
+
+
+def test_a_numbered_paragraph_is_a_list_item_at_its_level():
+    def build(document):
+        item = document.add_paragraph("Nested")
+        number = item._p.get_or_add_pPr().get_or_add_numPr()
+        number.get_or_add_numId().val = 3
+        number.get_or_add_ilvl().val = 2
+        off = document.add_paragraph("Not numbered")
+        off._p.get_or_add_pPr().get_or_add_numPr().get_or_add_numId().val = 0
+
+    nested, off = docx_blocks.read_blocks(_docx(build)).blocks
+
+    assert (nested.kind, nested.level) == ("list_item", 2)
+    assert off.kind == "paragraph"
+
+
+def test_table_cells_are_flattened_to_rows_and_a_nested_table_follows_its_row():
+    def build(document):
+        table = document.add_table(rows=2, cols=2)
+        table.cell(0, 0).text = "Name"
+        table.cell(0, 1).text = "Role"
+        table.cell(1, 0).text = ""  # a row with nothing in it
+        inner = table.cell(0, 1).add_table(rows=1, cols=1)
+        inner.cell(0, 0).text = "Inner"
+        document.add_paragraph("After")
+
+    blocks = [b.as_dict() for b in docx_blocks.read_blocks(_docx(build)).blocks]
+
+    assert blocks == [
+        {"kind": "table_row", "text": "Name | Role", "cells": ["Name", "Role"]},
+        {"kind": "table_row", "text": "Inner", "cells": ["Inner"]},
+        {"kind": "paragraph", "text": "After"},
+    ]
+
+
+def _tiny_png() -> bytes:
+    """A 1 x 1 PNG."""
+
+    def chunk(kind: bytes, data: bytes) -> bytes:
+        body = kind + data
+        return struct.pack(">I", len(data)) + body + struct.pack(">I", zlib.crc32(body))
+
+    header = struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0)
+    pixel = zlib.compress(b"\x00\xff\x00\x00")
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"IDAT", pixel) + chunk(b"IEND", b"")
+
+
+def test_headers_footers_images_hidden_and_deleted_text_are_not_in_the_blocks():
+    def build(document):
+        document.sections[0].header.paragraphs[0].text = "Header"
+        document.sections[0].footer.paragraphs[0].text = "Footer"
+        paragraph = document.add_paragraph("Shown")
+        hidden = paragraph.add_run(" hidden")
+        hidden.font.hidden = True
+        picture = io.BytesIO(_tiny_png())
+        document.add_paragraph().add_run().add_picture(picture)
+        deleted = parse_xml(
+            '<w:del xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" w:id="1" '
+            'w:author="a"><w:r><w:delText>gone</w:delText></w:r></w:del>'
+        )
+        paragraph._p.append(deleted)
+
+    blocks = docx_blocks.read_blocks(_docx(build)).blocks
+
+    assert [b.text for b in blocks] == ["Shown"]
+
+
+def test_a_line_break_and_a_tab_are_in_the_text_and_a_page_break_is_not():
+    def build(document):
+        paragraph = document.add_paragraph("one")
+        paragraph.add_run().add_break()
+        paragraph.add_run("two\tthree")
+        paragraph.add_run().add_break(WD_BREAK.PAGE)
+
+    (block,) = docx_blocks.read_blocks(_docx(build)).blocks
+
+    assert block.text == "one\ntwo\tthree"
+
+
+def test_a_block_level_box_is_read_like_the_body():
+    def build(document):
+        sdt = parse_xml(
+            '<w:sdt xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:sdtContent>'
+            "<w:p><w:r><w:t>In a box</w:t></w:r></w:p></w:sdtContent></w:sdt>"
+        )
+        document.element.body.insert(0, sdt)
+
+    assert [b.text for b in docx_blocks.read_blocks(_docx(build)).blocks] == ["In a box"]
+
+
+def test_text_over_the_cap_is_cut_at_a_block_and_says_so():
+    def build(document):
+        for text in ("a" * 40, "b" * 40, "c" * 40):
+            document.add_paragraph(text)
+
+    result = docx_blocks.read_blocks(_docx(build), max_bytes=100)
+
+    assert [b.text[0] for b in result.blocks] == ["a", "b"]
+    assert result.truncated is True
+    # Counted in bytes of UTF-8, not characters.
+    wide = docx_blocks.read_blocks(_docx(lambda d: d.add_paragraph("é" * 60)), max_bytes=100)
+    assert (wide.blocks, wide.truncated) == ([], True)
+
+
+def test_a_path_is_read_as_the_bytes_are(tmp_path):
+    path = tmp_path / "x.docx"
+    path.write_bytes(_docx(lambda d: d.add_paragraph("From a file")))
+
+    assert [b.text for b in docx_blocks.read_blocks(path).blocks] == ["From a file"]
