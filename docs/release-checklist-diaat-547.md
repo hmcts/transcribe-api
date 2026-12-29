@@ -17,6 +17,10 @@ migrated fails on its first audited request.
   the advisory lock and only then serves, which satisfies this. Where it is `false`, or for a worker or a job that does not run
   migrations, run `alembic upgrade head` once, from the new image, and wait for it to finish before the new pods
   take traffic.
+* Do not edit a jurisdiction's wording (the case reference name or the dictation stop guidance in particular) while the
+  previous release's pods still serve. They save only the old wording key, leaving the new setting 0027 copied from it
+  as it was, and the new setting is read first (`resolved_settings`). If it happened, save the setting again on the
+  new Jurisdictions screen.
 * Roll back by turning `redesign` off, not by downgrading: a downgrade drops the columns and loses what was written to
   them (`0030` and `0032` say so in their docstrings).
 
