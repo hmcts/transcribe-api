@@ -285,12 +285,23 @@ def keep_unsent(
     raw: dict[str, Any], validated: JurisdictionSettings, stored: JurisdictionSettings
 ) -> JurisdictionSettings:
     """A save from the previous release's page sends only ``wording`` and ``features``: a new
-    setting it does not send keeps its stored value, and only one sent blank clears it.
+    setting it does not send keeps its stored value, and only one sent blank clears it. The
+    other way round, an old key the body leaves out beside a new setting it does send keeps
+    its stored value, so it is not read as a deletion of the old key.
     ``raw`` is the body as sent, ``validated`` that body checked."""
     sent = raw.get("case_reference")
     sent = sent if isinstance(sent, dict) else {}
+    sent_wording = raw.get("wording")
+    sent_wording = sent_wording if isinstance(sent_wording, dict) else {}
+    wording = validated.wording
+    for sent_new, key in (
+        ("name" in sent, CASE_REFERENCE_WORDING_KEY),
+        ("dictation_stop_guidance" in raw, DICTATION_GUIDANCE_WORDING_KEY),
+    ):
+        if sent_new and key not in sent_wording:
+            wording = _with_wording(wording, key, stored.wording.get(key, "").strip())
     return JurisdictionSettings.model_construct(
-        wording=validated.wording,
+        wording=wording,
         features=validated.features,
         case_reference=CaseReference.model_construct(
             name=validated.case_reference.name if "name" in sent else stored.case_reference.name,

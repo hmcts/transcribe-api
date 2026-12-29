@@ -345,6 +345,44 @@ def test_a_save_from_a_page_from_before_keeps_the_stored_new_settings(session):
     assert stored["wording"]["home.intro"] == "Hello"
 
 
+def test_saving_the_same_new_settings_twice_keeps_them(session):
+    """A body that sends a new setting and no wording says nothing about the old key: it is not a deletion of it."""
+    body = {
+        "case_reference": {"name": "Claim number", "example": "6000123/2026"},
+        "dictation_stop_guidance": "Ask the clerk",
+    }
+    admin.put_jurisdiction(session, "ET", "ET", body)
+    admin.put_jurisdiction(session, "ET", "ET", body)
+    stored = _stored(session)
+    assert stored["case_reference"] == {"name": "Claim number", "example": "6000123/2026"}
+    assert stored["dictation_stop_guidance"] == "Ask the clerk"
+    assert stored["wording"] == {TITLE: "Claim number", GUIDANCE: "Ask the clerk"}
+
+
+def test_a_body_that_sends_a_new_setting_and_other_wording_keeps_the_old_key_it_leaves_out(session):
+    body = {
+        "wording": {"home.intro": "Hello"},
+        "case_reference": {"name": "Claim number"},
+        "dictation_stop_guidance": "Ask the clerk",
+    }
+    admin.put_jurisdiction(session, "ET", "ET", body)
+    admin.put_jurisdiction(session, "ET", "ET", body)
+    stored = _stored(session)
+    assert (stored["case_reference"], stored["dictation_stop_guidance"]) == (
+        {"name": "Claim number"},
+        "Ask the clerk",
+    )
+    assert stored["wording"] == {"home.intro": "Hello", TITLE: "Claim number", GUIDANCE: "Ask the clerk"}
+
+
+def test_an_old_key_sent_blank_beside_an_unchanged_new_setting_still_clears_it(session):
+    admin.put_jurisdiction(session, "ET", "ET", {"case_reference": {"name": "Claim number"}})
+    admin.put_jurisdiction(session, "ET", "ET", {"wording": {TITLE: ""}, "case_reference": {"name": "Claim number"}})
+    stored = _stored(session)
+    assert "case_reference" not in stored
+    assert TITLE not in stored["wording"]
+
+
 def test_a_page_from_before_that_changes_the_old_key_moves_the_new_one_too(session):
     admin.put_jurisdiction(session, "ET", "ET", {"case_reference": {"name": "Appeal number", "example": "PA/1"}})
     admin.put_jurisdiction(session, "ET", "ET", {"wording": {TITLE: "Claim number"}})
