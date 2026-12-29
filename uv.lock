@@ -1607,7 +1607,7 @@ wheels = [
 
 [[package]]
 name = "langfuse"
-version = "5.1.0"
+version = "5.4.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "backoff" },
@@ -1620,9 +1620,9 @@ dependencies = [
     { name = "typing-extensions" },
     { name = "wrapt" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/45/83/47ed47d5404a15da9a4176dd40f53b173bfa3eebff155a13002b6a3da9d6/langfuse-5.1.0.tar.gz", hash = "sha256:364afbfdfb44b9ae40feba73d08938c8c823a0101c85f3d466dc49d09951b286", size = 371201, upload-time = "2026-10-30T16:05:28.665Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/e0/67/a9abd9e95f19db994da5a2a25d0c6880f19e28cf8cdea507fec6039ec731/langfuse-5.4.0.tar.gz", hash = "sha256:779990c7c7e1156cb3de50284d6a14eee9220b5874491b627165c4217285f981", size = 461463, upload-time = "2026-12-29T11:06:38.081Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/0a/22/36962b043c6f2b8a1612e596670e64bb4b7137c52690aeb9f3b29dc4773d/langfuse-5.1.0-py3-none-any.whl", hash = "sha256:de947b911ead9d95c56d8592b172b7f84953789c430aa0117045f1f4b6e5a6d3", size = 641284, upload-time = "2026-10-30T16:05:26.931Z" },
+    { url = "https://files.pythonhosted.org/packages/8f/80/588031cc446709d33b464a25768300156df67369dd9a4003c79bfb64a589/langfuse-5.4.0-py3-none-any.whl", hash = "sha256:2dba48c2a3a21c04c49df740e881a69534b40b5878b7bebeda3395f3a82b7752", size = 807123, upload-time = "2026-12-29T11:06:36.457Z" },
 ]
 
 [[package]]
@@ -3980,7 +3980,7 @@ requires-dist = [
     { name = "hmcts-otel", extras = ["fastapi"], git = "https://github.com/hmcts/hmcts-otel?rev=v0.4.0" },
     { name = "html2text", specifier = ">=2025.4.15" },
     { name = "httpx", specifier = ">=0.28.1" },
-    { name = "langfuse", specifier = "==5.1.0" },
+    { name = "langfuse", specifier = "==5.4.0" },
     { name = "litellm", specifier = ">=1.83.14" },
     { name = "mistletoe", specifier = ">=1.5.1" },
     { name = "notifications-python-client", specifier = ">=10.0.1" },
