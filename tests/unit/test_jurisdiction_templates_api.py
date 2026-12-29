@@ -4507,6 +4507,25 @@ def test_a_stale_page_cannot_start_move_or_publish_a_version(as_admin, versionin
 
 
 @pytest.mark.parametrize("flags", ["redesign_only", "none"])
+def test_with_versioning_off_a_version_in_progress_cannot_be_moved_or_published(
+    as_admin, as_et_judge, monkeypatch, versioning, flags
+):
+    """A Templates page left open before the switch went off cannot publish the version: only discarding is left."""
+    template = _enabled_template(as_admin, name="Judgment")
+    started = _save(as_admin, template, name="Judgment v2")
+    set_redesign(monkeypatch, flags == "redesign_only")
+
+    for stage, sign_off in (("live", SIGN_OFF), ("test", None), ("draft", None)):
+        refused = _move(as_admin, started, stage, sign_off=sign_off)
+        assert refused.status_code == 400, refused.text
+        assert "switched off" in refused.json()["detail"]
+    assert _available(as_et_judge)[0]["name"] == "Judgment"
+    kept = as_admin.get("/api/admin/jurisdictions/ET/templates").json()[0]
+    assert (kept["live_version"], kept["revision_stage"], kept["name"]) == (2, "draft", "Judgment v2")
+    assert _discard(as_admin, started).status_code == 200
+
+
+@pytest.mark.parametrize("flags", ["redesign_only", "none"])
 def test_with_versioning_off_a_save_and_a_new_file_behave_as_today(
     jurisdiction_db, as_admin, as_et_judge, monkeypatch, flags
 ):

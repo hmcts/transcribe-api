@@ -554,6 +554,9 @@ def update_template(
     outcome = outcome if outcome is not None else SaveOutcome()
     if row.live_version is not None and stage != row.stage:
         raise _in_progress_error(session, row)
+    if row.live_version is not None and revision_stage is not None and not versioning:
+        msg = "Template versions are switched off: discard the version in progress instead."
+        raise AdminError(msg)
     if row.live_version is not None or (versioning and row.stage == STAGE_LIVE and stage == STAGE_LIVE):
         return _save_revision(
             session,
