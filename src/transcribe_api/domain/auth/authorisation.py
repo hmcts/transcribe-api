@@ -4,7 +4,9 @@ Every route of the API declares exactly one of:
 
 * ``require_permission(*permissions)``: the caller must hold at least one of them. What a
   caller holds is derived, with no database read, from the verified BenchNotes token: the
-  role of the context they act in, and nothing else (``permissions.permissions_for``): a
+  role of the context they act in, and nothing else (``permissions.permissions_for``), or, with the
+  ``union_roles`` flag on, the union of the roles they hold in the jurisdiction they act in
+  (``context.acting_roles``, ``permissions.permissions_for_roles``): a
   SystemAdministrator has the system-level permissions only in the SystemAdministrator context. The dependency returns the authenticated
   user, as ``get_current_user`` does, so a route takes ``current_user = Depends(require_
   permission("dictation.use"))`` and needs nothing else;
@@ -22,7 +24,9 @@ Refusals (``{"detail": {"code": ..., "message": ...}}``, 403):
     permissions asked for.
 ``dictation_disabled``
     the caller holds ``dictation.use`` but dictation is switched off (domain/feature_flags.py,
-    DIAAT-388). Audited like ``permission_denied``.
+    DIAAT-388). Audited like ``permission_denied``. The four live-draft and submission routes
+    (``DRAFT_PERMISSIONS``, D34) also accept ``hearing.own``: a Judge is let through whether dictation is
+    on or off while the flag ``hearing_draft_routes`` is on; with it off they refuse as above.
 ``jurisdiction_not_in_scope``
     ``assert_jurisdiction_in_scope``: a jurisdiction-scoped permission (users.manage,
     jurisdictions.manage, ...) was used on a jurisdiction other than the one the caller acts in
@@ -48,12 +52,11 @@ from starlette.concurrency import run_in_threadpool
 from transcribe_api.domain import feature_flags
 from transcribe_api.domain.audit import ACCESS_DENIED, DENIED, record_audit, write_audit_event
 from transcribe_api.domain.auth import context as auth_context
-from transcribe_api.domain.auth.app_token import Context
 from transcribe_api.domain.auth.context import context_required, error
 from transcribe_api.domain.auth.permissions import (
     GLOBAL_ROLES,
     PERMISSIONS,
-    permissions_for,
+    permissions_for_roles,
 )
 from transcribe_api.runtime.log_sanitization import sanitize_for_log
 
@@ -62,6 +65,13 @@ DICTATION_DISABLED = "dictation_disabled"
 JURISDICTION_NOT_IN_SCOPE = "jurisdiction_not_in_scope"
 
 DICTATION_USE = "dictation.use"
+HEARING_OWN = "hearing.own"
+
+# The live-draft and submission routes (D34) declare both: ``dictation.use`` for the dictation product, and
+# ``hearing.own`` so a Judge can use them with dictation off. A route whose declared set is exactly this pair
+# is a "draft route": ``hearing.own`` opens it only while the flag ``hearing_draft_routes`` is on (see
+# ``enforce_permission``). A test pins which routes declare the pair, so a new one is a reviewed change.
+DRAFT_PERMISSIONS = (DICTATION_USE, HEARING_OWN)
 
 # Attributes the generated permission test reads from a route's dependency tree.
 PERMISSIONS_ATTR = "__authz_permissions__"
@@ -110,17 +120,28 @@ mark_exempt(sign_in_endpoint, EXEMPT_SIGN_IN)
 
 def permissions_of(user: object) -> list[str]:
     """The permissions of the user's token: those of the role they act in only (none with no
-    context). The SystemAdministrator context's need the token's ``sysadmin`` claim too."""
-    ctx = auth_context.context_of(user)
-    return permissions_for(ctx.role if ctx else None, auth_context.sysadmin_of(user))
+    context), or, with ``union_roles`` on, the union of the roles they hold in the jurisdiction they act in
+    (``context.acting_roles``). The SystemAdministrator context's need the token's ``sysadmin`` claim too."""
+    return permissions_for_roles(auth_context.acting_roles(user), auth_context.sysadmin_of(user))
 
 
 def has_permission(user: object, permission: str) -> bool:
     return permission in permissions_of(user)
 
 
-def _held_roles(ctx: Context | None) -> list[str]:
-    return [ctx.role] if ctx else []
+def _held_roles(user: object) -> list[str]:
+    """The roles that applied to the request, for the ACCESS_DENIED row: ``[ctx.role]`` with one role per
+    request, the union's roles with ``union_roles`` on; none with no context."""
+    return list(auth_context.acting_roles(user))
+
+
+def _restamp_audit_role(user: object, wanted: tuple[str, ...]) -> None:
+    """The permission check passed: the audit rows of the rest of the request carry the role that authorised this
+    route (``context.authorising_role``: Judge, then JurisdictionAdministrator, then LegalTextManager, of the roles
+    held whose permissions include one of ``wanted``), not the primary role of the set. Only with ``union_roles``
+    on: with it off the one role is already the stamp, so nothing changes (D1 (2))."""
+    if getattr(user, "union_roles", False):
+        auth_context.restamp_authorising_role(auth_context.authorising_role(user, wanted))
 
 
 # ---------------------------------------------------------------------------
@@ -143,12 +164,11 @@ async def _audit_denial(
 ) -> None:
     """The ACCESS_DENIED row of a refusal, with the active context (domain/audit.py). Off the
     event loop, awaited; never raises (fail-open, as every audit write)."""
-    ctx = auth_context.context_of(user)
     event = AuditEvent(
         event_type=AuditEventType.ACCESS_DENIED,
         user_id=str(getattr(user, "id", "unknown")),
         email=str(getattr(user, "email", "") or ""),
-        held_roles=_held_roles(ctx),
+        held_roles=_held_roles(user),
         required_roles=list(wanted),  # the permissions asked for (the column's name is historical)
         resource=sanitize_for_log(f"{request.method} {request.url.path}"),
         detail={"reason": reason},
@@ -162,6 +182,18 @@ async def enforce_permission(request: Request, user: object, wanted: tuple[str, 
     ctx = auth_context.context_of(user)
     granted = set(permissions_of(user))
     held = granted & set(wanted)
+    # A draft route (D34): hearing.own lets a Judge through, with dictation on or off, but only while the flag
+    # ``hearing_draft_routes`` is on. With it off the route is a dictation route as before (DIAAT-388) for every
+    # caller: hearing.own is ignored, and the refusals and their audit rows are exactly those of a route
+    # declaring dictation.use alone.
+    if set(wanted) == set(DRAFT_PERMISSIONS):
+        if await run_in_threadpool(feature_flags.is_hearing_draft_routes_enabled):
+            if HEARING_OWN in held:
+                _restamp_audit_role(user, wanted)
+                return
+        else:
+            wanted = (DICTATION_USE,)
+            held = granted & set(wanted)
     if not held:
         if ctx is None:
             raise context_required()
@@ -172,6 +204,7 @@ async def enforce_permission(request: Request, user: object, wanted: tuple[str, 
     if held == {DICTATION_USE} and not await run_in_threadpool(feature_flags.is_dictation_enabled):
         await _audit_denial(request, user, wanted, DICTATION_DISABLED)
         raise error(403, DICTATION_DISABLED, "Dictation is switched off.")
+    _restamp_audit_role(user, wanted)
 
 
 def build_require_permission(current_user_dep: Callable) -> Callable[..., Callable]:

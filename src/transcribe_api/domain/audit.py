@@ -33,10 +33,14 @@ Each DIAAT-286 row has:
 * ``request_id``: ``hmcts.request.id``, the join to telemetry, e.g. from a
   ``security.ownership_violation`` event (which carries no identifiers) to the row
   that says who and what;
-* ``active_jurisdiction_id`` and ``active_role``: the context the actor was acting in
+* ``active_jurisdiction_id``, ``active_role`` and ``active_roles``: the context the actor was acting in
   (DIAAT-390: the BenchNotes token's, set per request by the auth dependency,
   domain/auth/context.py); NULL where there is none (a worker, a request before a context
-  is chosen, a global role's jurisdiction);
+  is chosen, a global role's jurisdiction). ``active_roles`` (0030, DIAAT-555, D1 (2)) is the list of roles
+  that applied (one with ``union_roles`` off); ``active_role`` is the single role that authorised the
+  action: once the route's permission check has passed, the first of Judge, JurisdictionAdministrator and
+  LegalTextManager held that grants it, and for a refusal the primary role. NULL ``active_roles`` on a row
+  from before 0030 means the role in ``active_role`` only;
 * ``detail``: controlled values only (how, why refused); never content.
 
 The role, access request and feature flag changes are the exception (``stage_audit``): their row is
@@ -139,6 +143,14 @@ ACCESS_DENIED = AuditEventType.ACCESS_DENIED.value
 TRANSCRIPT_VIEWED = "transcript.view"
 TRANSCRIPT_EXPORTED = "transcript.export"
 TRANSCRIPT_DELETED = "transcript.delete"
+
+# DIAAT-562, D40: a judge's decision (its rows use object type "hearing" and the hearing's id, so the
+# hearing's history finds them; detail is ids, states and counts, never text).
+DECISION_EXPORTED = "decision.export"
+DECISION_READY = "decision.ready"
+DECISION_ISSUED = "decision.issue"
+DECISION_REOPENED = "decision.reopen"
+DECISION_RESTORED = "decision.restore"
 
 # Outcomes
 SUCCESS = "success"

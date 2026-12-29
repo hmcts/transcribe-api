@@ -32,14 +32,23 @@ HISTORY_ACTIONS = (
     "transcript.rollback",
     "transcript.accept",
     "audio.export",
+    "transcript.export",
     "job.delete",
     "hearing.add_recording",
     "hearing.edit",
     "hearing.delete",
+    # DIAAT-562, DIAAT-542, D40: a hearing's decision marked ready, issued, made a new version of, downloaded or restored.
+    # The rows are on the hearing and hold ids, states and counts only (domain/decisions.py).
+    "decision.ready",
+    "decision.issue",
+    "decision.reopen",
+    "decision.export",
+    "decision.restore",
 )
 
 # The audit object types the recording writers use (domain/audit_recording.py ``AuditObjectType``). Dictation's
-# heritage rows share some action names (``transcript.view``) but record a ``transcription``: not a recording.
+# heritage rows share some action names (``transcript.view``, ``transcript.export``) but record a ``transcription``
+# or a ``document``: not a recording. A hearing's transcript export (DIAAT-561) records a ``hearing``.
 HISTORY_OBJECT_TYPES = ("job", "upload", "hearing")
 
 ANOTHER_USER = "Another user"

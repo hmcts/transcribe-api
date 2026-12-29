@@ -248,3 +248,47 @@ def test_an_expired_or_forged_benchnotes_token_is_401(client):
 def test_a_benchnotes_token_naming_system_administrator_as_a_context_is_401(client):
     token = af.forged_app_token({"ctx": {"jurisdiction": None, "role": "SystemAdministrator"}})
     assert client.get("/principal", headers={"Authorization": f"Bearer {token}"}).status_code == 401
+
+
+def test_the_union_flag_is_read_only_when_the_advisory_role_header_depends_on_it(monkeypatch):
+    """backend-11: ``X-Role`` of another role held in the context's jurisdiction is stale or not according to
+    ``union_roles``; no other request reads the flag in this dependency (it is a cached database read, which runs
+    in the threadpool)."""
+    from transcribe_api.domain import feature_flags, jurisdictions
+    from transcribe_api.domain.auth.token_auth import build_token_user_dep
+
+    monkeypatch.setenv("ENVIRONMENT", "test")
+    # The audit stamp looks a jurisdiction's ID up in the database: not here (a real engine would be the default one).
+    monkeypatch.setattr(jurisdictions, "known_jurisdiction_id", lambda code: uuid4())
+    monkeypatch.setattr(jurisdictions, "jurisdiction_id_for_code", lambda code: uuid4())
+    reads: list[bool] = []
+    state = {"on": True}
+
+    def flag() -> bool:
+        reads.append(True)
+        return state["on"]
+
+    monkeypatch.setattr(feature_flags, "is_union_roles_enabled", flag)
+    app = FastAPI()
+    require_context = Depends(build_token_user_dep(lambda principal: principal))
+
+    @app.get("/who")
+    def who(user=require_context):
+        return {"ok": True}
+
+    client = TestClient(app)
+    pairs = [Context("ET", "Judge"), Context("ET", "LegalTextManager"), Context("IAC", "Judge")]
+    token, _ = app_token.mint(uuid4(), sysadmin=False, assignments=pairs, ctx=pairs[0])
+    headers = {"Authorization": f"Bearer {token}"}
+
+    assert client.get("/who", headers=headers).status_code == 200
+    assert client.get("/who", headers=headers | {"X-Role": "Judge", "X-Jurisdiction": "ET"}).status_code == 200
+    assert client.get("/who", headers=headers | {"X-Role": "Wizard"}).status_code == 409
+    assert client.get("/who", headers=headers | {"X-Role": "Judge", "X-Jurisdiction": "IAC"}).status_code == 409
+    assert reads == []  # none of those depended on it
+
+    assert client.get("/who", headers=headers | {"X-Role": "LegalTextManager"}).status_code == 200
+    assert len(reads) == 1
+    state["on"] = False
+    stale = client.get("/who", headers=headers | {"X-Role": "LegalTextManager"})
+    assert stale.status_code == 409 and stale.json()["detail"]["code"] == "context_changed"

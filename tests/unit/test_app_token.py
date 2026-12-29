@@ -263,6 +263,9 @@ class TestStartup:
         else:
             monkeypatch.setenv("APP_JWT_SIGNING_KEY", key)
         get_settings.cache_clear()
+        # Startup starts the dependency health checker, whose first probe connects to the database:
+        # this test is about the signing key, so the database is up and is not asked.
+        monkeypatch.setattr("transcribe_api.runtime.dependency_health.check_database", lambda: None)
         with TestClient(create_app()):
             pass
 
@@ -301,3 +304,16 @@ class TestStartup:
         assert key == app_token._signing_key()
         monkeypatch.setattr(app_token, "_ephemeral_key", None)
         assert app_token._signing_key() != key
+
+
+def test_the_context_role_of_a_union_token_is_one_of_the_assignments_and_no_claim_was_added():
+    """backend-11: with ``union_roles`` the token's ``ctx.role`` is the primary role and ``assignments`` lists every
+    pair (so the previous release, which reads the pair, accepts it): the claim set is the same as ever."""
+    from transcribe_api.domain.auth.app_token import Context, mint, verify
+
+    pairs = [Context("ET", "Judge"), Context("ET", "LegalTextManager"), Context("IAC", "JurisdictionAdministrator")]
+    token, _ = mint("11111111-1111-1111-1111-111111111111", sysadmin=False, assignments=pairs, ctx=pairs[0])
+    claims = jwt.decode(token, options={"verify_signature": False})
+    assert set(claims) == {"iss", "aud", "sub", "iat", "exp", "sess_exp", "sysadmin", "assignments", "ctx", "name"}
+    principal = verify(token)
+    assert principal.ctx in principal.assignments and principal.assignments == tuple(pairs)

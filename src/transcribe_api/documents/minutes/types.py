@@ -24,6 +24,8 @@ class TranscriptionMetadata(BaseModel):
     created_datetime: datetime
     updated_datetime: datetime | None = None
     is_showable_in_ui: bool
+    # DIAAT-554 (0031): the hearing the judge has linked it to; None while it is its own row (D20).
+    hearing_id: uuid.UUID | None = None
     speakers: list[str] = Field(default_factory=list)
     tags: list[str] = Field(default_factory=list)
     document_blob_path: str | None = None

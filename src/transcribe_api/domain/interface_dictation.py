@@ -154,7 +154,15 @@ def save_transcription(
     existing one keeps its jurisdiction (DIAAT-322): the client's value is ignored, and
     one of another jurisdiction is refused (JurisdictionConflictError, DIAAT-334). One
     in no jurisdiction (made in the background for a judge in several, with no choice
-    to go by) counts as another: a request cannot move it into its own."""
+    to go by) counts as another: a request cannot move it into its own.
+
+    DIAAT-554 (0031): the hearing a dictation is linked to (``hearing_id``) and its normalised case
+    reference (``reference_key``) are the server's, like its owner and jurisdiction. A new one takes
+    what the caller set on ``transcription_data`` (only the submission does, after checking the hearing is
+    the judge's; a route that takes a Transcription from a client clears them first). An existing one
+    keeps what the row has, whatever ``transcription_data`` says, so saving back the body a client sends
+    (``POST /transcriptions``) can neither unlink a dictation nor link it to a hearing. Linking and
+    unlinking are ``domain/hearings.link_dictation`` and ``unlink_dictation``."""
     if transcription_data.id is not None and not isinstance(transcription_data.id, UUID):
         transcription_data.id = UUID(str(transcription_data.id))  # a client's JSON gives a string
     with Session(engine) as session:
@@ -163,7 +171,12 @@ def save_transcription(
         # The row, not just its jurisdiction: an existing row's may be NULL.
         existing = (
             session.exec(
-                select(Transcription.id, Transcription.jurisdiction_id).where(Transcription.id == transcription_data.id)
+                select(
+                    Transcription.id,
+                    Transcription.jurisdiction_id,
+                    Transcription.hearing_id,
+                    Transcription.reference_key,
+                ).where(Transcription.id == transcription_data.id)
             ).first()
             if transcription_data.id is not None
             else None
@@ -175,6 +188,8 @@ def save_transcription(
             if jurisdiction_id is not None and existing_jurisdiction != jurisdiction_id:
                 raise JurisdictionConflictError(Transcription.__name__)
             transcription_data.jurisdiction_id = existing_jurisdiction
+            transcription_data.hearing_id = existing[2]
+            transcription_data.reference_key = existing[3]
         merged = session.merge(transcription_data)
         session.commit()
         session.refresh(merged)
@@ -291,7 +306,16 @@ def save_minute_version(
         return merged
 
 
-def _is_transcription_showable(transcription: Transcription, current_time: datetime) -> bool:  # NOSONAR
+# A submission with nothing else to show is listed once it is older than this (the safety net of the rule below). The
+# hearing summary reads it too: older than this is showable whatever it holds, so no row of it is loaded to say so.
+SHOWABLE_AFTER_SECONDS = 300
+
+
+def is_transcription_showable(transcription: Transcription, current_time: datetime) -> bool:  # NOSONAR
+    """Whether the dictation list shows this submission (``is_showable_in_ui``): an error to show, a finished
+    submission, or older than five minutes. The one rule: ``GET /transcriptions-metadata`` and the hearing summary
+    (``domain/hearing_summary.py``) both call it, so a submission being created is not a row for a moment and then
+    a different one. Needs ``minute_versions`` and ``transcription_jobs`` loaded."""
     try:
         # Any minute versions have error messages (show for user awareness of errors)
         if transcription.minute_versions and any(
@@ -336,8 +360,7 @@ def _is_transcription_showable(transcription: Transcription, current_time: datet
                 if transcription.created_datetime.tzinfo is None
                 else transcription.created_datetime
             )
-            five_minutes_in_seconds = 300
-            if (current_time - created_dt).total_seconds() > five_minutes_in_seconds:
+            if (current_time - created_dt).total_seconds() > SHOWABLE_AFTER_SECONDS:
                 return True
 
         return False
@@ -346,6 +369,10 @@ def _is_transcription_showable(transcription: Transcription, current_time: datet
         # Type only, no stack: this runs once per row of a transcription list.
         logger.warning("Transcription visibility check failed (%s)", type(e).__name__)
         return True
+
+
+# The name this rule had before the summary used it; tests and callers outside the module may still use it.
+_is_transcription_showable = is_transcription_showable
 
 
 def _extract_unique_speakers(transcription: Transcription) -> list[str]:
@@ -387,7 +414,8 @@ def fetch_transcriptions_metadata(user_id: UUID, tz, jurisdiction_id: UUID) -> l
                 title=t.title or "",
                 created_datetime=pytz.utc.localize(t.created_datetime).astimezone(tz),
                 updated_datetime=(pytz.utc.localize(t.updated_datetime).astimezone(tz) if t.updated_datetime else None),
-                is_showable_in_ui=_is_transcription_showable(t, current_time),
+                is_showable_in_ui=is_transcription_showable(t, current_time),
+                hearing_id=t.hearing_id,
                 speakers=_extract_unique_speakers(t),
                 tags=[tag.name for tag in (t.tags or [])],
                 document_blob_path=t.transcription_jobs[0].s3_audio_url

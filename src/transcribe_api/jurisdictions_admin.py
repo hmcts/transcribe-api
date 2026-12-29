@@ -5,6 +5,7 @@ routes_dictation_privileged.py), with the functions here. Locally, or where a po
 can be reached, the same from the command line:
 
     python -m transcribe_api.jurisdictions_admin list
+    python -m transcribe_api.jurisdictions_admin settings-report [--json]
     python -m transcribe_api.jurisdictions_admin put ET --name "Employment Tribunal" < et.json
     python -m transcribe_api.jurisdictions_admin put ET --name "Employment Tribunal" --stage live \
         --signed-off-by "Service lead's name" < et.json
@@ -17,6 +18,12 @@ assignment endpoints (api/routes_admin_users.py, DIAAT-383); the command line no
 
 DIAAT-347: a jurisdiction is switched on for everyone (``live``) only with the service lead's
 sign-off recorded (``--signed-off-by``): set_stage, which templates use too.
+
+DIAAT-547 (D36): ``settings-report`` is the dry run of migration 0027, which copies each
+jurisdiction's case reference name and dictation guidance into the new settings. It prints, per
+jurisdiction, the old values, what the new settings would be and what a person must look at (a blank
+or generic case reference name, a value over the new maximum), and writes nothing. Run it in AAT before
+the migration runs there.
 
 DIAAT-348: every save is kept as a version (setting_history.py), and an earlier one's
 content can be saved again (restore_jurisdiction).
@@ -41,13 +48,24 @@ if TYPE_CHECKING:
 from transcribe_api import setting_history
 from transcribe_api.domain.auth.permissions import ROLE_JURISDICTION_ADMIN as ASSIGNED_ADMIN
 from transcribe_api.domain.jurisdictions import (
+    CASE_REFERENCE_WORDING_KEY,
+    DICTATION_GUIDANCE_WORDING_KEY,
+    MAX_CASE_REFERENCE_LENGTH,
+    MAX_DICTATION_GUIDANCE_LENGTH,
+    NEW_SETTING_KEYS,
     STAGE_DRAFT,
     STAGE_LIVE,
     STAGES,
     WORDING_KEYS,
     JurisdictionSettings,
+    keep_unsent,
+    mirror_pairs,
+    new_settings_record,
     parse_settings,
     readiness_problems,
+    reconcile_pairs,
+    resolved_settings,
+    stored_settings,
 )
 from transcribe_api.domain.models_dictation import Jurisdiction, JurisdictionTemplate, RoleAssignment
 
@@ -198,7 +216,8 @@ def put_jurisdiction(
     jurisdiction. So are the stage, the display name and the service (blank: none).
 
     It leaves draft only when it is ready (NotReadyError): its required screen wording set,
-    and an administrator assigned. It goes live only with ``sign_off`` (NotSignedOffError,
+    what a case reference is called (the new setting, else the old key), and an administrator
+    assigned. It goes live only with ``sign_off`` (NotSignedOffError,
     set_stage).
 
     ``expected_version``: the version the caller edited ("" for a new one). If the
@@ -211,7 +230,7 @@ def put_jurisdiction(
         msg = f"The stage must be one of {', '.join(STAGES)}"
         raise AdminError(msg)
     try:
-        validated = JurisdictionSettings.model_validate(settings).model_dump(mode="json")
+        checked = JurisdictionSettings.model_validate(settings)
     except ValueError as exc:
         msg = f"Invalid settings: {exc}"
         raise AdminError(msg) from None
@@ -225,13 +244,19 @@ def put_jurisdiction(
             else f"{code} was changed by someone else meanwhile; load it again"
         )
         raise ConflictError(msg)
+    # The settings as they are to be stored: a new setting the body does not send keeps its
+    # stored value (a page from before cannot erase it), then each (new, old) pair is
+    # mirrored (D36).
+    stored = parse_settings(None if row is None else row.settings, code)
+    final = mirror_pairs(stored, keep_unsent(settings, checked, stored))
+    validated = stored_settings(final)
     if created:
         row = Jurisdiction(code=code, name=name, settings=validated, enabled=True, stage=STAGE_DRAFT)
     else:
         setting_history.catch_up(session, row)
     if stage is not None and stage != STAGE_DRAFT and row.stage == STAGE_DRAFT:
         admins = 0 if created else _admin_count(session, row.id)
-        problems = readiness_problems(JurisdictionSettings.model_validate(validated), admin_count=admins)
+        problems = readiness_problems(final, admin_count=admins)
         if problems:
             session.rollback()  # the lock
             raise NotReadyError(code, problems)
@@ -259,6 +284,11 @@ def put_jurisdiction(
         msg = f"{code} already exists"
         raise ConflictError(msg) from None
     return f"{'Created' if created else 'Updated'} {code}"
+
+
+def _without_new_keys(settings: dict | None) -> dict:
+    """A row's settings as stored, less the new settings (which a save writes afresh)."""
+    return {key: value for key, value in (settings or {}).items() if key not in NEW_SETTING_KEYS}
 
 
 class WordingSaved(NamedTuple):
@@ -295,8 +325,20 @@ def set_wording(
         raise AdminError(msg) from None
     kept = {key: text for key, text in trimmed.items() if text}
     before = dict((row.settings or {}).get("wording") or {})
+    # An old key that changed is copied to its new setting (D36), which is otherwise kept.
+    stored = parse_settings(row.settings, row.code)
+    final = mirror_pairs(
+        stored,
+        JurisdictionSettings.model_construct(
+            wording=kept,
+            features=stored.features,
+            case_reference=stored.case_reference,
+            dictation_stop_guidance=stored.dictation_stop_guidance,
+        ),
+    )
+    kept = final.wording
     setting_history.catch_up(session, row)
-    row.settings = {**(row.settings or {}), "wording": kept}
+    row.settings = {**_without_new_keys(row.settings), "wording": kept, **new_settings_record(final)}
     row.updated_datetime = datetime.now(UTC)
     session.add(row)
     setting_history.record(session, row, saved_by)
@@ -335,7 +377,9 @@ def restore_jurisdiction(
     row.name = snapshot.get("name") or row.name
     row.display_name = snapshot.get("display_name")
     row.service = snapshot.get("service")
-    row.settings = validated.model_dump(mode="json")
+    # A version from before the new settings has none: the old keys stay the source until
+    # they are set again (D36).
+    row.settings = stored_settings(reconcile_pairs(validated))
     row.updated_datetime = datetime.now(UTC)
     session.add(row)
     setting_history.record(session, row, saved_by, restored_from=number)
@@ -371,6 +415,8 @@ def jurisdictions_overview(session: Session) -> list[dict]:
             "sign_off": sign_off_record(row),
             "enabled": row.enabled,
             "settings": row.settings,
+            # D36: the four settings as the screens read them (new, else the old key).
+            "resolved_settings": resolved_settings(parse_settings(row.settings, row.code)).model_dump(),
             "member_count": counts.get(row.id, 0),
             "problems": readiness_problems(parse_settings(row.settings, row.code), admin_count=admins.get(row.id, 0)),
             "version": version(row),
@@ -390,6 +436,86 @@ def list_jurisdictions(session: Session) -> str:
     return "\n".join(lines) or "No jurisdictions"
 
 
+# Words that say nothing about a jurisdiction's own name for a case reference (compared in lower case).
+GENERIC_CASE_REFERENCE_NAMES = ("title", "case reference", "record")
+
+# Flags of settings_report; the words are the same as the migration's (0027), which a test holds equal.
+FLAG_BLANK_NAME = "blank_case_reference_name"
+FLAG_GENERIC_NAME = "generic_case_reference_name"
+FLAG_LONG_NAME = "case_reference_name_too_long"
+FLAG_LONG_GUIDANCE = "dictation_guidance_too_long"
+FLAG_MESSAGES = {
+    FLAG_BLANK_NAME: "Case reference name is blank: a person must choose it before the jurisdiction can leave Draft.",
+    FLAG_GENERIC_NAME: "Case reference name is a generic word: a person should confirm what this jurisdiction calls it.",
+    FLAG_LONG_NAME: (
+        f"Case reference name is over {MAX_CASE_REFERENCE_LENGTH} characters: left blank, "
+        "a person must choose a shorter one."
+    ),
+    FLAG_LONG_GUIDANCE: (
+        f"Dictation guidance is over {MAX_DICTATION_GUIDANCE_LENGTH} characters: left blank, a person must shorten it."
+    ),
+}
+
+
+def settings_report(session: Session) -> list[dict]:
+    """The dry run of migration 0027: per jurisdiction, the old ``records.column_title`` and
+    ``alerts.speech_lost_guidance``, what the new settings would be, and a flag for each thing a
+    person must look at. Reads only: nothing is written, and nothing is invented (a blank stays
+    blank, a value too long for the new setting is left blank and flagged, never truncated)."""
+    report = []
+    for row in session.exec(select(Jurisdiction).order_by(Jurisdiction.code)).all():
+        stored = row.settings if isinstance(row.settings, dict) else {}
+        current = parse_settings(stored, row.code)
+        old_name = current.wording.get(CASE_REFERENCE_WORDING_KEY, "").strip()
+        old_guidance = current.wording.get(DICTATION_GUIDANCE_WORDING_KEY, "").strip()
+        name, guidance = current.case_reference.name, current.dictation_stop_guidance
+        flags: list[str] = []
+        if not name and len(old_name) > MAX_CASE_REFERENCE_LENGTH:
+            flags.append(FLAG_LONG_NAME)
+        elif not name:
+            name = old_name
+        if not name:
+            if FLAG_LONG_NAME not in flags:
+                flags.append(FLAG_BLANK_NAME)
+        elif name.lower() in GENERIC_CASE_REFERENCE_NAMES:
+            flags.append(FLAG_GENERIC_NAME)
+        if not guidance and len(old_guidance) > MAX_DICTATION_GUIDANCE_LENGTH:
+            flags.append(FLAG_LONG_GUIDANCE)
+        elif not guidance:
+            guidance = old_guidance
+        report.append(
+            {
+                "code": row.code,
+                "stage": row.stage,
+                "old": {"records.column_title": old_name, "alerts.speech_lost_guidance": old_guidance},
+                "new": {
+                    "case_reference": {"name": name, "example": current.case_reference.example},
+                    "dictation_stop_guidance": guidance,
+                },
+                "flags": flags,
+            }
+        )
+    return report
+
+
+def format_settings_report(report: list[dict]) -> str:
+    """``settings_report`` for a person to read, ending with how many jurisdictions need a look."""
+    if not report:
+        return "No jurisdictions"
+    lines = []
+    for entry in report:
+        old, new = entry["old"], entry["new"]
+        lines.append(
+            f"{entry['code']} ({entry['stage']}): case reference name {old['records.column_title']!r}"
+            f" -> {new['case_reference']['name']!r}; dictation guidance"
+            f" {old['alerts.speech_lost_guidance']!r} -> {new['dictation_stop_guidance']!r}"
+        )
+        lines.extend(f"  {entry['code']}: {FLAG_MESSAGES[flag]}" for flag in entry["flags"])
+    flagged = sum(1 for entry in report if entry["flags"])
+    lines.append(f"{flagged} of {len(report)} jurisdiction(s) need a person to look. Nothing was written.")
+    return "\n".join(lines)
+
+
 def _read_settings() -> dict:
     try:
         return json.loads(sys.stdin.read())
@@ -402,6 +528,10 @@ def run(argv: list[str], session: Session) -> str:
     parser = argparse.ArgumentParser(prog="python -m transcribe_api.jurisdictions_admin", description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("list")
+    report = commands.add_parser(
+        "settings-report", help="the dry run of the four-settings migration (0027); writes nothing"
+    )
+    report.add_argument("--json", action="store_true", help="as JSON")
     put = commands.add_parser("put", help="create or update a jurisdiction; its settings (JSON) on standard input")
     put.add_argument("code")
     put.add_argument("--name", required=True)
@@ -416,6 +546,9 @@ def run(argv: list[str], session: Session) -> str:
 
     if args.command == "list":
         return list_jurisdictions(session)
+    if args.command == "settings-report":
+        entries = settings_report(session)
+        return json.dumps(entries, indent=2) if args.json else format_settings_report(entries)
     if args.command == "put":
         return put_jurisdiction(
             session,

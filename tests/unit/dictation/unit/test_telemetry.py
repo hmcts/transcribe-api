@@ -57,7 +57,8 @@ def test_scripts_without_main_still_log_info_redacted():
     root = Path(__file__).resolve().parents[4]
     code = "from transcribe_api.runtime.logger import logger; logger.info('cleanup for %s on PA_50123_2024', 'judge@justice.gov.uk')"
     env = {k: v for k, v in os.environ.items() if k != "APPLICATIONINSIGHTS_CONNECTION_STRING"}
-    env["PYTHONPATH"] = str(root / "src")
+    # The source first, then what the run was given (a library path the interpreter needs is not dropped).
+    env["PYTHONPATH"] = os.pathsep.join(filter(None, [str(root / "src"), os.environ.get("PYTHONPATH")]))
     result = subprocess.run(
         [sys.executable, "-c", code],
         cwd=root,

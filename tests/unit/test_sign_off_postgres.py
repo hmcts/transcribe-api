@@ -107,9 +107,8 @@ def test_a_template_switched_off_by_the_previous_release_needs_a_fresh_sign_off(
     previous_release(fresh_postgres, off, id=template_id)
     assert state(fresh_postgres, "jurisdiction_template", template_id) == ("draft", None, False)
     with Session(fresh_postgres) as session:
-        assert (
-            jurisdiction_templates.template_record(session.get(JurisdictionTemplate, template_id))["stage"] == "draft"
-        )
+        row = session.get(JurisdictionTemplate, template_id)
+        assert jurisdiction_templates.record_of(session, "ET", row)["stage"] == "draft"
 
     on = "UPDATE jurisdiction_template SET enabled = true WHERE id = :id"
     with pytest.raises(IntegrityError, match="ck_jurisdiction_template_enabled_is_live"):

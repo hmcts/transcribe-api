@@ -32,6 +32,7 @@ legal-wording routes).
 |---|---|---|---|---|---|
 | app.access, context.switch, access.request | yes | yes | yes | yes | |
 | dictation.use, recording.upload, recording.own, documents.export, recording.audit.read | yes | | | | |
+| hearing.own (DIAAT-547: the caller's own hearing records and hearing summary; not `dictation.use`, so it does not depend on the dictation switch. The four live-draft and submission routes declare it next to `dictation.use`, and only while the flag `hearing_draft_routes` is on: see "Draft and submission routes (D34)") | yes | | | | |
 | document_content.read | yes | yes | | | |
 | document_content.write, legal_text.manage | | yes | | | |
 | admin.access | | yes | yes | yes | yes |
@@ -148,9 +149,12 @@ the shared routes.)
 | `PUT` | `/api/admin/jurisdictions/{code}` | `jurisdictions.manage` (creating, renaming, enabling or disabling, moving between stages, display name and service: and `jurisdiction.create`) | JSA |
 | `GET` | `/api/admin/jurisdictions/{code}/templates` | `templates.manage` (DIAAT-344: uploaded Word templates; in the caller's jurisdiction) | JA |
 | `POST` | `/api/admin/jurisdictions/{code}/templates` | `templates.manage` | JA |
+| `POST` | `/api/admin/jurisdictions/{code}/templates/inspect` | `templates.manage` (DIAAT-563: says what is in a Word file; creates nothing) | JA |
 | `PUT` | `/api/admin/jurisdictions/{code}/templates/{template_id}` | `templates.manage` | JA |
 | `GET` | `/api/admin/jurisdictions/{code}/templates/{template_id}/form` | `templates.manage` | JA |
 | `POST` | `/api/admin/jurisdictions/{code}/templates/{template_id}/preview` | `templates.manage` | JA |
+| `POST` | `/api/admin/jurisdictions/{code}/templates/{template_id}/preview-blocks` | `templates.manage` (DIAAT-563: the preview's document for the screen; same body and permission as `.../preview`; creates nothing) | JA |
+| `POST` | `/api/admin/jurisdictions/{code}/templates/{template_id}/revision/discard` | `templates.manage` (DIAAT-563: throws away the version in progress; 409 when there is none) | JA |
 | `DELETE` | `/api/admin/jurisdictions/{code}/templates/{template_id}` | `templates.manage` (a draft only: 409 `template_not_draft` otherwise, DIAAT-528) | JA |
 | `GET` | `/api/admin/jurisdictions/{code}/wording` | `jurisdiction.wording.edit` | JSA |
 | `PUT` | `/api/admin/jurisdictions/{code}/wording` | `jurisdiction.wording.edit` | JSA |
@@ -193,6 +197,7 @@ the shared routes.)
 | `POST` | `/api/v1/hearings/{hearing_id}/ask` | `recording.own` | Judge |
 | `GET` | `/api/v1/ask/speech-token` | `recording.own` | Judge |
 | `GET` | `/api/v1/hearings/{hearing_id}/history` | `recording.audit.read` | Judge (the owner) |
+| `GET` | `/api/v1/hearings/{hearing_id}/transcript-export` | `recording.own` | Judge |
 | `GET` | `/health` | (exempt: public) | - |
 
 ### The exemptions (the whole list)
@@ -311,6 +316,105 @@ document templates.
 
 Pre-migration jobs with no `user_id` were visible, and changeable, only to a SystemAdministrator. With the bypass gone nobody can list or read them
 (`list_jobs_paginated` requires an owner; `_check_job_access` answers 404). The data is untouched. DIAAT-397 decides whether to assign or delete them.
+
+## Draft and submission routes (D34, DIAAT-547)
+
+`GET`, `PUT` and `DELETE /api/live-draft` and `POST /api/live-transcription/submission` declare two permissions, `dictation.use` and `hearing.own`
+(`authorisation.DRAFT_PERMISSIONS`, the dependency `require_draft_permission`), so that Details (Phase 2a of the Bench Notes redesign) works for a
+judge who only uploads recordings, in an environment where dictation is off. Only a Judge holds `hearing.own`. The rule is gated by the flag
+`hearing_draft_routes` (default off), because a Judge holds both permissions and declaring both would otherwise open these routes in production on deploy:
+
+| `hearing_draft_routes` | dictation | Judge | any other role |
+|---|---|---|---|
+| off | on | allowed | `permission_denied` |
+| off | off | `dictation_disabled` (audited, as DIAAT-388) | `permission_denied` |
+| on | on | allowed | `permission_denied` |
+| on | off | allowed | `permission_denied` |
+
+With the flag off `hearing.own` is ignored on these four routes for every caller, so the refusals and their audit rows (`required_roles` shows
+`dictation.use` alone) are what they were before. Nothing else changes: the speech token, `generate-realtime-summary`, `transcriptions*`,
+`langfuse/*`, `upload-audio` and `get-upload-url` stay `dictation.use` only (the speech token needs its own fix, DIAAT-531), and the submission's own
+validations are untouched. The routes Details also needs, `GET /api/jurisdictions/templates`, `.../templates/{id}/revisions/{revision}` and
+`GET /api/jurisdictions/current`, are not behind the dictation switch. **Turning the flag on in production lets recording-only judges use the Submit
+hearing flow (a Word file written to blob storage)**: a product decision for the day.
+
+## Hearing records (DIAAT-554, D30)
+
+`POST`, `GET` and `PATCH /api/hearing-records` (and `GET /api/hearing-records/{id}`, `GET /api/hearing-records/last-template`) declare `hearing.own`
+**alone**, never `dictation.use`, so they work with dictation off (D34) and in a jurisdiction without recordings. They are a dictation-area router
+(not under `/api/v1`, nor `/api/hearings`, which the web's Caddy sends to Next). `POST` and `PATCH` answer 404 `hearing_records_off` unless the flag
+`hearing_records` is in effect (with the D38 retention guard); `GET` of a hearing works whatever it says. Someone else's hearing, a job from before
+owners and another jurisdiction's are the same 404 as an unknown id, recorded as an `ACCESS_DENIED` row (actor, record, `ownership_violation` or
+`jurisdiction_blocked`); nobody, a SystemAdministrator included, reads another judge's hearing (DIAAT-389). Bodies are read from
+`application/octet-stream` or `application/json` by `api/request_body.py` so the WAF lets a reference through (`POST /api/hearing-records/matches` too: see Match suggestions).
+
+### The hearing summary (DIAAT-549b, D29)
+
+`GET /api/hearing-summary` declares `hearing.own` **alone**, in the same dictation-area router, and needs no flag (it is read-only and stores
+nothing). It returns only the caller's own rows in the jurisdiction they work in, whatever role they hold: a SystemAdministrator or a
+JurisdictionAdministrator holds no `hearing.own` and is refused (DIAAT-389). It never reads the dictation permission, but it reads the dictation
+**switch**: while `dictation_enabled` is off no dictation row, and no dictation linked to a hearing, is in the answer (R4), so it is not a way round
+what `GET /api/transcriptions-metadata` refuses (DIAAT-388). It is not audited as a view, as the hearing list is not.
+
+### Linking a dictation to a hearing (DIAAT-554 part c, D2, D20)
+
+`PUT` and `DELETE /api/hearing-records/{hearing_id}/dictations/{transcription_id}` declare `hearing.own` alone, as the rest of the router. They link and
+unlink one of the caller's dictations: **a judge's confirm, never automatic** (a matching case reference only suggests; nothing links by itself, and the
+backfill of `transcription.reference_key` links nothing). `PUT` needs the flag `hearing_records` (404 `hearing_records_off`); `DELETE` works whatever the
+flag says, so a judge can always undo a link. Both the hearing and the dictation must be the caller's and in the jurisdiction they work in: otherwise 404,
+the same as an unknown id, and a refusal is recorded (`ACCESS_DENIED`; for the dictation `transcription` / `write`, ownership or jurisdiction). A dictation
+linked to **another** hearing is not moved: 409 `already_linked` with that hearing's id (unlink it first). `PUT` on one already linked to this hearing is 200
+with no change and no audit row; `DELETE` on one not linked to this hearing is 404 `not_linked`. `hearing.link` / `hearing.unlink` audit rows
+(`detail`: `kind` `dictation`, `transcription_id`, `from_hearing`, `to_hearing`; UUIDs only, fail-open like every judge-data row) are written when something
+changed. Linking makes the hearing durable. A hearing may have several dictations (the most recently created is "the decision"; `GET` lists their ids,
+newest first). `transcription.hearing_id` is `ON DELETE SET NULL`: deleting a hearing never deletes a dictation. `POST /api/live-transcription/submission`
+takes an optional `hearing_id` (same rules; with the flag off it is refused first, before anything is rendered or stored) and always stores the
+normalised case reference. `POST /api/transcriptions` can neither link nor unlink: the two columns are the server's.
+
+### A hearing's workspace: notes, My notes and Details answers (DIAAT-554 part d, D30, D38)
+
+`GET`, `PUT` and `DELETE /api/hearing-records/{hearing_id}/workspace` declare `hearing.own` alone, as the rest of the router. They keep what `GET`/`PUT`/`DELETE
+/api/live-draft` keep for 24 hours (the dictated `transcript` and `form_data`: the notes, the template answers) for good, with the hearing, in the table
+`hearing_workspace` (one row per hearing; it goes when the hearing is deleted). They do not read the dictation switch (D34).
+
+* **Flag.** `GET` and `PUT` need `hearing_records` and so its retention guard (D38): without it (or in a production environment without
+  `HEARING_RETENTION_AGREED`) they answer 404 `hearing_records_off` and nothing is read or written. `DELETE` works whatever the flag says (a judge can
+  always clear what is there).
+* **Whose.** The hearing must be the caller's, in the jurisdiction they work in: someone else's, another jurisdiction's and an unknown id are the same 404
+  `Hearing not found`, and a refusal is recorded (`ACCESS_DENIED`). A job from before hearings is stored as a hearing first. Nobody, a SystemAdministrator
+  included, reads another judge's notes (DIAAT-389).
+* **Save.** `PUT` `{transcript: object, form_data: object, base_revision?: int}` is `application/octet-stream` or `application/json` (the WAF, R2), at most
+  8 MB (413 `workspace_too_large`). It answers 200 `{revision, saved_at}`: revision 0 at the first save, +1 at each save. Without `base_revision` the last write
+  wins, exactly as `PUT /live-draft`; with one, a stored revision that differs (or no stored row) is 409 `workspace_changed` with the stored `revision` and
+  nothing is written. The save takes the same share lock on the jurisdiction's document content as a live draft's, so it cannot record a choice a Legal Text
+  Manager's deletion of a list item has just removed. It makes the hearing durable and counts as activity.
+* **Counts.** Every save also writes `notes_words`, `notes_sections` and `has_content` (counts and a boolean, never text) for the hearing list.
+* **Protecting what an answer needs.** A workspace never expires, so `jurisdiction_templates._live_forms` reads every workspace of the jurisdiction as it reads an
+  unexpired live draft: an item a stored answer chose cannot be deleted, and the template version the hearing is pinned to stays readable
+  (`list_usage`). The hearing's pin (`template_id`, `template_revision`) says which version the answers are for; the `template` part the web stored is not trusted.
+* **Audit.** `hearing.edit` with `kind` `workspace_created` when the row is first made and `workspace_cleared` when a clear deleted one; not one per autosave. Fail-open,
+  controlled values only.
+
+### Match suggestions (DIAAT-554 part e, D5, S-2.8)
+
+`POST /api/hearing-records/matches` with `{case_reference: string, exclude_hearing?: uuid}` declares `hearing.own` alone (declared before `/{hearing_id}`, or `matches` would
+be read as a malformed id). It suggests up to ten of the caller's own hearings in the jurisdiction they work in whose case reference equals the typed one once
+both are normalised (trimmed, case-folded, spacing and punctuation ignored), newest first, each `{hearing_id, case_reference, day_count, day_dates,
+recording_state, has_dictation, created_at}`. It is read-only: nothing is written, audited or merged (D2), and the judge chooses.
+
+* **A POST so the reference is in a body, not the URL (gate B1).** The web asks on every 300 ms pause in typing; as a query string the reference would be in Front Door
+  and uvicorn access logs. The body is `application/octet-stream` (or `application/json`) read by `api/request_body.py` (R2), at most 16 KB (413), 415 for another
+  `Content-Type`, 422 for an invalid body (no input echoed; an unknown field is refused; `case_reference` up to 1000 characters, and an empty one or one with nothing left
+  after normalising is `[]`, not an error). **WAF allow-rule note:** Front Door's WAF lets `application/octet-stream` through (`api/request_body.py`), as for the template save and the other hearing-record bodies, so nothing path-specific is added here; the WAF is configured in azure-platform-terraform, not this repo, so any rule or exclusion that names the old `GET /api/hearing-records/matches` (or its `case_reference` query argument) must be changed to `POST /api/hearing-records/matches` there, and a request log or WAF rule that matched on that query string can be dropped.
+  There is no `GET` form any more (`GET /api/hearing-records/matches` is read as a malformed `{hearing_id}`, 422). Still no audit row: a search over the caller's own list.
+
+* **Flag.** Needs `hearing_records` and so its retention guard (D38): 404 `hearing_records_off` without it.
+* **Whose.** Every query is by owner and jurisdiction, so another judge's hearing and another jurisdiction's are neither returned nor counted (DIAAT-389,
+  S-2.8). `exclude_hearing` only filters; it is not checked as a record, so it says nothing about whose a hearing is.
+* **What is compared.** The stored `reference_key`; for a hearing with none stored yet (not backfilled) the key of the reference the judge sees, worked out
+  here and never written back; and for a job from before hearings (no `hearing_id`, P-5) the key of its shown reference, with the job's id as the hearing id.
+* **Switches.** With `dictation_enabled` off no hearing says it has a dictation (R4); in a jurisdiction without `hearing_recordings` a hearing that has a
+  recording day is left out, as the hearing read and the summary do.
 
 ## Dictation off-switch (DIAAT-388)
 

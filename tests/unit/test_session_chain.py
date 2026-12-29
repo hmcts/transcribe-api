@@ -17,6 +17,7 @@ import pytest
 
 from tests.unit import auth_fixtures as af
 from tests.unit.admin_fixtures import ADMIN, JUDGE, make_world
+from tests.unit.flag_helpers import flags_on
 from transcribe_api.domain.auth import app_token
 
 pytestmark = pytest.mark.real_jurisdictions
@@ -156,3 +157,25 @@ def test_a_token_without_exp_is_refused_whatever_else_it_says(world):
     with pytest.raises(app_token.AppTokenError):
         app_token.verify(forged)
     assert world.client.get("/api/me/permissions", headers=bearer(forged)).status_code == 401
+
+
+def test_a_context_change_under_the_union_is_a_re_mint_like_any_other(world, clock, monkeypatch):
+    """backend-11: choosing a jurisdiction (no role) re-mints from the presenting token: it never outlives the
+    session, and the token still lists every pair the user holds."""
+    from transcribe_api.domain import feature_flags
+
+    flags_on(monkeypatch, "union_roles")
+    try:
+        person = world.person("Judge Admin", ("IAC", ADMIN), ("IAC", JUDGE), ("ET", JUDGE))
+        clock.at(-250)
+        first = person.sign_in().json()["token"]
+        assert claims(first)["ctx"] is None  # two jurisdictions: asked for the jurisdiction
+        clock.at(-100)
+        response = world.client.put("/api/me/context", headers=bearer(first), json={"jurisdiction": "IAC"})
+        assert response.status_code == 200, response.text
+        minted = claims(response.json()["token"])
+        assert minted["sess_exp"] == claims(first)["sess_exp"] == minted["exp"]
+        assert minted["ctx"] == {"jurisdiction": "IAC", "role": JUDGE}
+        assert {(a["jurisdiction"], a["role"]) for a in minted["assignments"]} == {("IAC", ADMIN), ("IAC", JUDGE), ("ET", JUDGE)}
+    finally:
+        feature_flags.invalidate_cache()

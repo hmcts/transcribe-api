@@ -1,15 +1,16 @@
 """Integration test: DIAAT-232's `alternatives` field round-trips through a
 real Postgres JSONB column, not just through in-memory model_dump/reconstruct.
 
-Requires a reachable Postgres (see docker-compose.yml's `postgres` service,
-or point DATABASE_CONNECTION_STRING at any scratch database) — skipped
-automatically otherwise, matching this suite's existing convention of unit
+Requires a throwaway Postgres: TEST_POSTGRES_URL, as for the other real-database tests (never
+DATABASE_CONNECTION_STRING, which the suite pins to localhost:5432, a developer's own database, and
+these tests TRUNCATE tables). Skipped automatically otherwise, matching this suite's existing convention of unit
 tests covering the JSONB round-trip in isolation for CI, with this file as
 the higher-fidelity check run manually against a real database.
 """
 
 from __future__ import annotations
 
+import os
 import uuid
 
 import pytest
@@ -51,23 +52,20 @@ def _db_available(url: str) -> bool:
             engine.dispose()
 
 
-_DB_URL = get_settings().DATABASE_CONNECTION_STRING
+# Only ever the throwaway Postgres this run was given. The suite's own DATABASE_CONNECTION_STRING is
+# pinned to localhost:5432 (tests/unit/conftest.py), which is a developer's database: the fixtures below
+# TRUNCATE tables on teardown, so they must never be pointed at it, not even to probe it.
+_DB_URL = os.getenv("TEST_POSTGRES_URL")
 _ENVIRONMENT = get_settings().ENVIRONMENT
-# The session fixture TRUNCATEs tables on teardown, so this test must never
-# run against anything but a throwaway/scratch database. Gate it on
-# ENVIRONMENT in {test, local} *as well as* DB reachability, so pointing
-# DATABASE_CONNECTION_STRING at a real (staging/prod) database can't wipe it
-# even by accident — a non-test environment simply skips before any truncate.
+# Gate on ENVIRONMENT in {test, local} as well, and probe only when TEST_POSTGRES_URL is set (`and`
+# short-circuits), so nothing opens a connection at collection time without a throwaway database.
 _IS_SCRATCH_ENV = _ENVIRONMENT in ("test", "local")
-# `and` short-circuits, so _db_available() (a bounded ~2s connect probe) is
-# only ever called in a scratch environment — a non-scratch environment
-# decides "skip" without opening any DB connection at collection time.
-_SHOULD_RUN = _IS_SCRATCH_ENV and _db_available(_DB_URL)
+_SHOULD_RUN = bool(_DB_URL) and _IS_SCRATCH_ENV and _db_available(_DB_URL)
 pytestmark = pytest.mark.skipif(
     not _SHOULD_RUN,
     reason=(
-        "Live-DB round-trip test only runs against a scratch database "
-        "(ENVIRONMENT in {test, local}) with a reachable Postgres"
+        "Live-DB round-trip test only runs against a throwaway Postgres "
+        "(TEST_POSTGRES_URL, ENVIRONMENT in {test, local}) that is reachable"
     ),
 )
 

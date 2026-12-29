@@ -6,7 +6,9 @@ BenchNotes token (api/routes_session.py: ``PUT /api/me/context``, ``GET /api/me/
 change it are gone.
 
 ``GET /api/jurisdictions/current`` is the active jurisdiction's own setup: what the web app
-loads once a context is chosen (its template, its features and its wording).
+loads once a context is chosen (its features, its wording, and its settings: the case
+reference name and example and the dictation guidance, each the new setting or else the old
+wording key it replaces).
 
 A jurisdiction's screen wording is edited only by the JurisdictionSuperAdministrator, from the
 Jurisdictions screen (``/api/admin/jurisdictions/{code}/wording``, DIAAT-406); the models it shares are
@@ -15,6 +17,7 @@ here.
 
 from __future__ import annotations
 
+from typing import Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Path, Response
@@ -30,6 +33,8 @@ from transcribe_api.domain.auth.dependencies_dictation import (
 from transcribe_api.domain.jurisdictions import (
     ActiveJurisdiction,
     JurisdictionFeatures,
+    ResolvedSettings,
+    resolved_settings,
 )
 from transcribe_api.runtime.db_connection import get_engine
 
@@ -44,7 +49,10 @@ class CurrentJurisdiction(BaseModel):
     # before, which read it.
     template: None = None
     features: JurisdictionFeatures
+    # Kept unchanged for pages from before the four settings (DIAAT-564).
     wording: dict[str, str]
+    # D36: the four settings, resolved: the new setting, else the old wording key it replaces.
+    settings: ResolvedSettings
 
 
 # A plain def: FastAPI runs it in the threadpool, as the lookup is synchronous.
@@ -64,6 +72,7 @@ def current_jurisdiction(
         name=active.current.shown_name,
         features=settings.features,
         wording=settings.wording,
+        settings=resolved_settings(settings),
     )
 
 
@@ -105,6 +114,8 @@ class TemplateFormField(BaseModel):
     # A Same as another box box repeating a question: that question's tag. The form
     # starts it with the answer given there; the judge can change it.
     same_as: str | None = None
+    # The headed section of the form the question is in; None: the default group.
+    group: str | None = None
     # DIAAT-526: Choose one or Choose several also offers "Other", for the judge's own
     # text: sent as the answer itself (a string, or one more entry in the list).
     other: bool = False
@@ -127,6 +138,11 @@ class AvailableTemplate(BaseModel):
     sections: list[TemplateSection]
     # DIAAT-339: this version of it, which a draft keeps and its submission names.
     revision: str
+    # Where the version offered is at, as stored: "test" is for the jurisdiction's test group and
+    # administrators only (DIAAT-347), "live" for every judge. Never "draft": a Draft is offered to
+    # no judge. Additive (DIAAT-547, New hearing): None when it is not known (an older stored
+    # version), and clients that do not read it are not affected.
+    stage: Literal["live", "test"] | None = None
 
 
 def template_forms(
@@ -166,6 +182,7 @@ def template_forms(
                     prefill=f.prefill,
                     hide_label=f.hide_label,
                     same_as=f.same_as,
+                    group=f.group,
                     other=f.other,
                 )
             )
@@ -181,6 +198,7 @@ def template_forms(
                 fields=form_fields,
                 sections=sections,
                 revision=template.revision,
+                stage=template.stage if template.stage in ("live", "test") else None,
             )
         )
     return result
@@ -195,10 +213,7 @@ def available_templates(
     fields each asks for: live ones, and those in test for its test group and
     administrators (DIAAT-347)."""
     with Session(get_engine()) as session:
-        templates = [
-            jurisdiction_templates.TemplateVersion.of(row)
-            for row in jurisdiction_templates.available_templates(session, active.id, user.id)
-        ]
+        templates = jurisdiction_templates.available_templates(session, active.id, user.id)
     # Outside the session: the content lists are read in their own.
     return template_forms(templates, active.id)
 

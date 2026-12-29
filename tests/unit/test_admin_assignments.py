@@ -15,6 +15,7 @@ from sqlmodel import Session, select
 
 from tests.unit import auth_fixtures as af
 from tests.unit.admin_fixtures import ADMIN, JUDGE, LTM, SUPER, SYSTEM, Person, make_world
+from tests.unit.flag_helpers import flags_on
 from transcribe_api.domain.models_dictation import RoleAssignment
 
 pytestmark = pytest.mark.real_jurisdictions
@@ -242,6 +243,92 @@ def test_a_jurisdiction_administrator_removes_its_own_judge_or_legal_text_manage
     removed = cast.jadmin_iac.delete(f"/api/admin/assignments/{given.json()['id']}", role=ADMIN, jurisdiction="IAC")
     assert removed.status_code == 204
     assert world.assignments_of(cast.jadmin_iac) == {("IAC", ADMIN)}
+
+
+# --- the union of roles (DIAAT-555, D1): the same rules over every role held where you act ----------------
+
+
+@pytest.fixture
+def union_on(monkeypatch):
+    from transcribe_api.domain import feature_flags
+
+    flags_on(monkeypatch, "union_roles")
+    assert feature_flags.is_union_roles_enabled() is True
+
+
+def test_under_the_union_nobody_removes_any_role_they_act_in(world, cast, union_on):
+    """BD-C: an administrator who is also a Judge and a LegalTextManager cannot remove any of the three."""
+    for role in (JUDGE, LTM):
+        assert assign(cast.jadmin_iac, cast.jadmin_iac, "IAC", role, as_role=ADMIN, at="IAC").status_code == 201
+    for held in (ADMIN, JUDGE, LTM):
+        assignment_id = _assignment_id(world, cast.jadmin_iac, "IAC", held)
+        for acting_as in (ADMIN, JUDGE, LTM):
+            removal = cast.jadmin_iac.delete(
+                f"/api/admin/assignments/{assignment_id}", role=acting_as, jurisdiction="IAC"
+            )
+            assert removal.status_code == 403, (held, acting_as, removal.text)
+            # Acting as the administrator or as another role of the union, the refusal is the self-removal rule
+            # (acting as Judge or LegalTextManager the union gives them the administrator's rights too).
+            assert code(removal) == "assignment_not_allowed"
+            assert removal.json()["detail"]["message"] == "You cannot remove the role you are acting in."
+    assert world.assignments_of(cast.jadmin_iac) == {("IAC", ADMIN), ("IAC", JUDGE), ("IAC", LTM)}
+
+
+def test_under_the_union_another_administrator_removes_the_role_and_a_role_held_elsewhere_is_not_acted_in(
+    world, cast, union_on
+):
+    assert assign(cast.jadmin_iac, cast.jadmin_iac, "IAC", JUDGE, as_role=ADMIN, at="IAC").status_code == 201
+    judge_id = _assignment_id(world, cast.jadmin_iac, "IAC", JUDGE)
+    other_admin = world.person("Second Admin", ("IAC", ADMIN))
+    removed = other_admin.delete(f"/api/admin/assignments/{judge_id}", role=ADMIN, jurisdiction="IAC")
+    assert removed.status_code == 204
+    assert world.assignments_of(cast.jadmin_iac) == {("IAC", ADMIN)}
+
+    # A role held in another jurisdiction is not one they act in, and not one they reach from here either.
+    elsewhere = world.person("Admin Here Judge There", ("IAC", ADMIN), ("ET", JUDGE))
+    et_judge = _assignment_id(world, elsewhere, "ET", JUDGE)
+    refused = elsewhere.delete(f"/api/admin/assignments/{et_judge}", role=ADMIN, jurisdiction="IAC")
+    assert refused.status_code == 403 and code(refused) == "jurisdiction_not_in_scope"
+    assert world.assignments_of(elsewhere) == {("IAC", ADMIN), ("ET", JUDGE)}
+
+
+def test_under_the_union_a_judge_who_is_also_an_administrator_assigns_and_lists_roles_as_an_administrator(
+    world, cast, union_on
+):
+    person = world.person("Judge And Admin", ("IAC", JUDGE), ("IAC", ADMIN))
+    listed = person.get("/api/admin/roles", role=JUDGE, jurisdiction="IAC")
+    assert listed.status_code == 200 and listed.json() == {"roles": [JUDGE, LTM], "tester_roles": [JUDGE, LTM]}
+    assert assign(person, cast.bob, "IAC", LTM, as_role=JUDGE, at="IAC").status_code == 201
+    assert assign(person, cast.bob, "IAC", ADMIN, as_role=JUDGE, at="IAC").status_code == 403
+    # A role in another jurisdiction gives nothing here.
+    assert assign(person, cast.bob, "ET", LTM, as_role=JUDGE, at="IAC").json()["detail"]["code"] == (
+        "jurisdiction_not_in_scope"
+    )
+
+
+def test_under_the_union_a_judge_and_legal_text_manager_without_the_administrator_role_assign_nothing(
+    world, cast, union_on
+):
+    person = world.person("Judge And Manager", ("IAC", JUDGE), ("IAC", LTM))
+    assert person.get("/api/admin/roles", role=JUDGE, jurisdiction="IAC").status_code == 403
+    assert assign(person, cast.bob, "IAC", JUDGE, as_role=LTM, at="IAC").status_code == 403
+
+
+def test_under_the_union_an_assignment_is_by_the_system_permission_only_in_the_system_context(union_on):
+    from tests.unit import union_fixtures as uf
+    from transcribe_api.domain import user_admin
+    from transcribe_api.domain.auth.app_token import Context
+
+    system = uf.system_administrator_who_holds_every_stored_role(
+        "dictation", acting=Context(None, SYSTEM), union_roles=True
+    )
+    assert user_admin._by_system_permission(system, SUPER) is True
+    in_iac = uf.system_administrator_who_holds_every_stored_role(
+        "dictation", acting=Context(uf.ACTING, JUDGE), union_roles=True
+    )
+    # Acting in a jurisdiction they have none of the system's permissions, whatever the union holds.
+    assert user_admin._by_system_permission(in_iac, JUDGE) is False
+    assert user_admin._by_system_permission(in_iac, SUPER) is False
 
 
 # --- giving yourself a role: the same rules as giving it to anyone else (DIAAT-406) ----------------------

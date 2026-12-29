@@ -13,6 +13,21 @@
   "DELETE /api/admin/jurisdictions/{code}/templates/{template_id}": [
     "JurisdictionAdministrator"
   ],
+  "DELETE /api/decisions/{hearing_id}/blocks/{tag}/edit": [
+    "Judge"
+  ],
+  "DELETE /api/decisions/{hearing_id}/quotes/{quote_id}": [
+    "Judge"
+  ],
+  "DELETE /api/hearing-records/{hearing_id}": [
+    "Judge"
+  ],
+  "DELETE /api/hearing-records/{hearing_id}/dictations/{transcription_id}": [
+    "Judge"
+  ],
+  "DELETE /api/hearing-records/{hearing_id}/workspace": [
+    "Judge"
+  ],
   "DELETE /api/live-draft": [
     "Judge"
   ],
@@ -93,6 +108,18 @@
     "JurisdictionSuperAdministrator",
     "SystemAdministrator"
   ],
+  "GET /api/decisions/{hearing_id}": [
+    "Judge"
+  ],
+  "GET /api/decisions/{hearing_id}/document": [
+    "Judge"
+  ],
+  "GET /api/decisions/{hearing_id}/versions": [
+    "Judge"
+  ],
+  "GET /api/decisions/{hearing_id}/versions/{number}": [
+    "Judge"
+  ],
   "GET /api/download": [
     "Judge"
   ],
@@ -101,6 +128,18 @@
   ],
   "GET /api/healthcheck/azure-storage": [
     "SystemAdministrator"
+  ],
+  "GET /api/hearing-records/last-template": [
+    "Judge"
+  ],
+  "GET /api/hearing-records/{hearing_id}": [
+    "Judge"
+  ],
+  "GET /api/hearing-records/{hearing_id}/workspace": [
+    "Judge"
+  ],
+  "GET /api/hearing-summary": [
+    "Judge"
   ],
   "GET /api/jurisdictions/current": [
     "Judge",
@@ -184,6 +223,9 @@
   "GET /api/v1/hearings/{hearing_id}/history": [
     "Judge"
   ],
+  "GET /api/v1/hearings/{hearing_id}/transcript-export": [
+    "Judge"
+  ],
   "GET /api/v1/jobs": [
     "Judge"
   ],
@@ -200,6 +242,9 @@
     "JurisdictionAdministrator",
     "JurisdictionSuperAdministrator",
     "SystemAdministrator"
+  ],
+  "PATCH /api/hearing-records/{hearing_id}": [
+    "Judge"
   ],
   "PATCH /api/v1/hearings/{hearing_id}/case-reference": [
     "Judge"
@@ -245,10 +290,19 @@
   "POST /api/admin/jurisdictions/{code}/templates/from-base": [
     "JurisdictionAdministrator"
   ],
+  "POST /api/admin/jurisdictions/{code}/templates/inspect": [
+    "JurisdictionAdministrator"
+  ],
   "POST /api/admin/jurisdictions/{code}/templates/{template_id}/history/{number}/restore": [
     "JurisdictionAdministrator"
   ],
   "POST /api/admin/jurisdictions/{code}/templates/{template_id}/preview": [
+    "JurisdictionAdministrator"
+  ],
+  "POST /api/admin/jurisdictions/{code}/templates/{template_id}/preview-blocks": [
+    "JurisdictionAdministrator"
+  ],
+  "POST /api/admin/jurisdictions/{code}/templates/{template_id}/revision/discard": [
     "JurisdictionAdministrator"
   ],
   "POST /api/admin/users/{user_id}/deactivate": [
@@ -259,6 +313,21 @@
     "JurisdictionAdministrator",
     "JurisdictionSuperAdministrator"
   ],
+  "POST /api/decisions/document": [
+    "Judge"
+  ],
+  "POST /api/decisions/preview": [
+    "Judge"
+  ],
+  "POST /api/decisions/{hearing_id}/quotes": [
+    "Judge"
+  ],
+  "POST /api/decisions/{hearing_id}/status": [
+    "Judge"
+  ],
+  "POST /api/decisions/{hearing_id}/versions/{number}/restore": [
+    "Judge"
+  ],
   "POST /api/generate-or-edit-minutes": [
     "Judge"
   ],
@@ -266,6 +335,12 @@
     "Judge"
   ],
   "POST /api/get-upload-url": [
+    "Judge"
+  ],
+  "POST /api/hearing-records": [
+    "Judge"
+  ],
+  "POST /api/hearing-records/matches": [
     "Judge"
   ],
   "POST /api/langfuse/score": [
@@ -360,6 +435,18 @@
   ],
   "PUT /api/admin/jurisdictions/{code}/wording": [
     "JurisdictionSuperAdministrator"
+  ],
+  "PUT /api/decisions/{hearing_id}": [
+    "Judge"
+  ],
+  "PUT /api/decisions/{hearing_id}/blocks/{tag}": [
+    "Judge"
+  ],
+  "PUT /api/hearing-records/{hearing_id}/dictations/{transcription_id}": [
+    "Judge"
+  ],
+  "PUT /api/hearing-records/{hearing_id}/workspace": [
+    "Judge"
   ],
   "PUT /api/live-draft": [
     "Judge"

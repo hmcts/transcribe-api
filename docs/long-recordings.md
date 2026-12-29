@@ -227,8 +227,8 @@ conversion), or by the worker for a job that was deferred.
   **Limitation**: the same person is a separate speaker in each part until the clerk renames them, and the service does not try to
   match speakers between parts (an overlap-and-match heuristic was considered and left out: it needs a measured accuracy before it
   can be trusted). Cutting at silences such as adjournments helps, because roles often change there anyway.
-  There is no Word or other export of a recording's transcript in this service or in the web app (the only export is the audio
-  download, `audio.export`), so the labels reach no template.
+  A hearing's transcript can be exported as Word or text with `GET /api/v1/hearings/{id}/transcript-export` (DIAAT-561, behind the
+  `transcript_export` flag; the speakers' current names, so the labels of the parts appear in the file as the clerk named them).
 
 | Setting | Default | Meaning |
 |---|---|---|

@@ -25,12 +25,17 @@ Claims::
                  ``sysadmin`` claim beyond one lifetime after the last Entra verification
     sysadmin     true when the Entra ``roles`` claim held SystemAdministrator at mint
                  time; never read from the database. Needed for a SystemAdministrator context
-    assignments  [{"jurisdiction": "ET" | null, "role": "Judge"}, ...]
-    ctx          {"jurisdiction": "ET" | null, "role": "Judge"}, or null until chosen
+    assignments  [{"jurisdiction": "ET" | null, "role": "Judge"}, ...]: every pair the user holds
+                 (also with ``union_roles``, so the previous release reads the token, and the roles that
+                 apply in a jurisdiction are known without a database read)
+    ctx          {"jurisdiction": "ET" | null, "role": "Judge"}, or null until chosen. With ``union_roles``
+                 on the role is the primary one of those held in the jurisdiction (Judge, then
+                 JurisdictionAdministrator, then LegalTextManager): no claim was added for the others
     name         display name (informational; never used to authorise)
 
 Permissions are not in the token: they are derived from ``ctx.role`` (and, for a
-SystemAdministrator context, ``sysadmin``: domain/auth/permissions.py).
+SystemAdministrator context, ``sysadmin``: domain/auth/permissions.py), or, with ``union_roles`` on,
+from every role of ``assignments`` held in ``ctx.jurisdiction`` (domain/auth/context.py ``acting_roles``).
 """
 
 from __future__ import annotations

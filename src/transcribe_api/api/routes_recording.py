@@ -8,16 +8,15 @@ import re
 import socket
 import tempfile
 import threading
-import unicodedata
-from collections import Counter
-from collections.abc import AsyncGenerator, AsyncIterator
+import time
+from collections.abc import AsyncGenerator, AsyncIterator, Iterator
 from contextlib import aclosing, asynccontextmanager, nullcontext
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path, PurePosixPath
 from typing import Annotated, Literal
 from urllib.parse import urlparse
-from uuid import UUID, uuid4, uuid5
+from uuid import UUID, uuid4
 
 import aiofiles
 import anyio
@@ -49,6 +48,7 @@ from starlette.requests import ClientDisconnect
 from starlette.types import Receive, Scope, Send
 
 from transcribe_api.api.routes_dictation import get_speech_token
+from transcribe_api.documents import transcript_export
 from transcribe_api.domain import feature_flags, hearing_assistant
 from transcribe_api.domain.audit_recording import (
     AuditAction,
@@ -64,7 +64,7 @@ from transcribe_api.domain.auth import app_token
 from transcribe_api.domain.auth.app_token import AppTokenError
 from transcribe_api.domain.auth.auth_models_recording import AuthenticatedUser
 from transcribe_api.domain.auth.authorisation import public_endpoint
-from transcribe_api.domain.auth.context import context_of
+from transcribe_api.domain.auth.context import authorising_role
 from transcribe_api.domain.auth.dependencies_recording import get_active_jurisdiction, require_permission
 from transcribe_api.domain.hearings import (
     DayPlace,
@@ -74,7 +74,9 @@ from transcribe_api.domain.hearings import (
     day_date,
     days_of,
     delete_hearing_if_empty,
+    delete_hearing_records,
     find_hearing,
+    hearing_access,
     hearing_case_reference,
     hearing_of,
     hearing_status,
@@ -86,7 +88,9 @@ from transcribe_api.domain.hearings import (
     recording_name,
     store_unstored_hearing,
     today_in_london,
+    touch_activity,
     touch_hearing,
+    validate_case_reference,
 )
 from transcribe_api.domain.interface_recording import (
     blob_used_by_another_job,
@@ -114,6 +118,19 @@ from transcribe_api.domain.models_recording import (
     merge_dialogue_entries,
 )
 from transcribe_api.domain.rate_limits import RateLimit, limit_reached
+from transcribe_api.domain.review_counts import low_confidence_threshold
+from transcribe_api.domain.transcript_entries import (
+    entries_with_ids as _entries_with_ids,
+)
+from transcribe_api.domain.transcript_entries import (
+    entry_field as _entry_field,
+)
+from transcribe_api.domain.transcript_entries import (
+    to_dialogue_entries as _to_dialogue_entries,
+)
+from transcribe_api.domain.transcript_entries import (
+    to_dialogue_entry as _to_dialogue_entry,
+)
 from transcribe_api.domain.unsure_words import shown_runs
 from transcribe_api.runtime.blob_recording import AsyncAzureBlobManager
 from transcribe_api.runtime.db_recording import get_engine, get_session
@@ -138,14 +155,13 @@ from transcribe_api.runtime.telemetry import (
     upload_id_from_blob,
 )
 from transcribe_api.runtime.version import APP_VERSION
-from transcribe_api.stt.accuracy import DEFAULT_CONFIDENCE_THRESHOLD, compute_accuracy
+from transcribe_api.stt.accuracy import compute_accuracy
 from transcribe_api.stt.announcements import (
     ANNOUNCEMENT,
     SPEECH,
     NoSuchPhraseError,
     as_announcement,
     as_speech,
-    classify,
     heard,
 )
 from transcribe_api.stt.audio_storage import (
@@ -574,75 +590,10 @@ class SegmentKindRequest(BaseModel):
     phrase_index: int | None = Field(default=None, ge=0)
 
 
-def _entry_field(entry, field: str, default=None):
-    return entry.get(field, default) if isinstance(entry, dict) else getattr(entry, field, default)
-
-
-def _to_dialogue_entry(raw) -> DialogueEntry:
-    return DialogueEntry(
-        id=_entry_field(raw, "id"),
-        speaker=_entry_field(raw, "speaker", ""),
-        text=_entry_field(raw, "text", ""),
-        start_time=_entry_field(raw, "start_time", 0.0),
-        end_time=_entry_field(raw, "end_time", 0.0),
-        confidence=_entry_field(raw, "confidence"),
-        corrected_text=_entry_field(raw, "corrected_text"),
-        word_corrections=_entry_field(raw, "word_corrections"),
-        correction_history=_entry_field(raw, "correction_history"),
-        words=_entry_field(raw, "words"),
-        alternatives=_entry_field(raw, "alternatives"),
-        accepted=_entry_field(raw, "accepted", False),
-        merged=_entry_field(raw, "merged", False),
-        unreviewed_confidence=_entry_field(raw, "unreviewed_confidence"),
-        parts=_entry_field(raw, "parts"),
-        kind=_entry_field(raw, "kind"),
-        repeat_count=_entry_field(raw, "repeat_count"),
-    )
-
-
 async def _announcements_on() -> bool:
     """Whether automated announcements are recognised (DIAAT-458, the flag transcript_announcements).
     The lookup is a database read on a cache miss, so it runs off the event loop."""
     return await asyncio.to_thread(feature_flags.is_transcript_announcements_enabled)
-
-
-def _content_key(raw) -> tuple:
-    # What never changes for a segment (a merge makes a new one), so a segment rewritten
-    # without its id, e.g. by an older pod mid-deploy, can't take another's.
-    return tuple(_entry_field(raw, f, "") for f in ("start_time", "end_time", "text"))
-
-
-def _entries_with_ids(job: SpeechBatchJob, *, announcements: bool) -> list:
-    """job.dialogue_entries, giving any entry saved without an id one derived from its content.
-
-    The derived id stays the same on every read until the next write saves it with
-    the entry, so jobs from before segment ids need no migration.
-
-    With ``announcements`` (DIAAT-458), automated announcements are marked first and a section that
-    mixes them with speech is divided (stt/announcements.py). The parts of a divided section have no
-    id yet, so they get a derived one in the same way, and the next write saves the division.
-    """
-    entries = []
-    seen: Counter[tuple] = Counter()
-    for raw in classify(job.dialogue_entries) if announcements else job.dialogue_entries:
-        key = _content_key(raw)
-        repeat = seen[key]
-        seen[key] += 1
-        if not _entry_field(raw, "id"):
-            derived = uuid5(job.id, json.dumps([*key, repeat]))
-            raw = {**(raw if isinstance(raw, dict) else raw.model_dump()), "id": f"seg_{derived.hex}"}
-        entries.append(raw)
-    return entries
-
-
-def _to_dialogue_entries(job: SpeechBatchJob, *, announcements: bool) -> list[DialogueEntry] | None:
-    if job.status != JobStatus.SUCCEEDED or not job.dialogue_entries:
-        return None
-    entries = [_to_dialogue_entry(e) for e in _entries_with_ids(job, announcements=announcements)]
-    if announcements:
-        return entries
-    # Switched off: a mark stored while it was on changes nothing.
-    return [e.model_copy(update={"kind": None, "repeat_count": None}) if e.kind else e for e in entries]
 
 
 def _progress(job: SpeechBatchJob, parts: dict[UUID, PartCounts] | None) -> JobProgressResponse:
@@ -661,13 +612,9 @@ def _progress(job: SpeechBatchJob, parts: dict[UUID, PartCounts] | None) -> JobP
 
 
 def _review_threshold() -> float:
-    # LOW_CONFIDENCE_THRESHOLD lets ops tune the review-highlighting
-    # cutoff per environment (e.g. via Key Vault) without a code change;
-    # unset (the common case) falls back to the code default. Use an
-    # explicit None check so an intentional 0.0 (flag nothing) is honoured
-    # rather than treated as unset. Settings validates the 0-1 range.
-    configured = get_settings().LOW_CONFIDENCE_THRESHOLD
-    return configured if configured is not None else DEFAULT_CONFIDENCE_THRESHOLD
+    # The cutoff lives in domain/review_counts.py, which the passages-to-check count reads too, so the page and the
+    # list can never use different ones.
+    return low_confidence_threshold()
 
 
 def _to_response(
@@ -1426,11 +1373,24 @@ async def _hearing_to_add_to(
     audit: AuditScope,
 ) -> HearingRecord:
     """DIAAT-428: the caller's own hearing in this jurisdiction, held until the new day is committed so it
-    cannot be deleted meanwhile. Anyone else's, or another jurisdiction's, is the 404 of an unknown one."""
-    if not await asyncio.to_thread(feature_flags.is_multi_day_hearings_enabled):
-        audit.skip()
-        raise HTTPException(status_code=403, detail=_MULTI_DAY_OFF)
+    cannot be deleted meanwhile. Anyone else's, or another jurisdiction's, is the 404 of an unknown one.
+
+    Without ``multi_day_hearings`` a hearing can have one recording only, and only one made by New hearing
+    (DIAAT-554, D30: durable, with no day yet): its first recording is allowed, and anything else is the 403 it
+    always was, whoever's the hearing is (the answer does not say whether it exists)."""
+    multi_day = await asyncio.to_thread(feature_flags.is_multi_day_hearings_enabled)
     hearing = await asyncio.to_thread(find_hearing, session, hearing_id, lock=True)
+    if not multi_day:
+        first_recording = (
+            hearing is not None
+            and hearing.stored
+            and hearing.durable
+            and hearing_access(hearing, current_user.id, jurisdiction.id) == "ok"
+            and not await asyncio.to_thread(day_count, session, hearing_id)
+        )
+        if not first_recording:
+            audit.skip()
+            raise HTTPException(status_code=403, detail=_MULTI_DAY_OFF)
     try:
         _check_hearing_access(hearing, hearing_id, current_user, jurisdiction, "hearing.add_recording", JOB, SUBMIT)
     except HTTPException:
@@ -1454,14 +1414,15 @@ def _check_hearing_access(
 ) -> None:
     """404 unless the hearing is the caller's and in the jurisdiction they work in; a refusal is recorded
     as for a job (_check_job_access, _job_in_jurisdiction), with ``audit_detail`` (what was refused)."""
-    if hearing is None:
+    access = hearing_access(hearing, current_user.id, jurisdiction.id)  # the check both routers share (R3)
+    if access == "missing":
         raise HTTPException(status_code=404, detail=_HEARING_NOT_FOUND)
-    if hearing.user_id is None or hearing.user_id != current_user.id:
+    if access in ("legacy_job", "not_owner"):
         record_ownership_violation(resource_type, security_action, "blocked")
-        reason: DenialReason = "legacy_job" if hearing.user_id is None else "not_owner"
+        reason: DenialReason = "legacy_job" if access == "legacy_job" else "not_owner"
         write_audit(denied(action, current_user.id, hearing_id, reason, "hearing", audit_detail))
         raise HTTPException(status_code=404, detail=_HEARING_NOT_FOUND)
-    if hearing.jurisdiction_id != jurisdiction.id:
+    if access == "other_jurisdiction":
         record_jurisdiction_blocked(resource_type, security_action, actor_id=current_user.id, object_id=hearing_id)
         raise HTTPException(status_code=404, detail=_HEARING_NOT_FOUND)
 
@@ -1806,14 +1767,17 @@ def _save_entries(session: Session, job: SpeechBatchJob, entries: list) -> None:
     job.dialogue_entries = entries
     job.updated_datetime = datetime.now(UTC)
     session.add(job)
+    if job.hearing_id:
+        touch_activity(session, job.hearing_id)  # a correction is activity in the hearing (the summary's sort); 30 s guard
     session.commit()
     session.refresh(job)
 
 
 def _actor_fields(current_user: AuthenticatedUser) -> dict[str, str | None]:
     """Who made a change and acting as which role, for the correction history entry (DIAAT-395)."""
-    ctx = context_of(current_user)
-    return {"actor_id": str(current_user.id), "actor_role": ctx.role if ctx else None}
+    # The role that authorised the correction: with ``union_roles`` on, a Judge who is also an administrator is
+    # recorded as Judge, the only role with recording.own.
+    return {"actor_id": str(current_user.id), "actor_role": authorising_role(current_user, ("recording.own",))}
 
 
 @router.patch("/jobs/{job_id}/segments/{segment}", dependencies=[_job_in_jurisdiction(TRANSCRIPT)], response_model=JobResponse)
@@ -2674,25 +2638,13 @@ class HearingDateRequest(BaseModel):
     hearing_date: date
 
 
-CASE_REFERENCE_MAX_LENGTH = 200
-# Control and format characters, line and paragraph separators, lone surrogates: none belongs in a one-line name.
-_NOT_IN_A_CASE_REFERENCE = frozenset({"Cc", "Cf", "Cs", "Zl", "Zp"})
-
-
 class CaseReferenceRequest(BaseModel):
     case_reference: str
 
     @field_validator("case_reference")
     @classmethod
     def validate_case_reference(cls, v: str) -> str:
-        v = v.strip()
-        if not v:
-            raise ValueError("case_reference must not be empty")
-        if len(v) > CASE_REFERENCE_MAX_LENGTH:
-            raise ValueError(f"case_reference must be at most {CASE_REFERENCE_MAX_LENGTH} characters")
-        if any(unicodedata.category(c) in _NOT_IN_A_CASE_REFERENCE for c in v):
-            raise ValueError("case_reference must be one line of text")
-        return v
+        return validate_case_reference(v)  # the one set of rules (domain/hearings.py), also the hearing records'
 
 
 def _iso(moment: datetime | None) -> str | None:
@@ -2834,6 +2786,158 @@ async def get_hearing(
         else:
             audit.skip()
     return HearingResponse(**_hearing_fields(hearing, days), days=responses)
+
+
+_EXPORT_CHUNK_BYTES = 64 * 1024
+
+
+def _export_refusal(status_code: int, code: str, message: str, headers: dict[str, str] | None = None) -> HTTPException:
+    return HTTPException(status_code=status_code, detail={"code": code, "message": message}, headers=headers)
+
+
+async def _export_chunks(content: bytes) -> AsyncGenerator[bytes]:
+    # The file is made before the response starts (a 413 or 503 must still be possible), so the audit row, written
+    # when the body has been sent, says the file reached the client, not only that it was made.
+    for start in range(0, len(content), _EXPORT_CHUNK_BYTES):
+        yield content[start : start + _EXPORT_CHUNK_BYTES]
+
+
+def _export_transcript(
+    session: Session,
+    jobs: list[SpeechBatchJob],
+    places: list,
+    *,
+    announcements: bool,
+    request: transcript_export.ExportRequest,
+    export_format: transcript_export.ExportFormat,
+    hearing_date: date | None,
+    exported: list[str],
+) -> bytes:
+    """Make the file in a worker thread, one day's transcript in memory at a time (a hearing's transcripts together
+    can be too big). ``exported`` gets the id of each day that had a transcript, for the audit row."""
+    deadline = time.monotonic() + transcript_export.TIME_LIMIT_SECONDS
+
+    def days() -> Iterator[transcript_export.ExportDay]:
+        for each, place in zip(jobs, places, strict=True):
+            job = session.get(SpeechBatchJob, each.id)
+            entries = _to_dialogue_entries(job, announcements=announcements) if job is not None else None
+            if not entries:
+                continue
+            exported.append(str(each.id))
+            yield transcript_export.ExportDay(
+                day_date(job),
+                place.hearing_day_number,
+                place.recording_number,
+                place.recordings_on_day,
+                entries,
+            )
+            # Release the transcript before the next day's is read.
+            session.expire(job, ["dialogue_entries"])
+
+    return transcript_export.build(
+        export_format,
+        request,
+        days(),
+        hearing_date,
+        deadline=deadline,
+        max_passages=transcript_export.MAX_PASSAGES,
+    )
+
+
+@router.get(
+    "/hearings/{hearing_id}/transcript-export",
+    response_class=Response,
+    responses={200: {"content": {transcript_export.DOCX_MEDIA_TYPE: {}, "text/plain": {}}}},
+)
+async def export_hearing_transcript(
+    hearing_id: UUID,
+    session: Session = Depends(get_session),
+    current_user: AuthenticatedUser = Depends(require_permission("recording.own")),
+    jurisdiction: ActiveJurisdiction = Depends(_recording_jurisdiction),
+    export_format: Literal["docx", "txt"] = Query(default="docx", alias="format"),
+    day: str = Query(default="all", description="all, or one day's job_id"),
+    announcements: bool = Depends(_announcements_on),
+) -> Response:
+    """The hearing's transcript as a Word (or text) file: every day, or one (DIAAT-561, D8). The corrected text and
+    the speakers' current names, a separator before each date of a hearing with several, times from the start of
+    each recording. Switched on by ``transcript_export``. One ``transcript.export`` row says who, which hearing and
+    days, the format and the outcome, written when the file has been sent; never the reference or any text."""
+    if not await asyncio.to_thread(feature_flags.is_transcript_export_enabled):
+        raise _export_refusal(404, "transcript_export_off", "Transcript export is not switched on.")
+    hearing = _own_hearing(session, hearing_id, current_user, jurisdiction, "transcript.export", TRANSCRIPT, READ)
+    days = days_of(session, hearing_id, transcripts=False)
+    for each in days:
+        refusal = _ownership_refusal(each, current_user, "transcript", "read")
+        if refusal is not None:
+            write_audit(replace(refusal, action="transcript.export", object_id=hearing_id, object_type="hearing"))
+            raise HTTPException(status_code=404, detail=_HEARING_NOT_FOUND)
+    places = places_of(days)
+
+    exported: list[str] = []
+    scope = "all" if day == "all" else "day"
+    with audited("transcript.export", current_user.id, hearing_id, "hearing") as audit:
+        audit.detail.update({"format": export_format, "scope": scope, "days": exported})
+        wanted = list(zip(days, places, strict=True))
+        if scope == "day":
+            wanted = [(each, place) for each, place in wanted if str(each.id) == day.lower()]
+            if not wanted:
+                raise _export_refusal(404, "day_not_found", "That day is not a day of this hearing.")
+        shown = hearing_case_reference(
+            hearing.metadata.get("case_reference")
+            or ((days[0].metadata_ or {}).get("case_reference") if days else None),
+            days,
+        )
+        reference = shown.strip() if isinstance(shown, str) and shown.strip() else None
+        if not transcript_export.party_names_visible(jurisdiction):
+            reference = None
+        dates = {day_date(each) for each, _ in wanted}
+        try:
+            content = await asyncio.to_thread(
+                _export_transcript,
+                session,
+                [each for each, _ in wanted],
+                [place for _, place in wanted],
+                announcements=announcements,
+                request=transcript_export.ExportRequest(
+                    reference=reference,
+                    multi_date=len({day_date(each) for each in days}) > 1,
+                    threshold=_review_threshold(),
+                ),
+                export_format=export_format,
+                hearing_date=next(iter(dates)) if len(dates) == 1 else None,
+                exported=exported,
+            )
+        except transcript_export.NothingToExport:
+            exported.clear()
+            raise _export_refusal(409, "no_transcript", "There is no transcript to export yet.") from None
+        except transcript_export.ExportTooLarge:
+            exported.clear()  # days read before the refusal were not exported
+            raise _export_refusal(
+                413,
+                "export_too_large",
+                "This transcript is too large to export in one go. Export one day at a time.",
+            ) from None
+        except transcript_export.ExportTimeout:
+            exported.clear()
+            raise _export_refusal(
+                503,
+                "export_timeout",
+                "The transcript could not be exported in time. Please try again, or export one day at a time.",
+                {"Retry-After": str(transcript_export.RETRY_AFTER_SECONDS)},
+            ) from None
+        except Exception:
+            exported.clear()
+            raise
+        headers = {
+            "Content-Disposition": transcript_export.content_disposition(
+                transcript_export.file_name(reference, export_format)
+            ),
+            "Content-Length": str(len(content)),
+            "Cache-Control": "no-store",
+        }
+        return audit.streaming_response(
+            _export_chunks(content), media_type=transcript_export.media_type(export_format), headers=headers
+        )
 
 
 HEARING_ASSISTANT_DISABLED = "hearing_assistant_disabled"
@@ -3105,33 +3209,44 @@ async def delete_hearing(
     deleted is kept, with the hearing: 502, and the delete can be repeated for what is left."""
     _own_hearing(session, hearing_id, current_user, jurisdiction, "hearing.delete", JOB, DELETE)
     with audited("hearing.delete", current_user.id, hearing_id, "hearing") as audit:
-        kept = 0
-        for each in days_of(session, hearing_id, transcripts=False):
-            job = get_job_by_id(session, each.id)
-            if job is None:
-                continue
-            refusal = _ownership_refusal(job, current_user, "job", "delete")
-            if refusal is not None:
-                write_audit(refusal)
-                kept += 1
-                continue
-            try:
-                with audited("job.delete", current_user.id, job.id) as day_audit:
-                    day_audit.detail["hearing_id"] = str(hearing_id)
-                    await _delete_job(session, job)
-            except HTTPException:
-                kept += 1
+        kept = await delete_hearing_days(session, hearing_id, current_user)
         if kept:
             audit.detail["days_kept"] = kept
-            raise HTTPException(
-                status_code=502, detail="Not every recording of this hearing could be deleted. Please try again."
-            )
-        # A day added meanwhile keeps the hearing: say so, as for a day that could not be deleted.
-        if not await asyncio.to_thread(delete_hearing_if_empty, session, hearing_id):
-            raise HTTPException(
-                status_code=502, detail="Not every recording of this hearing could be deleted. Please try again."
-            )
+            raise HTTPException(status_code=502, detail=_HEARING_NOT_DELETED)
+        # Every day is gone: the workspace goes, dictations are unlinked (kept), then the hearing (backend-18, D4). A
+        # day added meanwhile keeps the hearing: say so, as for a day that could not be deleted.
+        deleted = await asyncio.to_thread(delete_hearing_records, session, hearing_id)
+        if deleted is None:
+            raise HTTPException(status_code=502, detail=_HEARING_NOT_DELETED)
+        audit.detail.update(deleted.as_detail())
     return Response(status_code=204)
+
+
+_HEARING_NOT_DELETED = "Not every recording of this hearing could be deleted. Please try again."
+
+
+async def delete_hearing_days(session: Session, hearing_id: UUID, current_user: AuthenticatedUser) -> int:
+    """Delete every day of the hearing, each as ``DELETE /jobs/{id}`` does (``job.delete`` row per day), and say how
+    many were kept (a recording that is not the caller's, or whose audio could not be deleted). Days first, the
+    hearing's own records after: the caller goes on to ``delete_hearing_records`` only if this returns 0. Shared with
+    ``DELETE /api/hearing-records/{id}``, which only needs ``id`` of the caller."""
+    kept = 0
+    for each in days_of(session, hearing_id, transcripts=False):
+        job = get_job_by_id(session, each.id)
+        if job is None:
+            continue
+        refusal = _ownership_refusal(job, current_user, "job", "delete")
+        if refusal is not None:
+            write_audit(refusal)
+            kept += 1
+            continue
+        try:
+            with audited("job.delete", current_user.id, job.id) as day_audit:
+                day_audit.detail["hearing_id"] = str(hearing_id)
+                await _delete_job(session, job)
+        except HTTPException:
+            kept += 1
+    return kept
 
 
 @router.get("/hearings/{hearing_id}/history", response_model=JobHistoryResponse)

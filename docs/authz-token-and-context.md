@@ -114,7 +114,7 @@ All under `/api`. Errors are `{"detail": {"code": ..., "message": ...}}`.
 | `PUT /me/context` `{jurisdiction, role}` | no | `{token, expires_at, me}`; 403 `context_not_available` for a pair not held (nothing changes) |
 | `DELETE /me/jurisdictions/{code}` | no | leave a jurisdiction: deletes the user's assignments **there only**, audited `membership.leave`; same body as the session. 404 `not_a_member` |
 | `GET /jurisdictions/public` | no | `[{code, name, roles}]`, the enabled, live jurisdictions (DIAAT-357) and the roles that can be requested there (`Judge`, `LegalTextManager`) |
-| `GET /jurisdictions/current` | yes | the active jurisdiction's `{code, name, template, features, wording}` (replaces what `GET /jurisdictions/me` gave the web app for its wording and features) |
+| `GET /jurisdictions/current` | yes | the active jurisdiction's `{code, name, template, features, wording, settings}` (`settings`: the case reference name and example and the dictation guidance, each the new setting, else the old wording key it replaces) (replaces what `GET /jurisdictions/me` gave the web app for its wording and features) |
 
 `MeResponse`:
 

@@ -58,6 +58,8 @@ missing, and moving it to test or live is refused (400 `jurisdiction_not_ready`)
 - its required screen wording is set (`REQUIRED_WORDING_KEYS` in
   `domain/jurisdictions.py`, plus the navigation wording when it uses hearing
   recordings): the other keys have a neutral default that suits any jurisdiction;
+- it says what a case reference is called (`settings.case_reference.name`, else the old
+  `records.column_title`: DIAAT-564);
 - it has at least one admin.
 
 A jurisdiction also has an optional **display name**, which is what users see (for
@@ -96,6 +98,14 @@ There is no auto-enrol any more.
   `domain/jurisdictions.py`):
   - `wording`: only the keys in `WORDING_KEYS`. Any key a jurisdiction does not set
     uses the web app's neutral default.
+  - `case_reference` (`name`, `example`, at most 40 characters each) and
+    `dictation_stop_guidance` (at most 500): the first of the four settings that replace
+    the 16 wording keys (DIAAT-564, D36). They sit beside the wording and replace nothing yet:
+    `records.column_title` and `alerts.speech_lost_guidance` stay stored and valid, are read
+    as the fallback (`resolved_settings`, `GET /jurisdictions/current` `settings`) and are
+    kept in step on every save (`mirror_pairs`: the one that changed is copied to the other,
+    the new one wins if both did). Blank is not stored. A save that does not send them keeps
+    the stored ones. Hidden party names and Welsh (D11, D12) are not settings yet.
   - `template`: `iac_decision` (the IAC hearing form and decision document) or `null`.
     A jurisdiction with no template dictates into a general section and copies its
     text out, unless it has uploaded templates (below).

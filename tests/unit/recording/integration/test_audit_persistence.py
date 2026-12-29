@@ -1,6 +1,6 @@
 """Integration test (DIAAT-286): audit rows and provenance in a real Postgres.
 
-Skipped unless a scratch Postgres is reachable (ENVIRONMENT in {test, local}), like
+Skipped unless the throwaway Postgres (TEST_POSTGRES_URL) is reachable (ENVIRONMENT in {test, local}), like
 test_dialogue_entries_persistence.py. Run against a database migrated with
 ``alembic upgrade head`` to check that migrations 016/017 and the models agree.
 """
@@ -32,7 +32,7 @@ from .test_dialogue_entries_persistence import _CONNECT_ARGS, _DB_URL, _SHOULD_R
 
 pytestmark = pytest.mark.skipif(
     not _SHOULD_RUN,
-    reason="Live-DB test only runs against a scratch database with a reachable Postgres",
+    reason="Live-DB test only runs against a reachable throwaway Postgres (TEST_POSTGRES_URL)",
 )
 
 ACTOR = uuid.UUID("00000000-0000-4000-8000-0000000000c1")

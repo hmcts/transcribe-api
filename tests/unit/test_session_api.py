@@ -16,6 +16,7 @@ from fastapi.testclient import TestClient
 from sqlmodel import Session, select
 
 from tests.unit import auth_fixtures as af
+from tests.unit.flag_helpers import flags_on
 from tests.unit.jurisdiction_fixtures import add_iac_as_migrated, add_jurisdiction, add_member
 from transcribe_api.domain.auth import app_token
 from transcribe_api.domain.models_dictation import AuditLog, RoleAssignment, User
@@ -541,6 +542,7 @@ def test_acting_in_another_context_a_system_administrator_has_that_roles_permiss
         "recording.own",
         "documents.export",
         "recording.audit.read",
+        "hearing.own",
         "document_content.read",
     }
     as_judge = bearer(judge["token"])
@@ -1302,3 +1304,39 @@ def test_an_environment_that_was_never_set_needs_the_signing_key(monkeypatch):
     explicit = LocalSettings(_env_file=None)
     assert explicit.environment_is_set() is True and app_token.effective_environment(explicit) == "local"
     assert app_token.signing_key_problem("local", None) is None
+
+
+# --- active_roles (DIAAT-555, backend-11) ---------------------------------------------------
+
+
+def test_active_roles_is_always_present_and_is_the_one_active_role_with_the_union_off(client, world, db):
+    person = user_with(client, db, (world["et"], "Judge"))
+    me = person.sign_in().json()["me"]
+    assert me["active_roles"] == ["Judge"] == [me["active"]["role"]]
+    # No key was removed or renamed: an older web reads the same answer.
+    assert {"user", "status", "assignments", "active", "permissions", "pending_requests", "active_roles"} == set(me)
+
+    chooser = user_with(client, db, (world["et"], "Judge"), (world["iac"], "Judge"))
+    chosen = chooser.sign_in().json()["me"]
+    assert chosen["status"] == "choose" and chosen["active"] is None and chosen["active_roles"] == []
+    refreshed = client.get("/api/me/permissions", headers=bearer(chooser.sign_in().json()["token"])).json()
+    assert refreshed["active_roles"] == []
+
+
+def test_get_permissions_answers_the_roles_the_token_authorises(client, world, db, monkeypatch):
+    from transcribe_api.domain import feature_flags
+    from transcribe_api.domain.auth import permissions as p
+
+    person = user_with(client, db, (world["et"], "Judge"), (world["et"], "LegalTextManager"))
+    off = client.get("/api/me/permissions", headers=bearer(person.sign_in("ET:Judge").json()["token"])).json()
+    assert off["active_roles"] == ["Judge"] and off["permissions"] == p.permissions_for("Judge")
+
+    flags_on(monkeypatch, "union_roles")
+    try:
+        on = client.get("/api/me/permissions", headers=bearer(person.sign_in().json()["token"])).json()
+        assert on["status"] == "ready" and on["active"]["role"] == "Judge"
+        assert on["active_roles"] == ["Judge", "LegalTextManager"]
+        assert on["permissions"] == p.permissions_for_roles(("Judge", "LegalTextManager"))
+        assert "users.manage" not in on["permissions"]
+    finally:
+        feature_flags.invalidate_cache()
