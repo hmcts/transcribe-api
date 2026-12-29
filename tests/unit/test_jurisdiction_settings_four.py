@@ -375,6 +375,24 @@ def test_a_body_that_sends_a_new_setting_and_other_wording_keeps_the_old_key_it_
     assert stored["wording"] == {"home.intro": "Hello", TITLE: "Claim number", GUIDANCE: "Ask the clerk"}
 
 
+def test_a_new_setting_sent_blank_with_its_old_key_left_out_clears_both(session):
+    """What the web editor sends for a cleared setting: the old key is left out beside the blank."""
+    admin.put_jurisdiction(session, "ET", "ET", {})
+    row = session.exec(select(Jurisdiction)).one()  # as a row the old release's pods wrote: only the old keys
+    row.settings = {"wording": {TITLE: "Hearing", GUIDANCE: "Restart"}, "features": {"hearing_recordings": False}}
+    session.add(row)
+    session.commit()
+    admin.put_jurisdiction(
+        session,
+        "ET",
+        "ET",
+        {"wording": {}, "case_reference": {"name": "", "example": ""}, "dictation_stop_guidance": ""},
+    )
+    stored = _stored(session)
+    assert stored["wording"] == {}
+    assert "case_reference" not in stored and "dictation_stop_guidance" not in stored
+
+
 def test_an_old_key_sent_blank_beside_an_unchanged_new_setting_still_clears_it(session):
     admin.put_jurisdiction(session, "ET", "ET", {"case_reference": {"name": "Claim number"}})
     admin.put_jurisdiction(session, "ET", "ET", {"wording": {TITLE: ""}, "case_reference": {"name": "Claim number"}})
