@@ -1591,7 +1591,8 @@ def add_quote(
     """Quote a passage in the decision (``POST /{h}/quotes``, DIAAT-545, DIAAT-562, DA-15): **ids only**, the server reads the
     passage itself.
 
-    The recording must be one of this hearing's days (404 ``job_not_found``) and the passage in it (404
+    The recording must be one of this hearing's days (404 ``job_not_found``, as it is in a jurisdiction without
+    ``hearing_recordings``, where the recording area is not there either) and the passage in it (404
     ``segment_not_found``); an automated announcement is 422 ``not_speech``. The template must have a dictated box to put it
     under (409 ``no_quote_target``; also for a hearing with no template): the box labelled ``Evidence`` (any case), else the
     first dictated box. An issued decision is 409 ``decision_issued``. A passage already quoted is left as it is and the
@@ -1604,6 +1605,8 @@ def add_quote(
     If the hearing's template has moved since the decision was last written the move is shown first (409
     ``decision_changed`` with the document, BD-decision-5-11), as for an edit."""
     moment = now or _now()
+    if not jurisdiction.settings.features.hearing_recordings:
+        raise Refused(404, JOB_NOT_FOUND, "This recording is not part of this hearing.")
     job, entry = _passage(session, record, job_id, segment_id)
     row = decision_row(session, record.id, lock=True)
     if row is not None and row.status == ISSUED:

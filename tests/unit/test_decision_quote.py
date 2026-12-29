@@ -18,10 +18,11 @@ from datetime import date
 from uuid import UUID, uuid4
 
 import pytest
-from sqlmodel import Session
+from sqlmodel import Session, select
 
 from tests.unit import test_decision_status as status_tests
 from tests.unit import test_decision_store as store
+from tests.unit.jurisdiction_fixtures import add_jurisdiction
 from tests.unit.recording.unit.async_upload_helpers import add_job
 from tests.unit.test_decision_store import (
     OCTET,
@@ -41,6 +42,8 @@ from transcribe_api.documents import decision_preview
 from transcribe_api.documents import uploaded_templates as t
 from transcribe_api.documents.decision_model import DecisionDocument, Quote
 from transcribe_api.domain import decisions, feature_flags, transcript_entries
+from transcribe_api.domain.jurisdictions import JurisdictionFeatures, JurisdictionSettings
+from transcribe_api.domain.models_dictation import Jurisdiction
 from transcribe_api.domain.models_recording import HearingDecisionVersion, JobStatus, SpeechBatchJob
 from transcribe_api.runtime import settings_dictation, settings_recording
 
@@ -54,7 +57,17 @@ template = store.template
 admin_app = store.admin_app
 as_admin = store.as_admin
 as_et_judge = store.as_et_judge
-et = store.et
+
+
+@pytest.fixture
+def et(jurisdiction_db):
+    return add_jurisdiction(
+        jurisdiction_db,
+        "ET",
+        settings=JurisdictionSettings(features=JurisdictionFeatures(hearing_recordings=True)).model_dump(),
+    )
+
+
 judge_app = store.judge_app
 stored = store.stored
 complete_hearing = status_tests.complete_hearing
@@ -447,6 +460,24 @@ def test_a_wrong_recording_or_passage_is_404_and_nothing_is_stored(judge, jurisd
         assert code_of(quote(judge, hearing_id, job_id, "seg-1")) == (404, "job_not_found")
     for segment_id in ("seg-9", "SEG-1", "seg-1 "):
         assert code_of(quote(judge, hearing_id, job.id, segment_id)) == (404, "segment_not_found")
+    assert rows(jurisdiction_db) == (0, 0)
+
+
+def test_nothing_is_quoted_in_a_jurisdiction_that_does_not_use_hearing_recordings(
+    judge, jurisdiction_db, template, hearing
+):
+    """The recording area is not there for it (404), so its words are not copied into a decision either."""
+    hearing_id, job = hearing
+    with Session(jurisdiction_db) as session:
+        row = session.exec(select(Jurisdiction).where(Jurisdiction.code == "ET")).one()
+        row.settings = {"features": {"hearing_recordings": False}}
+        session.add(row)
+        session.commit()
+
+    response = quote(judge, hearing_id, job.id, "seg-1")
+
+    assert (response.status_code, response.json()["detail"]["code"]) == (404, "job_not_found"), response.text
+    assert "SECRETSPEECH" not in response.text
     assert rows(jurisdiction_db) == (0, 0)
 
 
