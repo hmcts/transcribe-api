@@ -25,7 +25,8 @@ FRAME = b"\x00\x00" * 1600
 
 
 def fast(language):
-    return SimulatedBackend(language, word_seconds=0, gap_seconds=0)
+    # Not zero: with no pause the script fills the queue faster than the socket drains it, on a busy CI runner too.
+    return SimulatedBackend(language, word_seconds=0.002, gap_seconds=0.005)
 
 
 @pytest.fixture
