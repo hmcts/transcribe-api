@@ -709,6 +709,26 @@ def test_put_answers_refuses_when_a_workspace_appeared_since_the_caller_looked(j
         assert session.get(HearingWorkspace, hearing_id).form_data["template"]["values"]["Party1"] == "B Jones"
 
 
+def test_a_first_details_save_made_during_a_restore_of_a_hearing_with_none_is_409(
+    judge, template, jurisdiction_db, history, monkeypatch
+):
+    """Copilot review: with no answers to put back and no workspace when the restore looked, a first save made meanwhile
+    would be recorded as the restored answers: the restore is refused instead."""
+    hearing_id, _ = history
+    with Session(jurisdiction_db) as session:
+        assert hearings.delete_workspace(session, hearing_id)
+    edit_snapshot(jurisdiction_db, 2, lambda snapshot: snapshot.update({"answers": {}}))
+    real = hearings.workspace_exists
+    monkeypatch.setattr(hearings, "workspace_exists", lambda session, h: True if h == hearing_id else real(session, h))
+    token = get(judge, hearing_id).json()["version"]
+
+    response = restore(judge, hearing_id, 2, token)
+
+    assert response.status_code == 409, response.text
+    assert response.json()["detail"]["code"] == "decision_changed"
+    assert len(versions(jurisdiction_db)) == 3
+
+
 def test_a_question_the_template_no_longer_asks_is_named_in_a_line(judge, jurisdiction_db, history):
     hearing_id, _ = history
 

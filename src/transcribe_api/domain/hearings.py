@@ -1052,6 +1052,16 @@ def lock_workspace(session: Session, hearing_id: UUID, jurisdiction_id: UUID) ->
     ).first()
 
 
+def workspace_exists(session: Session, hearing_id: UUID) -> bool:
+    """Whether the hearing has a workspace now, read from the database (no lock taken, nothing this session holds)."""
+    return (
+        session.execute(
+            select(col(HearingWorkspace.hearing_id)).where(col(HearingWorkspace.hearing_id) == hearing_id)
+        ).first()
+        is not None
+    )
+
+
 def put_answers(
     session: Session,
     record: HearingRecord,

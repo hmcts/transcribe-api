@@ -2152,6 +2152,11 @@ def restore_version(
         else:
             kept[tag] = edit
 
+    if not answers and not had_workspace and hearings.workspace_exists(session, record.id):
+        # A first Details save was made while the restore read a hearing with none: the version would record its
+        # answers as the restored ones. Nothing is written; the judge reads the decision as it now is.
+        session.rollback()
+        raise _changed(session, record, user, jurisdiction)
     after = _build(session, record, user, jurisdiction, row, edits=kept, quotes=quotes)
     snapshot = _snapshot(after, kept, quotes)
     lines = [
