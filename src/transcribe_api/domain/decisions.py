@@ -61,7 +61,13 @@ from transcribe_api.documents.decision_model import (
     Quote,
 )
 from transcribe_api.documents.template_layout import LayoutTooLarge, layout_of
-from transcribe_api.documents.uploaded_templates import TemplateField, TemplateFileError, dictation_sections, modernise
+from transcribe_api.documents.uploaded_templates import (
+    TemplateField,
+    TemplateFileError,
+    check_values_detailed,
+    dictation_sections,
+    modernise,
+)
 from transcribe_api.domain import (
     decision_changes,
     decision_inputs,
@@ -130,6 +136,7 @@ MAX_VERSION_NUMBER = 2_147_483_647  # the column is a 32-bit integer: a larger n
 LINE_RESTORED = "Restored version {number}"
 LINE_NOT_IN_TEMPLATE = "Not restored: “{label}” is not in this template"
 LINE_NOT_EDITABLE = "Not restored: “{label}” cannot be edited in this template"
+LINE_NOT_AN_ANSWER = "Not restored: the answer to “{label}” is no longer one it takes"
 LINE_QUOTES_REMOVED = "Removed all quotes"
 LINE_QUOTED = "Quoted {speaker} at {time} under “{label}”"
 LINE_QUOTE_REMOVED = "Removed the quote at {time}"
@@ -2056,6 +2063,9 @@ def restore_version(
         session.rollback()
         raise _changed(session, record, user, jurisdiction)
 
+    # The workspace is held still before it is read: the answers compared below are the ones the restore writes over, and
+    # a Details save waits until the restore has committed (then it is refused and puts its own changes on top).
+    hearings.lock_workspace(session, record.id, jurisdiction.id)
     current = _build_or_follow_pin(session, record, user, jurisdiction, row, moment)
     _refuse_if_pin_moved(session, record, user, jurisdiction, row, moment)  # a write is certain now
     base_version = _version_row(session, row.id, row.version)
@@ -2078,10 +2088,22 @@ def restore_version(
         if (old_blocks.get(tag) or {}).get("kind") == "question"
         and old_answers.get(tag) != current.inputs.values.get(tag)
     }
-    if answers:
-        hearings.put_answers(session, record, user.id, jurisdiction.id, answers, now=moment)
-
     left_out: list[str] = []
+    # An answer the question no longer takes (a list item deleted since, an option removed) is not put back.
+    _kept, _missing, problems = check_values_detailed(
+        current.fields, {tag: value for tag, value in answers.items() if value is not None}, current.lists
+    )
+    for problem in problems:
+        if problem.kind == "invalid" and problem.tag in answers:
+            answers.pop(problem.tag)
+            left_out.append(LINE_NOT_AN_ANSWER.format(label=current.document.blocks[problem.tag].label))
+    if answers:
+        try:
+            hearings.put_answers(session, record, user.id, jurisdiction.id, answers, now=moment)
+        except hearings.WorkspaceRaced:
+            session.rollback()
+            raise _changed(session, record, user, jurisdiction) from None
+
     kept: dict[str, Any] = {}
     for tag, edit in (snapshot_before.get("edits") or {}).items():
         block = current.document.blocks.get(tag)

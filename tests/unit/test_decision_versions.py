@@ -37,7 +37,7 @@ from tests.unit.test_decision_store import (
 from tests.unit.test_jurisdiction_templates_api import VALUES
 from transcribe_api.domain import decisions, hearings
 from transcribe_api.domain.models_dictation import User
-from transcribe_api.domain.models_recording import HearingDecision, HearingDecisionVersion, HearingWorkspace
+from transcribe_api.domain.models_recording import Hearing, HearingDecision, HearingDecisionVersion, HearingWorkspace
 
 pytestmark = pytest.mark.real_jurisdictions
 
@@ -564,6 +564,69 @@ def test_a_tab_that_read_details_before_the_restore_is_refused(judge, jurisdicti
             session, record, workspace.updated_by, record.jurisdiction_id, workspace.transcript, {}, base_revision=held
         )
     assert saved.status == "conflict"
+
+
+def test_put_answers_writes_over_no_save_it_had_not_read(judge, jurisdiction_db, history):
+    """Review (DIAAT-543): a session that read the workspace earlier must not write that old copy back over a save made
+    since. The workspace is read again under its lock, and the revision goes on from the one stored."""
+    hearing_id, _ = history
+    with Session(jurisdiction_db) as session:
+        stale = session.get(HearingWorkspace, hearing_id)  # read before the other save
+        assert stale is not None
+        with Session(jurisdiction_db) as other:
+            saved = other.get(HearingWorkspace, hearing_id)
+            form = json.loads(json.dumps(saved.form_data))
+            form["notes"] = "<p>Written in the other tab.</p>"
+            saved.form_data, saved.revision = form, saved.revision + 1
+            other.add(saved)
+            other.commit()
+            stored_revision = saved.revision
+        record = hearings.find_hearing(session, hearing_id)
+        revision = hearings.put_answers(
+            session, record, stale.updated_by, record.jurisdiction_id, {"Party1": "C Brown"}
+        )
+        session.commit()
+    assert revision == stored_revision + 1
+    with Session(jurisdiction_db) as session:
+        workspace = session.get(HearingWorkspace, hearing_id)
+        assert workspace.form_data["notes"] == "<p>Written in the other tab.</p>"
+        assert workspace.form_data["template"]["values"]["Party1"] == "C Brown"
+        assert workspace.revision == stored_revision + 1
+
+
+def test_a_restore_on_a_hearing_whose_workspace_was_cleared_gives_it_one_with_the_answers(
+    judge, jurisdiction_db, history
+):
+    hearing_id, _ = history
+    with Session(jurisdiction_db) as session:
+        assert hearings.delete_workspace(session, hearing_id)
+    token = get(judge, hearing_id).json()["version"]
+
+    response = restore(judge, hearing_id, 2, token)
+
+    assert response.status_code == 200, response.text
+    assert response.json()["restored_answers"]["Party1"] == "A Smith"
+    with Session(jurisdiction_db) as session:
+        workspace = session.get(HearingWorkspace, hearing_id)
+        hearing_revision = session.get(Hearing, hearing_id).workspace_revision
+        assert workspace.form_data["template"]["values"] == VALUES
+        assert workspace.revision == hearing_revision  # the first save after a clear goes on from the cleared one
+    assert texts(response.json(), "Party1") == ["A Smith"]
+
+
+def test_an_answer_the_question_no_longer_takes_is_not_restored_and_the_line_says_so(judge, jurisdiction_db, history):
+    hearing_id, _ = history
+    edit_snapshot(jurisdiction_db, 2, lambda snapshot: snapshot["answers"].update({"Party1Title": "Not an option"}))
+    set_workspace(jurisdiction_db, hearing_id, values={**VALUES, "Party1": "B Jones", "Party1Title": "Respondent"})
+    token = get(judge, hearing_id).json()["version"]
+    label = get(judge, hearing_id).json()["blocks"]["Party1Title"]["label"]
+
+    response = restore(judge, hearing_id, 2, token)
+
+    assert response.status_code == 200, response.text
+    assert "Party1Title" not in response.json()["restored_answers"]
+    assert texts(response.json(), "Party1Title") == ["Respondent"]
+    assert f"Not restored: the answer to “{label}” is no longer one it takes" in versions(jurisdiction_db)[-1].summary
 
 
 def test_restoring_the_current_answers_writes_nothing_to_details(judge, jurisdiction_db, history):
