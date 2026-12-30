@@ -129,77 +129,119 @@ def test_marking_ready_writes_a_version_a_hash_and_one_audit_row(judge, complete
     assert response.headers["Cache-Control"] == "no-store"
 
 
+def _save_workspace_again(session: Session, hearing_id: UUID, at: datetime) -> None:
+    """A workspace save as ``save_workspace`` writes it: the revision goes up by one, with the time given (a save gives
+    its time before it commits, so it can be earlier than a ready mark it overlapped). Not committed here."""
+    session.execute(
+        sa_update(HearingWorkspace)
+        .where(HearingWorkspace.hearing_id == hearing_id)
+        .values(revision=HearingWorkspace.revision + 1, updated_datetime=at)
+    )
+
+
+def _listed(jurisdiction_db, hearing_id: UUID) -> str:
+    with Session(jurisdiction_db) as session:
+        return decisions.decision_summaries(session, [hearing_id])[hearing_id].state
+
+
+def test_a_ready_mark_records_the_workspace_revision_it_checked(judge, complete_hearing, jurisdiction_db):
+    with Session(jurisdiction_db) as session:
+        revision = session.get(HearingWorkspace, complete_hearing).revision
+
+    status(judge, complete_hearing, "ready", 1)
+
+    assert stored_row(jurisdiction_db, complete_hearing).ready_workspace_revision == revision
+    assert _listed(jurisdiction_db, complete_hearing) == "ready"
+
+
 def test_marking_ready_again_after_a_workspace_save_that_changed_nothing_puts_the_list_right(
     judge, complete_hearing, jurisdiction_db
 ):
     """DIAAT-542: a workspace saved after the ready mark makes the list say drafting even when nothing in the decision
-    changed; marking ready again moves the mark's time on (no version, the same token), so the list says ready again.
-    The times are set, not waited for: the ready mark 10 s ago, the save 5 s ago, then the re-mark now."""
+    changed; marking ready again records the revision it checked (no version, the same token), so the list says ready."""
     status(judge, complete_hearing, "ready", 1)
-    marked = datetime.now(UTC) - timedelta(seconds=10)
     with Session(jurisdiction_db) as session:
-        session.execute(
-            sa_update(HearingDecision)
-            .where(HearingDecision.hearing_id == complete_hearing)
-            .values(updated_datetime=marked)
-        )
-        workspace = session.get(HearingWorkspace, complete_hearing)
-        workspace.updated_datetime = marked + timedelta(seconds=5)
-        session.add(workspace)
+        _save_workspace_again(session, complete_hearing, datetime.now(UTC))
         session.commit()
-        assert decisions.decision_summaries(session, [complete_hearing])[complete_hearing].state == "draft"
+    assert _listed(jurisdiction_db, complete_hearing) == "draft"
 
     again = status(judge, complete_hearing, "ready", 2)
 
     assert (again.status_code, again.json()["state"], again.json()["version"]) == (200, "ready", 2)
     assert len(versions(jurisdiction_db)) == 2
-    with Session(jurisdiction_db) as session:
-        assert decisions.decision_summaries(session, [complete_hearing])[complete_hearing].state == "ready"
+    assert _listed(jurisdiction_db, complete_hearing) == "ready"
+
+
+def _a_save_lands_while_it_builds(monkeypatch, hearing_id: UUID) -> None:
+    """A workspace save that commits after the status change read the workspace, timed before the change (it took its
+    time before committing): the change never checked it."""
+    build = decisions._build
+    early = datetime.now(UTC) - timedelta(hours=1)
+
+    def build_while_a_save_lands(session, *args, **kwargs):
+        built = build(session, *args, **kwargs)
+        _save_workspace_again(session, hearing_id, early)
+        return built
+
+    monkeypatch.setattr(decisions, "_build", build_while_a_save_lands)
+
+
+def test_a_workspace_save_overlapping_the_ready_mark_still_reads_drafting(
+    judge, complete_hearing, jurisdiction_db, monkeypatch
+):
+    """Copilot review (DIAAT-542): the save's time is earlier than the mark, so comparing times would read ``ready``;
+    its revision is not the one the mark checked, so the list says drafting."""
+    _a_save_lands_while_it_builds(monkeypatch, complete_hearing)
+
+    assert status(judge, complete_hearing, "ready", 1).status_code == 200
+
+    assert stored_row(jurisdiction_db, complete_hearing).status == "ready"
+    assert _listed(jurisdiction_db, complete_hearing) == "draft"
 
 
 def test_marking_ready_again_never_hides_a_workspace_save_made_while_it_built(
     judge, complete_hearing, jurisdiction_db, monkeypatch
 ):
-    """A save that lands while the re-mark builds the document was not checked by it: the mark's time moves only to the
-    save read before the build, so the list still says drafting (DIAAT-542)."""
     status(judge, complete_hearing, "ready", 1)
-    marked = datetime.now(UTC) - timedelta(seconds=10)
+    with Session(jurisdiction_db) as session:
+        _save_workspace_again(session, complete_hearing, datetime.now(UTC))
+        session.commit()
+    _a_save_lands_while_it_builds(monkeypatch, complete_hearing)
+
+    assert status(judge, complete_hearing, "ready", 2).status_code == 200
+
+    assert _listed(jurisdiction_db, complete_hearing) == "draft"
+
+
+def test_marking_ready_again_records_the_revision_on_a_decision_marked_before_0036(
+    judge, complete_hearing, jurisdiction_db
+):
+    status(judge, complete_hearing, "ready", 1)
     with Session(jurisdiction_db) as session:
         session.execute(
             sa_update(HearingDecision)
             .where(HearingDecision.hearing_id == complete_hearing)
-            .values(updated_datetime=marked)
+            .values(ready_workspace_revision=None)
         )
-        workspace = session.get(HearingWorkspace, complete_hearing)
-        workspace.updated_datetime = marked + timedelta(seconds=5)
-        session.add(workspace)
         session.commit()
-    build = decisions._build
-
-    def build_while_a_save_lands(session, *args, **kwargs):
-        built = build(session, *args, **kwargs)
-        session.execute(
-            sa_update(HearingWorkspace)
-            .where(HearingWorkspace.hearing_id == complete_hearing)
-            .values(updated_datetime=marked + timedelta(seconds=8))
-        )
-        return built
-
-    monkeypatch.setattr(decisions, "_build", build_while_a_save_lands)
+        revision = session.get(HearingWorkspace, complete_hearing).revision
 
     assert status(judge, complete_hearing, "ready", 2).status_code == 200
 
-    with Session(jurisdiction_db) as session:
-        assert decisions.decision_summaries(session, [complete_hearing])[complete_hearing].state == "draft"
+    assert stored_row(jurisdiction_db, complete_hearing).ready_workspace_revision == revision
 
 
 def test_marking_ready_again_with_no_later_workspace_save_moves_nothing(judge, complete_hearing, jurisdiction_db):
     status(judge, complete_hearing, "ready", 1)
-    before = stored_row(jurisdiction_db, complete_hearing).updated_datetime
+    before = stored_row(jurisdiction_db, complete_hearing)
 
     assert status(judge, complete_hearing, "ready", 2).status_code == 200
 
-    assert stored_row(jurisdiction_db, complete_hearing).updated_datetime == before
+    after = stored_row(jurisdiction_db, complete_hearing)
+    assert (after.updated_datetime, after.ready_workspace_revision) == (
+        before.updated_datetime,
+        before.ready_workspace_revision,
+    )
 
 
 def test_marking_ready_again_is_a_no_op(judge, complete_hearing, jurisdiction_db):

@@ -260,23 +260,40 @@ class DecisionSummary:
     has_issued_version: bool = False
 
 
-def _listed_state(status: str, decided: datetime | None, worked: datetime | None) -> str:
+NO_WORKSPACE = -1
+"""``hearing_decision.ready_workspace_revision`` when the hearing had no workspace at the ready mark: a revision is never
+negative, so any workspace saved since differs from it."""
+
+
+def _listed_state(
+    status: str,
+    decided: datetime | None,
+    worked: datetime | None,
+    checked_revision: int | None,
+    workspace_revision: int | None,
+) -> str:
     """The state the list shows for a stored status: an unknown one is ``draft``, and a ``ready`` whose hearing's workspace
-    was saved after the decision's last write is ``draft`` (DIAAT-542 AC 4.3.3, see ``decision_summaries``)."""
+    has been saved since the ready mark is ``draft`` (DIAAT-542 AC 4.3.3, see ``decision_summaries``). Since the mark is
+    the workspace revision it checked (``checked_revision``), a workspace with another revision has been saved since: a
+    revision is given in the save's own write, so a save that overlapped the mark is never missed, as a time given before
+    the commit can be. A mark from before 0036 (no revision) falls back to the times: saved after the decision's last write."""
     if status not in STATUSES:
         return DRAFT
-    if status == READY and worked is not None and (decided is None or worked > decided):
+    if status != READY or workspace_revision is None:
+        return status
+    if checked_revision is not None:
+        return DRAFT if workspace_revision != checked_revision else READY
+    if worked is not None and (decided is None or worked > decided):
         return DRAFT
     return status
 
 
-def _workspace_saved_at(session: Session, hearing_id: UUID) -> datetime | None:
-    """When the hearing's workspace was last saved (``None``: it has none). Compared with the decision's last write, a
-    later one makes the list read a ready as drafting (``_listed_state``)."""
-    worked = session.exec(
-        select(col(HearingWorkspace.updated_datetime)).where(col(HearingWorkspace.hearing_id) == hearing_id)
+def _workspace_revision(session: Session, hearing_id: UUID) -> int:
+    """The revision of the hearing's workspace (``NO_WORKSPACE``: it has none), as a ready mark records it."""
+    revision = session.exec(
+        select(col(HearingWorkspace.revision)).where(col(HearingWorkspace.hearing_id) == hearing_id)
     ).first()
-    return _aware(worked) if worked is not None else None
+    return NO_WORKSPACE if revision is None else revision
 
 
 def decision_summaries(session: Session, hearing_ids: Iterable[UUID]) -> dict[UUID, DecisionSummary]:
@@ -287,8 +304,9 @@ def decision_summaries(session: Session, hearing_ids: Iterable[UUID]) -> dict[UU
     stored value this code does not know reads ``draft``, never a blank), and ``missing`` is ``hearing_decision.gap_count``:
     the gaps as of the last decision write, ``None`` when there is no row or that write did not count them. The list does
     not work out the effective state (DA-13), because that builds a document for every row. Instead (DIAAT-542 AC 4.3.3)
-    a stored ``ready`` reads ``draft`` when the hearing's workspace (its answers, dictation and notes) was saved after the
-    decision's last write: the commonest way a ready decision stops being ready. It is one more column in the same query.
+    a stored ``ready`` reads ``draft`` when the hearing's workspace (its answers, dictation and notes) has been saved since
+    the ready mark (its revision is not the one the mark checked, ``_listed_state``): the commonest way a ready decision
+    stops being ready. It is a few more columns in the same query.
     A legal text list or the template changing after ready is not seen here; opening the decision reads it as ``draft``
     (DA-13) and the list is right again from the next write; so is a workspace cleared after ready (it has no row left to
     compare). A workspace save that changed nothing reads ``draft``, which errs on the safe side (D29 measures the list's
@@ -309,7 +327,9 @@ def decision_summaries(session: Session, hearing_ids: Iterable[UUID]) -> dict[UU
                 HearingDecision.status,
                 HearingDecision.gap_count,
                 HearingDecision.updated_datetime,
+                HearingDecision.ready_workspace_revision,
                 HearingWorkspace.updated_datetime,
+                HearingWorkspace.revision,
                 sa_exists()
                 .where(
                     col(HearingDecisionVersion.decision_id) == col(HearingDecision.id),
@@ -322,12 +342,12 @@ def decision_summaries(session: Session, hearing_ids: Iterable[UUID]) -> dict[UU
         ).all()
         found = {
             hearing_id: DecisionSummary(
-                state=_listed_state(status, _aware(updated), _aware(worked)),
+                state=_listed_state(status, _aware(updated), _aware(worked), checked, workspace_revision),
                 missing=gap_count,
                 updated_at=_aware(updated),
                 has_issued_version=bool(issued_version),
             )
-            for hearing_id, status, gap_count, updated, worked, issued_version in rows
+            for hearing_id, status, gap_count, updated, checked, worked, workspace_revision, issued_version in rows
         }
     return {hearing_id: found.get(hearing_id, DecisionSummary()) for hearing_id in ids}
 
@@ -884,8 +904,9 @@ def set_status(
         kind, lines, current_hash, action = KIND_REOPENED, [LINE_REOPENED], issued.content_hash, DECISION_REOPENED
     else:
         pin = None
-        # Read before the document is built, so it is no later than the workspace the build sees (see the ready no-op).
-        worked = _workspace_saved_at(session, row.hearing_id) if to == READY else None
+        # Read before the document is built, so the build sees this revision or a later one: a ready mark records it, and
+        # a save that lands meanwhile has another revision, so the list reads it as drafting (``_listed_state``).
+        checked = _workspace_revision(session, row.hearing_id) if to == READY else None
         try:
             lines, pin = _follow_template_pin(session, record, user, jurisdiction, row)
             built = _build(session, record, user, jurisdiction, row, pin=pin)
@@ -926,21 +947,18 @@ def set_status(
                     )
                 if effective == READY and not lines:
                     # Already ready. A workspace save that changed nothing may have come after the ready mark, and the
-                    # list reads that as drafting (``_listed_state``): the mark's time moves on, so marking ready again
-                    # puts the list right. Nothing else changes: no version, and the concurrency token stays. The time
-                    # moves to that of the save read before the build, not to now: a save committed during the build is
-                    # later still, so the list goes on reading it as drafting until it is checked.
-                    decided = _aware(row.updated_datetime)
-                    if worked is not None and (decided is None or worked > decided):
+                    # list reads that as drafting (``_listed_state``): marking ready again records the revision checked
+                    # now, so the list says ready again. Nothing else changes: no version, and the concurrency token stays.
+                    if checked != row.ready_workspace_revision:
                         session.execute(
                             sa_update(HearingDecision)
                             .where(col(HearingDecision.id) == row.id)
-                            .values(updated_datetime=worked)
+                            .values(ready_workspace_revision=checked)
                         )
                         session.commit()
                         session.refresh(row)
                     return StatusChange(_with_state(session, built, row), written=False)
-                values.update(status=READY, ready_hash=built.hash)
+                values.update(status=READY, ready_hash=built.hash, ready_workspace_revision=checked)
                 kind, lines, action = KIND_READY, [*lines, LINE_READY], DECISION_READY
             elif to == ISSUED:
                 if effective != READY or gaps:

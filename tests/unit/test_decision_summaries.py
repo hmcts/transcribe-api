@@ -19,7 +19,7 @@ from sqlmodel import Session, select
 from tests.unit.jurisdiction_fixtures import IAC_JURISDICTION_ID
 from tests.unit.recording.unit.async_upload_helpers import USER_ID, new_engine
 from transcribe_api.domain import feature_flags
-from transcribe_api.domain.decisions import DecisionSummary, decision_summaries
+from transcribe_api.domain.decisions import NO_WORKSPACE, DecisionSummary, decision_summaries
 from transcribe_api.domain.models_recording import Hearing, HearingDecision, HearingDecisionVersion, HearingWorkspace
 from transcribe_api.runtime import settings_dictation
 
@@ -153,11 +153,16 @@ def test_the_stored_state_is_not_the_effective_one(engine):
         assert decision_summaries(session, [hearing])[hearing].state == "ready"
 
 
-def _workspace_saved(engine, hearing_id: UUID, at: datetime) -> None:
+def _workspace_saved(engine, hearing_id: UUID, at: datetime, revision: int = 0) -> None:
     with Session(engine) as session:
         session.add(
             HearingWorkspace(
-                hearing_id=hearing_id, transcript={}, form_data={}, updated_by=USER_ID, updated_datetime=at
+                hearing_id=hearing_id,
+                transcript={},
+                form_data={},
+                updated_by=USER_ID,
+                updated_datetime=at,
+                revision=revision,
             )
         )
         session.commit()
@@ -166,8 +171,31 @@ def _workspace_saved(engine, hearing_id: UUID, at: datetime) -> None:
 MARKED = datetime(2026, 12, 1, 10, 0, tzinfo=UTC)
 
 
-def test_a_ready_whose_workspace_was_saved_after_it_reads_draft(engine):
-    """DIAAT-542 AC 4.3.3: an answer or dictation saved after the decision was marked ready means it is no longer ready."""
+def test_a_ready_whose_workspace_moved_on_from_the_revision_it_checked_reads_draft(engine):
+    """DIAAT-542 AC 4.3.3: an answer or dictation saved after the decision was marked ready means it is no longer ready.
+    The revisions decide, whatever the times say: a save gives its time before it commits, so one that overlapped the
+    mark can be earlier than it."""
+    moved, same, none_then = _hearing(engine), _hearing(engine), _hearing(engine)
+    _decision(engine, moved, "ready", 0, updated_datetime=MARKED, ready_workspace_revision=3)
+    _decision(engine, same, "ready", 0, updated_datetime=MARKED, ready_workspace_revision=3)
+    _decision(engine, none_then, "ready", 0, updated_datetime=MARKED, ready_workspace_revision=NO_WORKSPACE)
+    _workspace_saved(engine, moved, MARKED - timedelta(seconds=1), revision=4)
+    _workspace_saved(engine, same, MARKED + timedelta(hours=1), revision=3)
+    _workspace_saved(engine, none_then, MARKED - timedelta(seconds=1), revision=0)
+    with Session(engine) as session:
+        found = decision_summaries(session, [moved, same, none_then])
+    assert [found[h].state for h in (moved, same, none_then)] == ["draft", "ready", "draft"]
+
+
+def test_a_ready_marked_with_no_workspace_and_none_since_reads_ready(engine):
+    hearing = _hearing(engine)
+    _decision(engine, hearing, "ready", 0, updated_datetime=MARKED, ready_workspace_revision=NO_WORKSPACE)
+    with Session(engine) as session:
+        assert decision_summaries(session, [hearing])[hearing].state == "ready"
+
+
+def test_a_ready_marked_before_0036_reads_draft_when_its_workspace_was_saved_after_it(engine):
+    """No revision was recorded: the list falls back to the times."""
     later, earlier = _hearing(engine), _hearing(engine)
     _decision(engine, later, "ready", 0, updated_datetime=MARKED)
     _decision(engine, earlier, "ready", 0, updated_datetime=MARKED)

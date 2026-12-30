@@ -1,7 +1,7 @@
 """DIAAT-542 on a real PostgreSQL (TEST_POSTGRES_URL, a throwaway database; skipped without one).
 
 What SQLite cannot show: the hearing list's ``decision_summaries`` reads a ``ready`` as ``draft`` once the workspace was
-saved after it, and says whether a version was issued (also after a reopen), in the one query it always was: an outer
+saved after it (by revision, or by time for a mark from before 0036), and says whether a version was issued (also after a reopen), in the one query it always was: an outer
 join on the workspace and a correlated ``EXISTS`` on the locked versions.
 """
 
@@ -96,6 +96,30 @@ def test_the_list_reads_a_ready_with_a_later_workspace_save_as_draft(fresh_postg
         session.commit()
         found = decision_summaries(session, [later, earlier, bare])
     assert [found[h].state for h in (later, earlier, bare)] == ["draft", "ready", "ready"]
+
+
+def test_the_list_compares_the_workspace_revision_a_ready_mark_checked(fresh_postgres):
+    """The revisions decide, whatever the times say (a save gives its time before it commits)."""
+    moved = _hearing_with_decision(fresh_postgres, "ready", updated_datetime=MARKED, ready_workspace_revision=3)
+    same = _hearing_with_decision(fresh_postgres, "ready", updated_datetime=MARKED, ready_workspace_revision=3)
+    with Session(fresh_postgres) as session:
+        for hearing_id, at, revision in (
+            (moved, MARKED - timedelta(seconds=1), 4),
+            (same, MARKED + timedelta(hours=1), 3),
+        ):
+            session.add(
+                HearingWorkspace(
+                    hearing_id=hearing_id,
+                    transcript={},
+                    form_data={},
+                    updated_by=USER,
+                    updated_datetime=at,
+                    revision=revision,
+                )
+            )
+        session.commit()
+        found = decision_summaries(session, [moved, same])
+    assert (found[moved].state, found[same].state) == ("draft", "ready")
 
 
 def test_the_list_says_a_version_was_issued_also_after_a_reopen(fresh_postgres):
