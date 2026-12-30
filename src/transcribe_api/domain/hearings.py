@@ -1040,14 +1040,26 @@ class WorkspaceRaced(Exception):
 def lock_workspace(session: Session, hearing_id: UUID, jurisdiction_id: UUID) -> HearingWorkspace | None:
     """Hold the hearing's workspace still until the caller commits, as ``save_workspace`` does: the share lock on the
     jurisdiction's document content first, then the workspace row, read again from the database (``populate_existing``:
-    never an earlier read of it this session holds). ``None`` when the hearing has no workspace."""
+    never an earlier read of it this session holds). ``None`` when the hearing has no workspace: then the hearing row is
+    locked as a first save locks it before it makes one, so none is made until the caller commits."""
     content_loader.share_document_content(session, jurisdiction_id)
-    return session.exec(
+    workspace = session.exec(
         select(HearingWorkspace)
         .where(col(HearingWorkspace.hearing_id) == hearing_id)
         .with_for_update()
         .execution_options(populate_existing=True)
     ).first()
+    if workspace is None:
+        session.execute(
+            select(col(Hearing.workspace_revision)).where(col(Hearing.id) == hearing_id).with_for_update(key_share=True)
+        )
+        workspace = session.exec(
+            select(HearingWorkspace)
+            .where(col(HearingWorkspace.hearing_id) == hearing_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        ).first()
+    return workspace
 
 
 def put_answers(

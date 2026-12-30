@@ -629,6 +629,72 @@ def test_an_answer_the_question_no_longer_takes_is_not_restored_and_the_line_say
     assert f"Not restored: the answer to “{label}” is no longer one it takes" in versions(jurisdiction_db)[-1].summary
 
 
+def test_a_box_the_version_had_nothing_in_prints_nothing_after_the_restore(judge, template, jurisdiction_db, history):
+    """Copilot review: a version made before anything was dictated gives its empty box back (as an edit; the notes stay)."""
+    hearing_id, _ = history
+    tag = dictated_tag(template)
+
+    def nothing_dictated_then(snapshot):
+        block = snapshot["document"]["blocks"][tag]
+        block["state"] = "empty_dictated"
+        block["paragraphs"] = [{"text": "[Judgment text: nothing dictated yet]"}]
+        snapshot["edits"].pop(tag, None)
+
+    edit_snapshot(jurisdiction_db, 2, nothing_dictated_then)
+    _form, transcript_before = workspace_of(jurisdiction_db, hearing_id)
+    token = get(judge, hearing_id).json()["version"]
+
+    response = restore(judge, hearing_id, 2, token)
+
+    assert response.status_code == 200, response.text
+    block = response.json()["blocks"][tag]
+    assert [p["text"] for p in block["paragraphs"] if not p["text"].startswith("[")] == []
+    assert block["edited"] is True
+    assert workspace_of(jurisdiction_db, hearing_id)[1] == transcript_before
+
+
+def test_a_box_the_version_could_edit_that_the_template_no_longer_has_is_named(judge, jurisdiction_db, history):
+    """Copilot review: a box with no edit of its own is not dropped without a line either."""
+    hearing_id, _ = history
+
+    def a_box_that_has_gone(snapshot):
+        snapshot["document"]["blocks"]["GoneBox"] = {
+            "label": "Gone heading",
+            "kind": "written",
+            "state": "filled",
+            "editable": True,
+            "paragraphs": [{"text": "words of a box that has gone"}],
+        }
+
+    edit_snapshot(jurisdiction_db, 2, a_box_that_has_gone)
+    token = get(judge, hearing_id).json()["version"]
+
+    assert restore(judge, hearing_id, 2, token).status_code == 200
+    lines = versions(jurisdiction_db)[-1].summary
+    assert lines.count("Not restored: “Gone heading” is not in this template") == 1
+
+
+def test_a_ready_decision_whose_answers_but_not_words_come_back_stays_ready_in_the_list(
+    judge, jurisdiction_db, history
+):
+    """Copilot review: the restore saved Details, so a decision still ready records that revision (DIAAT-542 list)."""
+    hearing_id, _ = history
+    # Version 3's answers, but with a trailing space the document does not print.
+    edit_snapshot(jurisdiction_db, 3, lambda snapshot: snapshot["answers"].update({"Party1": "B Jones "}))
+    ready = status(judge, hearing_id, "ready", get(judge, hearing_id).json()["version"])
+    assert ready.status_code == 200, ready.text
+
+    response = restore(judge, hearing_id, 3, ready.json()["version"])
+
+    assert response.status_code == 200, response.text
+    assert response.json()["restored_answers"] == {"Party1": "B Jones "}
+    assert response.json()["state"] == "ready"
+    with Session(jurisdiction_db) as session:
+        revision = session.get(HearingWorkspace, hearing_id).revision
+        assert stored_row(jurisdiction_db, hearing_id).ready_workspace_revision == revision
+        assert decisions.decision_summaries(session, [hearing_id])[hearing_id].state == "ready"
+
+
 def test_restoring_the_current_answers_writes_nothing_to_details(judge, jurisdiction_db, history):
     hearing_id, _ = history
     token = get(judge, hearing_id).json()["version"]

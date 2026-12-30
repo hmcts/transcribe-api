@@ -2097,9 +2097,10 @@ def restore_version(
         if problem.kind == "invalid" and problem.tag in answers:
             answers.pop(problem.tag)
             left_out.append(LINE_NOT_AN_ANSWER.format(label=current.document.blocks[problem.tag].label))
+    workspace_revision: int | None = None
     if answers:
         try:
-            hearings.put_answers(session, record, user.id, jurisdiction.id, answers, now=moment)
+            workspace_revision = hearings.put_answers(session, record, user.id, jurisdiction.id, answers, now=moment)
         except hearings.WorkspaceRaced:
             session.rollback()
             raise _changed(session, record, user, jurisdiction) from None
@@ -2120,11 +2121,22 @@ def restore_version(
     for tag, old in old_blocks.items():
         block = made.document.blocks.get(tag)
         paragraphs = old.get("paragraphs")
-        if block is None or not block.editable or old.get("state") in ("gap", "empty_dictated", None):
+        if block is None or not block.editable:
+            # A box the judge could edit then that this template no longer has, or no longer lets them edit.
+            if old.get("editable") is True:
+                line = (
+                    LINE_NOT_IN_TEMPLATE.format(label=old.get("label") or tag)
+                    if block is None
+                    else LINE_NOT_EDITABLE.format(label=block.label)
+                )
+                if line not in left_out:
+                    left_out.append(line)
             continue
-        if not isinstance(paragraphs, list):
+        if old.get("state") is None or not isinstance(paragraphs, list):
             continue
         words = [p.get("text", "") if isinstance(p, dict) else "" for p in paragraphs]
+        if old.get("state") in ("gap", "empty_dictated"):
+            words = words[1:]  # the placeholder is not words: the version printed nothing of its own here
         if words == [p.text for p in _current_paragraphs(block)]:
             continue
         edit = _edit_for(made, tag, words, kept.get(tag) or (row.edits or {}).get(tag), moment)
@@ -2144,6 +2156,9 @@ def restore_version(
     values: dict[str, Any] = {"edits": kept, "quotes": quotes, "gap_count": len(after.document.gaps)}
     if row.status == READY and after.hash != row.ready_hash:
         values.update(status=DRAFT, ready_hash=None)
+    elif row.status == READY and workspace_revision is not None:
+        # Still ready, and the restore saved Details: the list compares against this revision (DIAAT-542).
+        values["ready_workspace_revision"] = workspace_revision
     _write_version(
         session,
         record,
