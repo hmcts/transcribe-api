@@ -37,7 +37,7 @@ from tests.unit.test_decision_store import (
 )
 from tests.unit.test_jurisdiction_templates_api import VALUES, complete
 from transcribe_api.api import routes_decision
-from transcribe_api.domain import decisions, feature_flags, job_history
+from transcribe_api.domain import decisions, feature_flags, hearings, job_history
 from transcribe_api.domain.models_dictation import AuditLog, JurisdictionTemplate, TemplateFile
 from transcribe_api.domain.models_recording import Hearing, HearingDecision, HearingDecisionVersion, HearingWorkspace
 from transcribe_api.runtime import settings_dictation
@@ -170,6 +170,19 @@ def test_marking_ready_again_after_a_workspace_save_that_changed_nothing_puts_th
     assert (again.status_code, again.json()["state"], again.json()["version"]) == (200, "ready", 2)
     assert len(versions(jurisdiction_db)) == 2
     assert _listed(jurisdiction_db, complete_hearing) == "ready"
+
+
+def test_a_workspace_cleared_after_the_ready_mark_reads_drafting(judge, complete_hearing, jurisdiction_db):
+    """Copilot review (DIAAT-542): clearing the workspace removes the answers the mark checked, so the list says
+    drafting; and the decision can't be marked ready again until they are filled in."""
+    status(judge, complete_hearing, "ready", 1)
+    with Session(jurisdiction_db) as session:
+        assert hearings.delete_workspace(session, complete_hearing)
+
+    assert _listed(jurisdiction_db, complete_hearing) == "draft"
+    again = status(judge, complete_hearing, "ready", 2)
+    assert (again.status_code, again.json()["detail"]["code"]) == (409, "decision_not_ready")
+    assert _listed(jurisdiction_db, complete_hearing) == "draft"
 
 
 def _a_save_lands_while_it_builds(monkeypatch, hearing_id: UUID) -> None:

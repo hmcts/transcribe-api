@@ -187,6 +187,17 @@ def test_a_ready_whose_workspace_moved_on_from_the_revision_it_checked_reads_dra
     assert [found[h].state for h in (moved, same, none_then)] == ["draft", "ready", "draft"]
 
 
+def test_a_ready_whose_workspace_was_cleared_since_reads_draft(engine):
+    """Copilot review (DIAAT-542): the mark checked a workspace that has gone, so the decision is no longer what was
+    marked. A mark from before 0036 has no revision to compare, and stays as stored."""
+    cleared, legacy = _hearing(engine), _hearing(engine)
+    _decision(engine, cleared, "ready", 0, updated_datetime=MARKED, ready_workspace_revision=3)
+    _decision(engine, legacy, "ready", 0, updated_datetime=MARKED)
+    with Session(engine) as session:
+        found = decision_summaries(session, [cleared, legacy])
+    assert (found[cleared].state, found[legacy].state) == ("draft", "ready")
+
+
 def test_a_ready_marked_with_no_workspace_and_none_since_reads_ready(engine):
     hearing = _hearing(engine)
     _decision(engine, hearing, "ready", 0, updated_datetime=MARKED, ready_workspace_revision=NO_WORKSPACE)

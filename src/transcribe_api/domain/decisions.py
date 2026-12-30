@@ -276,13 +276,18 @@ def _listed_state(
     has been saved since the ready mark is ``draft`` (DIAAT-542 AC 4.3.3, see ``decision_summaries``). Since the mark is
     the workspace revision it checked (``checked_revision``), a workspace with another revision has been saved since: a
     revision is given in the save's own write, so a save that overlapped the mark is never missed, as a time given before
-    the commit can be. A mark from before 0036 (no revision) falls back to the times: saved after the decision's last write."""
+    the commit can be. A workspace cleared since (``workspace_revision`` is ``None``: no row) has moved on too, unless the
+    mark found none either. A mark from before 0036 (no revision) falls back to the times: saved after the decision's last
+    write; a workspace cleared since is not seen then."""
     if status not in STATUSES:
         return DRAFT
-    if status != READY or workspace_revision is None:
+    if status != READY:
         return status
     if checked_revision is not None:
-        return DRAFT if workspace_revision != checked_revision else READY
+        now = NO_WORKSPACE if workspace_revision is None else workspace_revision
+        return DRAFT if now != checked_revision else READY
+    if workspace_revision is None:
+        return status
     if worked is not None and (decided is None or worked > decided):
         return DRAFT
     return status
@@ -308,8 +313,8 @@ def decision_summaries(session: Session, hearing_ids: Iterable[UUID]) -> dict[UU
     the ready mark (its revision is not the one the mark checked, ``_listed_state``): the commonest way a ready decision
     stops being ready. It is a few more columns in the same query.
     A legal text list or the template changing after ready is not seen here; opening the decision reads it as ``draft``
-    (DA-13) and the list is right again from the next write; so is a workspace cleared after ready (it has no row left to
-    compare). A workspace save that changed nothing reads ``draft``, which errs on the safe side (D29 measures the list's
+    (DA-13) and the list is right again from the next write. A workspace cleared after ready reads ``draft`` too (its
+    revision is gone), except for a mark from before 0036, which has no revision to compare. A workspace save that changed nothing reads ``draft``, which errs on the safe side (D29 measures the list's
     performance).
 
     **Off means none.** Unless ``decision_tab`` and ``hearing_records`` (as the retention guard of D38 lets it be) are both
