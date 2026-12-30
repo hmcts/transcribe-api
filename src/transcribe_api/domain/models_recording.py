@@ -665,7 +665,10 @@ class HearingDecision(BaseTable, table=True):
     a save that is batched into the newest version (DA-12), which leaves ``version`` as it is; so a tab that read before
     any write is refused (DIAAT-562). ``gap_count`` is the number of gaps at the last write (the list shows it without building the
     document). ``edits`` (``{tag: {paragraphs, edited_at, base_hash}}``) and ``quotes`` are written by the edit and
-    quote units. No user or jurisdiction foreign key (as ``hearing_workspace``): the row never blocks removing a user."""
+    quote units. ``ready_workspace_revision`` (0036, DIAAT-542) is the hearing's workspace revision the last ready mark
+    checked (``-1``: the hearing had no workspace then; ``None``: marked before 0036); the hearing list reads a ``ready``
+    as drafting when the workspace has moved on from it (``domain/decisions._listed_state``). No user or jurisdiction
+    foreign key (as ``hearing_workspace``): the row never blocks removing a user."""
 
     __tablename__ = "hearing_decision"
 
@@ -684,6 +687,7 @@ class HearingDecision(BaseTable, table=True):
     edits: dict = Field(default_factory=dict, sa_column=Column(JSONB, nullable=False))
     quotes: list = Field(default_factory=list, sa_column=Column(JSONB, nullable=False))
     issued_at: datetime | None = Field(default=None, sa_type=DateTime(timezone=True))
+    ready_workspace_revision: int | None = Field(default=None, sa_column=Column(Integer, nullable=True))
 
 
 class HearingDecisionVersion(SQLModel, table=True):

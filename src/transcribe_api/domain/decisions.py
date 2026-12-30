@@ -40,6 +40,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import UUID, uuid4
 
+from sqlalchemy import exists as sa_exists
 from sqlalchemy import select as sa_select
 from sqlalchemy import update as sa_update
 from sqlalchemy.exc import IntegrityError
@@ -86,6 +87,7 @@ from transcribe_api.domain.models_recording import (
     Hearing,
     HearingDecision,
     HearingDecisionVersion,
+    HearingWorkspace,
     SpeechBatchJob,
 )
 from transcribe_api.stt.announcements import ANNOUNCEMENT
@@ -254,6 +256,49 @@ class DecisionSummary:
     state: DecisionState = "none"
     missing: int | None = None
     updated_at: datetime | None = None
+    # A version was issued (DIAAT-542): still true after a reopen, so the list's delete warns that it goes too.
+    has_issued_version: bool = False
+
+
+NO_WORKSPACE = -1
+"""``hearing_decision.ready_workspace_revision`` when the hearing had no workspace at the ready mark: a revision is never
+negative, so any workspace saved since differs from it."""
+
+
+def _listed_state(
+    status: str,
+    decided: datetime | None,
+    worked: datetime | None,
+    checked_revision: int | None,
+    workspace_revision: int | None,
+) -> str:
+    """The state the list shows for a stored status: an unknown one is ``draft``, and a ``ready`` whose hearing's workspace
+    has been saved since the ready mark is ``draft`` (DIAAT-542 AC 4.3.3, see ``decision_summaries``). Since the mark is
+    the workspace revision it checked (``checked_revision``), a workspace with another revision has been saved since: a
+    revision is given in the save's own write, so a save that overlapped the mark is never missed, as a time given before
+    the commit can be. A workspace cleared since (``workspace_revision`` is ``None``: no row) has moved on too, unless the
+    mark found none either. A mark from before 0036 (no revision) falls back to the times: saved after the decision's last
+    write; a workspace cleared since is not seen then."""
+    if status not in STATUSES:
+        return DRAFT
+    if status != READY:
+        return status
+    if checked_revision is not None:
+        now = NO_WORKSPACE if workspace_revision is None else workspace_revision
+        return DRAFT if now != checked_revision else READY
+    if workspace_revision is None:
+        return status
+    if worked is not None and (decided is None or worked > decided):
+        return DRAFT
+    return status
+
+
+def _workspace_revision(session: Session, hearing_id: UUID) -> int:
+    """The revision of the hearing's workspace (``NO_WORKSPACE``: it has none), as a ready mark records it."""
+    revision = session.exec(
+        select(col(HearingWorkspace.revision)).where(col(HearingWorkspace.hearing_id) == hearing_id)
+    ).first()
+    return NO_WORKSPACE if revision is None else revision
 
 
 def decision_summaries(session: Session, hearing_ids: Iterable[UUID]) -> dict[UUID, DecisionSummary]:
@@ -263,10 +308,14 @@ def decision_summaries(session: Session, hearing_ids: Iterable[UUID]) -> dict[UU
     **The state is the stored one** (``draft``, ``ready`` or ``issued``; ``none`` for a hearing with no stored decision; a
     stored value this code does not know reads ``draft``, never a blank), and ``missing`` is ``hearing_decision.gap_count``:
     the gaps as of the last decision write, ``None`` when there is no row or that write did not count them. The list does
-    not work out the effective state (DA-13), because that builds a document for every row. So **the list can show "Ready
-    to issue" for a decision whose sources changed after it was marked ready** (an answer edited in Details, a passage
-    dictated); opening the decision reads it as ``draft`` (DA-13) and the list is right again from the next write. That is
-    the cost of keeping the list fast (D29 measures its performance).
+    not work out the effective state (DA-13), because that builds a document for every row. Instead (DIAAT-542 AC 4.3.3)
+    a stored ``ready`` reads ``draft`` when the hearing's workspace (its answers, dictation and notes) has been saved since
+    the ready mark (its revision is not the one the mark checked, ``_listed_state``): the commonest way a ready decision
+    stops being ready. It is a few more columns in the same query.
+    A legal text list or the template changing after ready is not seen here; opening the decision reads it as ``draft``
+    (DA-13) and the list is right again from the next write. A workspace cleared after ready reads ``draft`` too (its
+    revision is gone), except for a mark from before 0036, which has no revision to compare. A workspace save that changed nothing reads ``draft``, which errs on the safe side (D29 measures the list's
+    performance).
 
     **Off means none.** Unless ``decision_tab`` and ``hearing_records`` (as the retention guard of D38 lets it be) are both
     on, every id is ``none`` and the database is not asked, so the list behaves as it did before the decision store: the
@@ -283,15 +332,27 @@ def decision_summaries(session: Session, hearing_ids: Iterable[UUID]) -> dict[UU
                 HearingDecision.status,
                 HearingDecision.gap_count,
                 HearingDecision.updated_datetime,
-            ).where(col(HearingDecision.hearing_id).in_(ids))
+                HearingDecision.ready_workspace_revision,
+                HearingWorkspace.updated_datetime,
+                HearingWorkspace.revision,
+                sa_exists()
+                .where(
+                    col(HearingDecisionVersion.decision_id) == col(HearingDecision.id),
+                    col(HearingDecisionVersion.locked).is_(True),
+                )
+                .correlate(HearingDecision),
+            )
+            .outerjoin(HearingWorkspace, col(HearingWorkspace.hearing_id) == col(HearingDecision.hearing_id))
+            .where(col(HearingDecision.hearing_id).in_(ids))
         ).all()
         found = {
             hearing_id: DecisionSummary(
-                state=status if status in STATUSES else DRAFT,
+                state=_listed_state(status, _aware(updated), _aware(worked), checked, workspace_revision),
                 missing=gap_count,
                 updated_at=_aware(updated),
+                has_issued_version=bool(issued_version),
             )
-            for hearing_id, status, gap_count, updated in rows
+            for hearing_id, status, gap_count, updated, checked, worked, workspace_revision, issued_version in rows
         }
     return {hearing_id: found.get(hearing_id, DecisionSummary()) for hearing_id in ids}
 
@@ -472,15 +533,33 @@ def _flag_changed_sources(made: decision_preview.Built, stored_edits: dict[str, 
     return document.model_copy(update={"blocks": blocks})
 
 
-def _with_state(built: Built, row: HearingDecision) -> DecisionDocument:
-    """The built document with the row's effective state, version and times."""
+def _with_state(session: Session, built: Built, row: HearingDecision) -> DecisionDocument:
+    """The built document with the row's effective state, version and times, and whether an earlier version was issued
+    (a reopened decision is a draft that keeps its issued version: deleting the hearing deletes it too, DIAAT-542)."""
     return built.document.model_copy(
         update={
             "state": effective_state(row.status, row.ready_hash, built.hash),
             "version": row.revision,
             "saved_at": _iso(row.updated_datetime or row.created_datetime),
             "issued_at": _iso(row.issued_at),
+            "has_issued_version": _has_issued_version(session, row),
         }
+    )
+
+
+def _has_issued_version(session: Session, row: HearingDecision) -> bool:
+    """Whether the decision has a locked (issued) version. Version 1 is never one, so a new decision asks nothing."""
+    if row.status == ISSUED:
+        return True
+    if row.version < 2:
+        return False
+    return (
+        session.exec(
+            select(col(HearingDecisionVersion.id))
+            .where(col(HearingDecisionVersion.decision_id) == row.id, col(HearingDecisionVersion.locked).is_(True))
+            .limit(1)
+        ).first()
+        is not None
     )
 
 
@@ -584,6 +663,7 @@ def _issued_document(session: Session, row: HearingDecision, *, with_layout: boo
             "version": row.revision,
             "saved_at": _iso(locked.created_datetime),
             "issued_at": _iso(row.issued_at),
+            "has_issued_version": True,
         }
     )
 
@@ -606,7 +686,7 @@ def read_decision(
     if row is not None and row.status == ISSUED:
         return _issued_document(session, row, with_layout=with_layout)
     built = _build(session, record, user, jurisdiction, row, with_layout=with_layout)
-    return _with_state(built, row) if row is not None else built.document
+    return _with_state(session, built, row) if row is not None else built.document
 
 
 @dataclass(frozen=True)
@@ -643,7 +723,7 @@ def file_source(
             raise Refused(409, TEMPLATE_FILE_MISSING, "The template file could not be read.")
         return FileSource(document, content, _case_reference(session, record, None))
     built = _build(session, record, user, jurisdiction, row, with_layout=False)
-    document = _with_state(built, row) if row is not None else built.document
+    document = _with_state(session, built, row) if row is not None else built.document
     assert built.template.content is not None
     fallback = case_reference_of(built.fields, built.inputs.values)
     return FileSource(document, built.template.content, _case_reference(session, record, fallback))
@@ -690,7 +770,7 @@ def start_decision(
             raise Refused(404, "hearing_not_found", "Hearing not found") from None
         return read_decision(session, record, user, jurisdiction), False
     session.refresh(row)
-    return _with_state(built, row), True
+    return _with_state(session, built, row), True
 
 
 def _started(
@@ -829,6 +909,9 @@ def set_status(
         kind, lines, current_hash, action = KIND_REOPENED, [LINE_REOPENED], issued.content_hash, DECISION_REOPENED
     else:
         pin = None
+        # Read before the document is built, so the build sees this revision or a later one: a ready mark records it, and
+        # a save that lands meanwhile has another revision, so the list reads it as drafting (``_listed_state``).
+        checked = _workspace_revision(session, row.hearing_id) if to == READY else None
         try:
             lines, pin = _follow_template_pin(session, record, user, jurisdiction, row)
             built = _build(session, record, user, jurisdiction, row, pin=pin)
@@ -868,8 +951,19 @@ def set_status(
                         gaps=list(gaps),
                     )
                 if effective == READY and not lines:
-                    return StatusChange(_with_state(built, row), written=False)
-                values.update(status=READY, ready_hash=built.hash)
+                    # Already ready. A workspace save that changed nothing may have come after the ready mark, and the
+                    # list reads that as drafting (``_listed_state``): marking ready again records the revision checked
+                    # now, so the list says ready again. Nothing else changes: no version, and the concurrency token stays.
+                    if checked != row.ready_workspace_revision:
+                        session.execute(
+                            sa_update(HearingDecision)
+                            .where(col(HearingDecision.id) == row.id)
+                            .values(ready_workspace_revision=checked)
+                        )
+                        session.commit()
+                        session.refresh(row)
+                    return StatusChange(_with_state(session, built, row), written=False)
+                values.update(status=READY, ready_hash=built.hash, ready_workspace_revision=checked)
                 kind, lines, action = KIND_READY, [*lines, LINE_READY], DECISION_READY
             elif to == ISSUED:
                 if effective != READY or gaps:
@@ -884,7 +978,7 @@ def set_status(
                 kind, lines, locked, action = KIND_ISSUED, [*lines, LINE_ISSUED], True, DECISION_ISSUED
             else:  # draft, from ready or draft
                 if was == DRAFT and not lines:
-                    return StatusChange(_with_state(built, row), written=False)
+                    return StatusChange(_with_state(session, built, row), written=False)
                 values.update(status=DRAFT, ready_hash=None)
                 kind, lines = KIND_DRAFT, [*lines, LINE_DRAFT]
             current_hash = built.hash
@@ -929,7 +1023,7 @@ def set_status(
     elif row.status == ISSUED:
         document = _issued_document(session, row)
     else:
-        document = _with_state(built, row)
+        document = _with_state(session, built, row)
     detail = {"from": was, "to": row.status, "version": row.version, "gap_count": row.gap_count}
     return StatusChange(document, written=True, audit_action=action, audit_detail=detail)
 
@@ -940,8 +1034,14 @@ def _document_after_reopen(session, record, user, jurisdiction, row, fallback: D
     try:
         return read_decision(session, record, user, jurisdiction)
     except Refused:
+        # Also used after back-to-draft and an edit reset, so the flag is read, not assumed (DIAAT-542).
         return fallback.model_copy(
-            update={"version": row.revision, "saved_at": _iso(row.updated_datetime), "issued_at": None}
+            update={
+                "version": row.revision,
+                "saved_at": _iso(row.updated_datetime),
+                "issued_at": None,
+                "has_issued_version": _has_issued_version(session, row),
+            }
         )
 
 
@@ -1250,7 +1350,7 @@ def save_edit(
     clean = _submitted_texts(block, texts)
     if clean == [p.text for p in current]:
         session.rollback()
-        return EditChange(_with_state(built, row) if row is not None else built.document, written=False)
+        return EditChange(_with_state(session, built, row) if row is not None else built.document, written=False)
 
     if row is not None:  # a write is certain now: a template that has moved is shown first
         _refuse_if_pin_moved(session, record, user, jurisdiction, row, moment)
@@ -1313,7 +1413,7 @@ def save_edit(
         join=join,
     )
     session.refresh(row)
-    return EditChange(_with_state(after, row), written=True)
+    return EditChange(_with_state(session, after, row), written=True)
 
 
 def _create_with_edit(
@@ -1392,7 +1492,7 @@ def _create_second_version(
             raise Refused(404, "hearing_not_found", "Hearing not found") from None
         raise _changed(session, record, user, jurisdiction) from None
     session.refresh(row)
-    return _with_state(after, row)
+    return _with_state(session, after, row)
 
 
 def reset_edit(
@@ -1434,7 +1534,7 @@ def reset_edit(
         if block is None or not block.editable:
             raise _not_editable()
         session.rollback()
-        return EditChange(_with_state(built, row), written=False)
+        return EditChange(_with_state(session, built, row), written=False)
     _refuse_if_pin_moved(session, record, user, jurisdiction, row, moment)
     stored.pop(tag)
     label = block.label if block is not None else tag
@@ -1466,7 +1566,7 @@ def reset_edit(
         now=moment,
     )
     session.refresh(row)
-    return EditChange(_with_state(after, row), written=True)
+    return EditChange(_with_state(session, after, row), written=True)
 
 
 def _reset_without_template(
@@ -1680,7 +1780,7 @@ def add_quote(
             return QuoteChange(refused.document, written=False)
         raise
     session.refresh(row)
-    return QuoteChange(_with_state(after, row), written=True)
+    return QuoteChange(_with_state(session, after, row), written=True)
 
 
 def remove_quote(
@@ -1759,7 +1859,7 @@ def remove_quote(
         now=moment,
     )
     session.refresh(row)
-    return QuoteChange(_with_state(after, row), written=True)
+    return QuoteChange(_with_state(session, after, row), written=True)
 
 
 def _no_quote_target() -> Refused:
@@ -1867,6 +1967,7 @@ def version_document(
             "version": row.revision,
             "saved_at": moment,
             "issued_at": moment if target.locked else None,
+            "has_issued_version": _has_issued_version(session, row),
             "view": DocumentView(version=number, current=number == row.version),
         }
     )
@@ -1995,7 +2096,7 @@ def restore_version(
         now=moment,
     )
     session.refresh(row)
-    return RestoreChange(_with_state(after, row), {"from_version": number, "to_version": row.version})
+    return RestoreChange(_with_state(session, after, row), {"from_version": number, "to_version": row.version})
 
 
 def audit_restore(user: AuthenticatedUser, hearing_id: UUID, change: RestoreChange) -> None:

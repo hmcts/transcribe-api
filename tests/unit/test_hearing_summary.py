@@ -337,7 +337,7 @@ def test_a_one_day_complete_hearing_needs_review_when_it_has_passages_to_check(c
         "passages_to_check": 3,
     }
     assert item["notes"] is None and item["dictation_ids"] == []
-    assert item["decision"] == {"state": "none", "missing": None, "source": None}
+    assert item["decision"] == {"state": "none", "missing": None, "source": None, "has_issued_version": False}
     assert item["template"] is None
     assert day.id  # the day is not a row of its own
 
@@ -510,7 +510,7 @@ def test_an_unlinked_dictation_that_is_not_done_is_a_row_in_drafting_decision(cl
     assert item["template"] == {"id": None, "name": "Judgment"}
     assert item["hearing_date"] is None and item["notes"] is None and item["dictation_ids"] == []
     assert item["recording"]["state"] == "none" and item["recording"]["days"] == 0
-    assert item["decision"] == {"state": "draft", "missing": None, "source": "dictation"}
+    assert item["decision"] == {"state": "draft", "missing": None, "source": "dictation", "has_issued_version": False}
     assert (item["status"], item["status_label"]) == ("drafting", "Drafting decision")
 
 
@@ -519,7 +519,7 @@ def test_an_unlinked_dictation_tagged_done_is_issued(client, engine):
 
     (item,) = _get(client)["items"]
 
-    assert item["decision"] == {"state": "issued", "missing": None, "source": "dictation"}
+    assert item["decision"] == {"state": "issued", "missing": None, "source": "dictation", "has_issued_version": False}
     assert (item["status"], item["status_label"]) == ("issued", "Issued")
 
 
@@ -546,7 +546,7 @@ def test_a_linked_dictation_is_folded_into_its_hearing_and_is_not_a_row(client, 
     assert body["total"] == 1 and item["id"] == str(hearing_id) and item["kind"] == "hearing"
     assert item["dictation_ids"] == [str(newer), str(older)]  # newest first
     # "The decision" is the most recent (BD-G): not done, so Drafting decision, whatever an older one says.
-    assert item["decision"] == {"state": "draft", "missing": None, "source": "dictation"}
+    assert item["decision"] == {"state": "draft", "missing": None, "source": "dictation", "has_issued_version": False}
     assert item["status"] == "drafting"
 
 
@@ -626,7 +626,7 @@ def test_a_hearing_with_a_stored_ready_decision_is_ready_to_issue_and_says_how_m
 
     (item,) = _get(client)["items"]
 
-    assert item["decision"] == {"state": "ready", "missing": 0, "source": "decision"}
+    assert item["decision"] == {"state": "ready", "missing": 0, "source": "decision", "has_issued_version": False}
     assert item["status"] == "ready" and item["status_label"] == "Ready to issue"
 
 
@@ -639,7 +639,7 @@ def test_a_stored_draft_decision_is_drafting_with_its_gap_count(client, engine, 
 
     (item,) = _get(client)["items"]
 
-    assert item["decision"] == {"state": "draft", "missing": 4, "source": "decision"}
+    assert item["decision"] == {"state": "draft", "missing": 4, "source": "decision", "has_issued_version": False}
     assert item["status"] == "drafting"
 
 
@@ -667,7 +667,7 @@ def test_a_stored_decision_wins_over_the_done_tag_of_a_linked_dictation(client, 
 
     (item,) = _get(client)["items"]
 
-    assert item["decision"] == {"state": "draft", "missing": 1, "source": "decision"}
+    assert item["decision"] == {"state": "draft", "missing": 1, "source": "decision", "has_issued_version": False}
     assert item["status"] == "drafting"
 
 
@@ -683,9 +683,19 @@ def test_a_hearing_with_no_stored_decision_keeps_the_dictation_and_the_done_tag_
 
     items = _by_id(_get(client))
 
-    assert items[str(done)]["decision"] == {"state": "issued", "missing": None, "source": "dictation"}
+    assert items[str(done)]["decision"] == {
+        "state": "issued",
+        "missing": None,
+        "source": "dictation",
+        "has_issued_version": False,
+    }
     assert items[str(done)]["status"] == "issued"
-    assert items[str(bare)]["decision"] == {"state": "none", "missing": None, "source": None}
+    assert items[str(bare)]["decision"] == {
+        "state": "none",
+        "missing": None,
+        "source": None,
+        "has_issued_version": False,
+    }
 
 
 @pytest.mark.parametrize(
@@ -706,7 +716,12 @@ def test_with_the_flags_off_a_stored_decision_is_not_shown_and_the_done_tag_stil
 
     items = _by_id(_get(client))
 
-    assert items[str(stored)]["decision"] == {"state": "none", "missing": None, "source": None}
+    assert items[str(stored)]["decision"] == {
+        "state": "none",
+        "missing": None,
+        "source": None,
+        "has_issued_version": False,
+    }
     assert items[str(stored)]["status"] == "review"
     assert items[str(done)]["decision"]["source"] == "dictation" and items[str(done)]["status"] == "issued"
 
@@ -721,8 +736,18 @@ def test_the_decision_of_a_job_from_before_hearings_and_of_a_dictation_row_is_un
 
     items = _by_id(_get(client))
 
-    assert items[str(legacy.id)]["decision"] == {"state": "none", "missing": None, "source": None}
-    assert items[str(dictation)]["decision"] == {"state": "issued", "missing": None, "source": "dictation"}
+    assert items[str(legacy.id)]["decision"] == {
+        "state": "none",
+        "missing": None,
+        "source": None,
+        "has_issued_version": False,
+    }
+    assert items[str(dictation)]["decision"] == {
+        "state": "issued",
+        "missing": None,
+        "source": "dictation",
+        "has_issued_version": False,
+    }
 
 
 def test_the_number_of_queries_does_not_grow_with_stored_decisions_on_the_page(client, engine, monkeypatch):

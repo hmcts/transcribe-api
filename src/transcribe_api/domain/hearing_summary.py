@@ -131,6 +131,8 @@ class DecisionView:
     state: DecisionState = "none"
     missing: int | None = None
     source: Literal["decision", "dictation"] | None = None
+    # A stored decision with an issued version, also after a reopen (DIAAT-542): a delete warns that it goes too.
+    has_issued_version: bool = False
 
 
 @dataclass(frozen=True)
@@ -518,7 +520,15 @@ def _decision_of(
     row: the state comes from the newest linked or own dictation, as Appendix A says, and the second value is ``none`` so
     the dictation and the Done tag decide (D28, Phase 1)."""
     if stored is not None and stored.state != "none":
-        return DecisionView(state=stored.state, missing=stored.missing, source="decision"), stored.state
+        return (
+            DecisionView(
+                state=stored.state,
+                missing=stored.missing,
+                source="decision",
+                has_issued_version=stored.has_issued_version,
+            ),
+            stored.state,
+        )
     if dictation == "none":
         return DecisionView(), "none"
     return DecisionView(state="issued" if dictation == "done" else "draft", missing=None, source="dictation"), "none"

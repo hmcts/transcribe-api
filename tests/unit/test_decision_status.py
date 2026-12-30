@@ -12,11 +12,13 @@ from __future__ import annotations
 import json
 import logging
 import re
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from uuid import UUID
 
 import pytest
 from sqlalchemy import event
+from sqlalchemy import update as sa_update
 from sqlmodel import Session, select
 
 from tests.unit import test_decision_store as store
@@ -35,9 +37,9 @@ from tests.unit.test_decision_store import (
 )
 from tests.unit.test_jurisdiction_templates_api import VALUES, complete
 from transcribe_api.api import routes_decision
-from transcribe_api.domain import decisions, feature_flags, job_history
+from transcribe_api.domain import decisions, feature_flags, hearings, job_history
 from transcribe_api.domain.models_dictation import AuditLog, JurisdictionTemplate, TemplateFile
-from transcribe_api.domain.models_recording import Hearing, HearingDecision, HearingDecisionVersion
+from transcribe_api.domain.models_recording import Hearing, HearingDecision, HearingDecisionVersion, HearingWorkspace
 from transcribe_api.runtime import settings_dictation
 
 pytestmark = pytest.mark.real_jurisdictions
@@ -127,6 +129,134 @@ def test_marking_ready_writes_a_version_a_hash_and_one_audit_row(judge, complete
     assert response.headers["Cache-Control"] == "no-store"
 
 
+def _save_workspace_again(session: Session, hearing_id: UUID, at: datetime) -> None:
+    """A workspace save as ``save_workspace`` writes it: the revision goes up by one, with the time given (a save gives
+    its time before it commits, so it can be earlier than a ready mark it overlapped). Not committed here."""
+    session.execute(
+        sa_update(HearingWorkspace)
+        .where(HearingWorkspace.hearing_id == hearing_id)
+        .values(revision=HearingWorkspace.revision + 1, updated_datetime=at)
+    )
+
+
+def _listed(jurisdiction_db, hearing_id: UUID) -> str:
+    with Session(jurisdiction_db) as session:
+        return decisions.decision_summaries(session, [hearing_id])[hearing_id].state
+
+
+def test_a_ready_mark_records_the_workspace_revision_it_checked(judge, complete_hearing, jurisdiction_db):
+    with Session(jurisdiction_db) as session:
+        revision = session.get(HearingWorkspace, complete_hearing).revision
+
+    status(judge, complete_hearing, "ready", 1)
+
+    assert stored_row(jurisdiction_db, complete_hearing).ready_workspace_revision == revision
+    assert _listed(jurisdiction_db, complete_hearing) == "ready"
+
+
+def test_marking_ready_again_after_a_workspace_save_that_changed_nothing_puts_the_list_right(
+    judge, complete_hearing, jurisdiction_db
+):
+    """DIAAT-542: a workspace saved after the ready mark makes the list say drafting even when nothing in the decision
+    changed; marking ready again records the revision it checked (no version, the same token), so the list says ready."""
+    status(judge, complete_hearing, "ready", 1)
+    with Session(jurisdiction_db) as session:
+        _save_workspace_again(session, complete_hearing, datetime.now(UTC))
+        session.commit()
+    assert _listed(jurisdiction_db, complete_hearing) == "draft"
+
+    again = status(judge, complete_hearing, "ready", 2)
+
+    assert (again.status_code, again.json()["state"], again.json()["version"]) == (200, "ready", 2)
+    assert len(versions(jurisdiction_db)) == 2
+    assert _listed(jurisdiction_db, complete_hearing) == "ready"
+
+
+def test_a_workspace_cleared_after_the_ready_mark_reads_drafting(judge, complete_hearing, jurisdiction_db):
+    """Copilot review (DIAAT-542): clearing the workspace removes the answers the mark checked, so the list says
+    drafting; and the decision can't be marked ready again until they are filled in."""
+    status(judge, complete_hearing, "ready", 1)
+    with Session(jurisdiction_db) as session:
+        assert hearings.delete_workspace(session, complete_hearing)
+
+    assert _listed(jurisdiction_db, complete_hearing) == "draft"
+    again = status(judge, complete_hearing, "ready", 2)
+    assert (again.status_code, again.json()["detail"]["code"]) == (409, "decision_not_ready")
+    assert _listed(jurisdiction_db, complete_hearing) == "draft"
+
+
+def _a_save_lands_while_it_builds(monkeypatch, hearing_id: UUID) -> None:
+    """A workspace save that commits after the status change read the workspace, timed before the change (it took its
+    time before committing): the change never checked it."""
+    build = decisions._build
+    early = datetime.now(UTC) - timedelta(hours=1)
+
+    def build_while_a_save_lands(session, *args, **kwargs):
+        built = build(session, *args, **kwargs)
+        _save_workspace_again(session, hearing_id, early)
+        return built
+
+    monkeypatch.setattr(decisions, "_build", build_while_a_save_lands)
+
+
+def test_a_workspace_save_overlapping_the_ready_mark_still_reads_drafting(
+    judge, complete_hearing, jurisdiction_db, monkeypatch
+):
+    """Copilot review (DIAAT-542): the save's time is earlier than the mark, so comparing times would read ``ready``;
+    its revision is not the one the mark checked, so the list says drafting."""
+    _a_save_lands_while_it_builds(monkeypatch, complete_hearing)
+
+    assert status(judge, complete_hearing, "ready", 1).status_code == 200
+
+    assert stored_row(jurisdiction_db, complete_hearing).status == "ready"
+    assert _listed(jurisdiction_db, complete_hearing) == "draft"
+
+
+def test_marking_ready_again_never_hides_a_workspace_save_made_while_it_built(
+    judge, complete_hearing, jurisdiction_db, monkeypatch
+):
+    status(judge, complete_hearing, "ready", 1)
+    with Session(jurisdiction_db) as session:
+        _save_workspace_again(session, complete_hearing, datetime.now(UTC))
+        session.commit()
+    _a_save_lands_while_it_builds(monkeypatch, complete_hearing)
+
+    assert status(judge, complete_hearing, "ready", 2).status_code == 200
+
+    assert _listed(jurisdiction_db, complete_hearing) == "draft"
+
+
+def test_marking_ready_again_records_the_revision_on_a_decision_marked_before_0036(
+    judge, complete_hearing, jurisdiction_db
+):
+    status(judge, complete_hearing, "ready", 1)
+    with Session(jurisdiction_db) as session:
+        session.execute(
+            sa_update(HearingDecision)
+            .where(HearingDecision.hearing_id == complete_hearing)
+            .values(ready_workspace_revision=None)
+        )
+        session.commit()
+        revision = session.get(HearingWorkspace, complete_hearing).revision
+
+    assert status(judge, complete_hearing, "ready", 2).status_code == 200
+
+    assert stored_row(jurisdiction_db, complete_hearing).ready_workspace_revision == revision
+
+
+def test_marking_ready_again_with_no_later_workspace_save_moves_nothing(judge, complete_hearing, jurisdiction_db):
+    status(judge, complete_hearing, "ready", 1)
+    before = stored_row(jurisdiction_db, complete_hearing)
+
+    assert status(judge, complete_hearing, "ready", 2).status_code == 200
+
+    after = stored_row(jurisdiction_db, complete_hearing)
+    assert (after.updated_datetime, after.ready_workspace_revision) == (
+        before.updated_datetime,
+        before.ready_workspace_revision,
+    )
+
+
 def test_marking_ready_again_is_a_no_op(judge, complete_hearing, jurisdiction_db):
     status(judge, complete_hearing, "ready", 1)
 
@@ -175,6 +305,7 @@ def test_back_to_draft_from_ready_clears_the_mark_and_writes_a_version_but_no_au
     response = status(judge, complete_hearing, "draft", 2)
 
     assert (response.status_code, response.json()["state"], response.json()["version"]) == (200, "draft", 3)
+    assert response.json()["has_issued_version"] is False  # never issued: the fallback copy says so (DIAAT-542)
     row = stored_row(jurisdiction_db, complete_hearing)
     assert (row.status, row.ready_hash) == ("draft", None)
     last = versions(jurisdiction_db)[-1]
@@ -379,6 +510,30 @@ def test_reopen_keeps_the_issued_version_byte_identical_and_makes_n_plus_1(judge
     assert audit.detail == {"from": "issued", "to": "draft", "version": 4, "gap_count": 0}
 
 
+def test_viewing_any_version_says_whether_the_decision_has_an_issued_version(judge, complete_hearing):
+    """DIAAT-542: ``GET /versions/{n}`` carries the decision's flag, as the live read does."""
+    assert get(judge, complete_hearing, "/versions/1").json()["has_issued_version"] is False
+    issue(judge, complete_hearing)
+    for number in (1, 3):
+        assert get(judge, complete_hearing, f"/versions/{number}").json()["has_issued_version"] is True
+
+
+def test_the_document_says_a_version_was_issued_while_issued_and_after_a_reopen(
+    judge, complete_hearing, jurisdiction_db
+):
+    """DIAAT-542: ``has_issued_version`` lets a delete warn that an issued decision goes too, also once the decision is a draft
+    again after "Make a new version"."""
+    assert get(judge, complete_hearing).json()["has_issued_version"] is False
+    issued = issue(judge, complete_hearing)
+    assert issued["has_issued_version"] is True
+    assert get(judge, complete_hearing).json()["has_issued_version"] is True
+
+    reopened = status(judge, complete_hearing, "draft", issued["version"]).json()
+
+    assert (reopened["state"], reopened["has_issued_version"]) == ("draft", True)
+    assert get(judge, complete_hearing).json()["has_issued_version"] is True
+
+
 def _version_dump(engine, number: int) -> dict:
     with Session(engine) as session:
         row = session.exec(select(HearingDecisionVersion).where(HearingDecisionVersion.number == number)).one()
@@ -412,6 +567,7 @@ def test_a_reopen_works_even_when_the_template_is_no_longer_available(
     response = status(judge, complete_hearing, "draft", 3)
 
     assert (response.status_code, response.json()["state"], response.json()["version"]) == (200, "draft", 4)
+    assert response.json()["has_issued_version"] is True  # the fallback copy keeps the flag too (DIAAT-542)
 
 
 def _sha_of_snapshot(engine) -> str:
