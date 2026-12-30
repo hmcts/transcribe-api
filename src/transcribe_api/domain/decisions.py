@@ -270,13 +270,13 @@ def _listed_state(status: str, decided: datetime | None, worked: datetime | None
     return status
 
 
-def _workspace_saved_since(session: Session, row: HearingDecision) -> bool:
-    """Whether the hearing's workspace was saved after the decision's last write: the list then reads a ready as drafting."""
+def _workspace_saved_at(session: Session, hearing_id: UUID) -> datetime | None:
+    """When the hearing's workspace was last saved (``None``: it has none). Compared with the decision's last write, a
+    later one makes the list read a ready as drafting (``_listed_state``)."""
     worked = session.exec(
-        select(col(HearingWorkspace.updated_datetime)).where(col(HearingWorkspace.hearing_id) == row.hearing_id)
+        select(col(HearingWorkspace.updated_datetime)).where(col(HearingWorkspace.hearing_id) == hearing_id)
     ).first()
-    decided = _aware(row.updated_datetime)
-    return worked is not None and (decided is None or _aware(worked) > decided)
+    return _aware(worked) if worked is not None else None
 
 
 def decision_summaries(session: Session, hearing_ids: Iterable[UUID]) -> dict[UUID, DecisionSummary]:
@@ -884,6 +884,8 @@ def set_status(
         kind, lines, current_hash, action = KIND_REOPENED, [LINE_REOPENED], issued.content_hash, DECISION_REOPENED
     else:
         pin = None
+        # Read before the document is built, so it is no later than the workspace the build sees (see the ready no-op).
+        worked = _workspace_saved_at(session, row.hearing_id) if to == READY else None
         try:
             lines, pin = _follow_template_pin(session, record, user, jurisdiction, row)
             built = _build(session, record, user, jurisdiction, row, pin=pin)
@@ -925,12 +927,15 @@ def set_status(
                 if effective == READY and not lines:
                     # Already ready. A workspace save that changed nothing may have come after the ready mark, and the
                     # list reads that as drafting (``_listed_state``): the mark's time moves on, so marking ready again
-                    # puts the list right. Nothing else changes: no version, and the concurrency token stays.
-                    if _workspace_saved_since(session, row):
+                    # puts the list right. Nothing else changes: no version, and the concurrency token stays. The time
+                    # moves to that of the save read before the build, not to now: a save committed during the build is
+                    # later still, so the list goes on reading it as drafting until it is checked.
+                    decided = _aware(row.updated_datetime)
+                    if worked is not None and (decided is None or worked > decided):
                         session.execute(
                             sa_update(HearingDecision)
                             .where(col(HearingDecision.id) == row.id)
-                            .values(updated_datetime=now)
+                            .values(updated_datetime=worked)
                         )
                         session.commit()
                         session.refresh(row)
