@@ -2052,6 +2052,10 @@ def restore_version(
     to draft. If the hearing's template has moved since the decision was last written, the pin moves first and the answer
     is 409 ``decision_changed`` with the document under the new template (BD-decision-5-11)."""
     moment = now or _now()
+    # The workspace is held still before it is read, and before the decision row, the order deleting a hearing takes them
+    # in: the answers compared below are the ones the restore writes over, and a Details save waits until the restore has
+    # committed (then it is refused and puts its own changes on top).
+    had_workspace = hearings.lock_workspace(session, record.id, jurisdiction.id) is not None
     row = decision_row(session, record.id, lock=True)
     if row is None:
         raise Refused(404, NO_DECISION, "This hearing has no stored decision yet.")
@@ -2063,9 +2067,6 @@ def restore_version(
         session.rollback()
         raise _changed(session, record, user, jurisdiction)
 
-    # The workspace is held still before it is read: the answers compared below are the ones the restore writes over, and
-    # a Details save waits until the restore has committed (then it is refused and puts its own changes on top).
-    hearings.lock_workspace(session, record.id, jurisdiction.id)
     current = _build_or_follow_pin(session, record, user, jurisdiction, row, moment)
     _refuse_if_pin_moved(session, record, user, jurisdiction, row, moment)  # a write is certain now
     base_version = _version_row(session, row.id, row.version)
@@ -2089,6 +2090,10 @@ def restore_version(
         and old_answers.get(tag) != current.inputs.values.get(tag)
     }
     left_out: list[str] = []
+    # A question the version had that this template no longer asks: its answer is not put back.
+    for tag, old in old_blocks.items():
+        if old.get("kind") == "question" and tag not in current.document.blocks:
+            left_out.append(LINE_NOT_IN_TEMPLATE.format(label=old.get("label") or tag))
     # An answer the question no longer takes (a list item deleted since, an option removed) is not put back.
     _kept, _missing, problems = check_values_detailed(
         current.fields, {tag: value for tag, value in answers.items() if value is not None}, current.lists
@@ -2100,7 +2105,9 @@ def restore_version(
     workspace_revision: int | None = None
     if answers:
         try:
-            workspace_revision = hearings.put_answers(session, record, user.id, jurisdiction.id, answers, now=moment)
+            workspace_revision = hearings.put_answers(
+                session, record, user.id, jurisdiction.id, answers, now=moment, had_workspace=had_workspace
+            )
         except hearings.WorkspaceRaced:
             session.rollback()
             raise _changed(session, record, user, jurisdiction) from None

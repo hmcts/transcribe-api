@@ -695,6 +695,37 @@ def test_a_ready_decision_whose_answers_but_not_words_come_back_stays_ready_in_t
         assert decisions.decision_summaries(session, [hearing_id])[hearing_id].state == "ready"
 
 
+def test_put_answers_refuses_when_a_workspace_appeared_since_the_caller_looked(judge, jurisdiction_db, history):
+    """Copilot review: a first Details save made after the restore found no workspace is never answered over."""
+    hearing_id, _ = history
+    with Session(jurisdiction_db) as session:
+        record = hearings.find_hearing(session, hearing_id)
+        with pytest.raises(hearings.WorkspaceRaced):
+            hearings.put_answers(
+                session, record, record.user_id, record.jurisdiction_id, {"Party1": "C Brown"}, had_workspace=False
+            )
+        session.rollback()
+    with Session(jurisdiction_db) as session:
+        assert session.get(HearingWorkspace, hearing_id).form_data["template"]["values"]["Party1"] == "B Jones"
+
+
+def test_a_question_the_template_no_longer_asks_is_named_in_a_line(judge, jurisdiction_db, history):
+    hearing_id, _ = history
+
+    def a_question_that_has_gone(snapshot):
+        snapshot["document"]["blocks"]["OldQuestion"] = {"label": "Old question", "kind": "question", "state": "filled"}
+        snapshot["answers"]["OldQuestion"] = "an old answer"
+
+    edit_snapshot(jurisdiction_db, 2, a_question_that_has_gone)
+    token = get(judge, hearing_id).json()["version"]
+
+    response = restore(judge, hearing_id, 2, token)
+
+    assert response.status_code == 200, response.text
+    assert "OldQuestion" not in response.json()["restored_answers"]
+    assert "Not restored: “Old question” is not in this template" in versions(jurisdiction_db)[-1].summary
+
+
 def test_restoring_the_current_answers_writes_nothing_to_details(judge, jurisdiction_db, history):
     hearing_id, _ = history
     token = get(judge, hearing_id).json()["version"]

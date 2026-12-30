@@ -1040,26 +1040,16 @@ class WorkspaceRaced(Exception):
 def lock_workspace(session: Session, hearing_id: UUID, jurisdiction_id: UUID) -> HearingWorkspace | None:
     """Hold the hearing's workspace still until the caller commits, as ``save_workspace`` does: the share lock on the
     jurisdiction's document content first, then the workspace row, read again from the database (``populate_existing``:
-    never an earlier read of it this session holds). ``None`` when the hearing has no workspace: then the hearing row is
-    locked as a first save locks it before it makes one, so none is made until the caller commits."""
+    never an earlier read of it this session holds). ``None`` when the hearing has no workspace (a first save may make one
+    meanwhile: ``put_answers`` says so). Taken before any decision row, as deleting a hearing takes them, so the two never
+    wait for each other."""
     content_loader.share_document_content(session, jurisdiction_id)
-    workspace = session.exec(
+    return session.exec(
         select(HearingWorkspace)
         .where(col(HearingWorkspace.hearing_id) == hearing_id)
         .with_for_update()
         .execution_options(populate_existing=True)
     ).first()
-    if workspace is None:
-        session.execute(
-            select(col(Hearing.workspace_revision)).where(col(Hearing.id) == hearing_id).with_for_update(key_share=True)
-        )
-        workspace = session.exec(
-            select(HearingWorkspace)
-            .where(col(HearingWorkspace.hearing_id) == hearing_id)
-            .with_for_update()
-            .execution_options(populate_existing=True)
-        ).first()
-    return workspace
 
 
 def put_answers(
@@ -1070,6 +1060,7 @@ def put_answers(
     changes: dict[str, Any],
     *,
     now: datetime | None = None,
+    had_workspace: bool | None = None,
 ) -> int | None:
     """Change some of the hearing's Details answers (``form_data.template.values``) in the caller's transaction, without
     committing: a decision restore puts a version's answers back (DIAAT-543 AC 5.1.3) and commits them with its version.
@@ -1079,9 +1070,13 @@ def put_answers(
     locked it before reading what it compares, and this takes the same locks again). The workspace's revision goes up by
     one, as for any save, so a tab that read before is refused and puts its own changes on top. A hearing with no
     workspace is given one holding only these answers; if a first save makes one meanwhile, ``WorkspaceRaced`` and
-    nothing is written. Returns the new revision; ``None`` when nothing changed."""
+    nothing is written. ``had_workspace`` is whether the caller's earlier ``lock_workspace`` found one: a workspace made
+    (or gone) since is ``WorkspaceRaced`` too, as the caller compared answers it no longer holds. Returns the new revision;
+    ``None`` when nothing changed."""
     moment = now or _now()
     workspace = lock_workspace(session, record.id, jurisdiction_id)
+    if had_workspace is not None and (workspace is not None) != had_workspace:
+        raise WorkspaceRaced
     form_data = (
         copy.deepcopy(workspace.form_data) if workspace is not None and isinstance(workspace.form_data, dict) else {}
     )
