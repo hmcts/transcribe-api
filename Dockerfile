@@ -28,7 +28,7 @@ ENV UV_MALWARE_CHECK=1 \
 # git is required at resolve time: hmcts-fastapi-azure-auth has no package-index
 # release and is pinned to a git tag (see pyproject.toml).
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends git \
+    && apt-get install -y --no-install-recommends git libuuid1 \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /build
@@ -40,11 +40,18 @@ RUN uv sync \
       --python /usr/local/bin/python3.13 \
     && cp -r .venv/lib/python3.13/site-packages /opt/deps
 
+# The Azure Speech SDK's native core (live translation) links libuuid, which a distroless base need not have;
+# the OpenSSL 3 and CA certificates it loads at run time are the ones Python itself uses.
+# https://learn.microsoft.com/azure/ai-services/speech-service/quickstarts/setup-platform?pivots=programming-language-python
+RUN mkdir -p /opt/speech-libs \
+    && cp -L "/usr/lib/$(uname -m)-linux-gnu/libuuid.so.1" /opt/speech-libs/
+
 # ---- Runtime: HMCTS distroless base ----
 FROM ${REGISTRY_NAME}.azurecr.io/base/python:3.13-distroless
 
 COPY --from=builder /opt/deps /opt/deps
 COPY --from=ffmpeg /ffmpeg /ffprobe /usr/local/bin/
+COPY --from=builder /opt/speech-libs /opt/speech-libs
 
 # The project itself is not pip-installed (--no-install-project above); its
 # source is laid down directly and reached through PYTHONPATH. The Alembic
@@ -60,7 +67,8 @@ COPY alembic.ini pyproject.toml /opt/app/
 # OpenTelemetry packages would shadow the versions in uv.lock. Telemetry comes
 # from /opt/deps, as locked. Checked by tests/unit/test_telemetry_setup.py.
 ENV PYTHONPATH=/opt/deps:/opt/app \
-    PYTHONUNBUFFERED=1
+    PYTHONUNBUFFERED=1 \
+    LD_LIBRARY_PATH=/opt/speech-libs
 
 # Without this, litellm fetches its price list from GitHub each time the app starts.
 ENV LITELLM_LOCAL_MODEL_COST_MAP=True

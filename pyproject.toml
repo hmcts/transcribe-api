@@ -36,6 +36,9 @@ dependencies = [
     "azure-monitor-opentelemetry>=1.8.7",
     "opentelemetry-instrumentation-fastapi>=0.61b0",
     "opentelemetry-sdk>=1.45.1",
+    # Live translation (transcribe_api/translation): TranslationRecognizer with continuous language ID,
+    # which the JavaScript SDK does not offer.
+    "azure-cognitiveservices-speech>=1.53.2",
 
     # --- telemetry (DIAAT-205) ---
     "hmcts-otel[fastapi] @ git+https://github.com/hmcts/hmcts-otel@v0.4.0",

@@ -33,6 +33,7 @@ from transcribe_api.runtime.version import APP_VERSION
 
 SERVICE_NAME_API = "transcribe-api"
 SERVICE_NAME_WORKER = "transcribe-api-worker"
+SERVICE_NAME_TRANSLATION = "transcribe-api-translation"
 
 # Every app attribute and event, at import: modules that emit events import this one,
 # so the schema is in place before they emit, in tests (strict) as in the services.

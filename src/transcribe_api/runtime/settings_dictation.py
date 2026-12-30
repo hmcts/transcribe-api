@@ -1,5 +1,6 @@
 import os
 from functools import cache
+from typing import Literal
 
 from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -20,6 +21,8 @@ class Settings(BaseSettings):
     # access is disabled and Managed Identity auth must be used instead of API keys.
     # Format: /subscriptions/<sub>/resourceGroups/<rg>/providers/Microsoft.CognitiveServices/accounts/<name>
     AZURE_SPEECH_RESOURCE_ID: str | None = None
+    # With AZURE_SPEECH_KEY, for live translation against a key-enabled account (local only).
+    AZURE_SPEECH_REGION: str | None = None
     # Azure Storage Configuration (uses Managed Identity)
     AZURE_STORAGE_ACCOUNT_NAME: str
     # Azurite only (local dev and PR previews): when set, storage is reached with this
@@ -63,6 +66,10 @@ class Settings(BaseSettings):
     HEARING_ASSISTANT: bool = False
     # DIAAT-573: the default of the flag `live_translation`.
     LIVE_TRANSLATION: bool = False
+    # DIAAT-575: what the translation service (transcribe_api/translation) translates with: `azure` (Azure Speech,
+    # AZURE_SPEECH_ENDPOINT with the workload identity, or AZURE_SPEECH_KEY with AZURE_SPEECH_REGION) or `simulated`
+    # (a scripted exchange, for local runs and PR previews, which have no Speech).
+    TRANSLATION_BACKEND: Literal["azure", "simulated"] = "azure"
     # DIAAT-547: the default of the flag `redesign`, the one redesign switch: on, everyone gets the redesigned app; off,
     # everyone gets the app as it was before. The nine page flags follow it and have no setting of their own.
     REDESIGN: bool = False
