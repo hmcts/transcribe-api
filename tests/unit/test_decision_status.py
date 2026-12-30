@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from uuid import UUID
 
@@ -37,7 +38,7 @@ from tests.unit.test_jurisdiction_templates_api import VALUES, complete
 from transcribe_api.api import routes_decision
 from transcribe_api.domain import decisions, feature_flags, job_history
 from transcribe_api.domain.models_dictation import AuditLog, JurisdictionTemplate, TemplateFile
-from transcribe_api.domain.models_recording import Hearing, HearingDecision, HearingDecisionVersion
+from transcribe_api.domain.models_recording import Hearing, HearingDecision, HearingDecisionVersion, HearingWorkspace
 from transcribe_api.runtime import settings_dictation
 
 pytestmark = pytest.mark.real_jurisdictions
@@ -125,6 +126,31 @@ def test_marking_ready_writes_a_version_a_hash_and_one_audit_row(judge, complete
     )
     assert audit.detail == {"from": "draft", "to": "ready", "version": 2, "gap_count": 0}
     assert response.headers["Cache-Control"] == "no-store"
+
+
+def test_marking_ready_again_after_a_workspace_save_that_changed_nothing_puts_the_list_right(
+    judge, complete_hearing, jurisdiction_db
+):
+    """DIAAT-542: a workspace saved after the ready mark makes the list say drafting even when nothing in the decision
+    changed; marking ready again moves the mark's time on (no version, the same token), so the list says ready again."""
+    status(judge, complete_hearing, "ready", 1)
+    with Session(jurisdiction_db) as session:
+        workspace = session.get(HearingWorkspace, complete_hearing)
+        workspace.updated_datetime = datetime.now(UTC) + timedelta(seconds=5)
+        session.add(workspace)
+        session.commit()
+        assert decisions.decision_summaries(session, [complete_hearing])[complete_hearing].state == "draft"
+
+    again = status(judge, complete_hearing, "ready", 2)
+
+    assert (again.status_code, again.json()["state"], again.json()["version"]) == (200, "ready", 2)
+    assert len(versions(jurisdiction_db)) == 2
+    with Session(jurisdiction_db) as session:
+        workspace = session.get(HearingWorkspace, complete_hearing)
+        workspace.updated_datetime = datetime.now(UTC) - timedelta(seconds=1)
+        session.add(workspace)
+        session.commit()
+        assert decisions.decision_summaries(session, [complete_hearing])[complete_hearing].state == "ready"
 
 
 def test_marking_ready_again_is_a_no_op(judge, complete_hearing, jurisdiction_db):
@@ -379,6 +405,14 @@ def test_reopen_keeps_the_issued_version_byte_identical_and_makes_n_plus_1(judge
     assert audit.detail == {"from": "issued", "to": "draft", "version": 4, "gap_count": 0}
 
 
+def test_viewing_any_version_says_whether_the_decision_has_an_issued_version(judge, complete_hearing):
+    """DIAAT-542: ``GET /versions/{n}`` carries the decision's flag, as the live read does."""
+    assert get(judge, complete_hearing, "/versions/1").json()["has_issued_version"] is False
+    issue(judge, complete_hearing)
+    for number in (1, 3):
+        assert get(judge, complete_hearing, f"/versions/{number}").json()["has_issued_version"] is True
+
+
 def test_the_document_says_a_version_was_issued_while_issued_and_after_a_reopen(
     judge, complete_hearing, jurisdiction_db
 ):
@@ -428,6 +462,7 @@ def test_a_reopen_works_even_when_the_template_is_no_longer_available(
     response = status(judge, complete_hearing, "draft", 3)
 
     assert (response.status_code, response.json()["state"], response.json()["version"]) == (200, "draft", 4)
+    assert response.json()["has_issued_version"] is True  # the fallback copy keeps the flag too (DIAAT-542)
 
 
 def _sha_of_snapshot(engine) -> str:

@@ -270,6 +270,15 @@ def _listed_state(status: str, decided: datetime | None, worked: datetime | None
     return status
 
 
+def _workspace_saved_since(session: Session, row: HearingDecision) -> bool:
+    """Whether the hearing's workspace was saved after the decision's last write: the list then reads a ready as drafting."""
+    worked = session.exec(
+        select(col(HearingWorkspace.updated_datetime)).where(col(HearingWorkspace.hearing_id) == row.hearing_id)
+    ).first()
+    decided = _aware(row.updated_datetime)
+    return worked is not None and (decided is None or _aware(worked) > decided)
+
+
 def decision_summaries(session: Session, hearing_ids: Iterable[UUID]) -> dict[UUID, DecisionSummary]:
     """The decision state of each hearing, for the hearing-summary list (``domain/hearing_summary.py``): one entry for every
     id given, made in **one query** however many ids there are (none for no ids).
@@ -914,6 +923,17 @@ def set_status(
                         gaps=list(gaps),
                     )
                 if effective == READY and not lines:
+                    # Already ready. A workspace save that changed nothing may have come after the ready mark, and the
+                    # list reads that as drafting (``_listed_state``): the mark's time moves on, so marking ready again
+                    # puts the list right. Nothing else changes: no version, and the concurrency token stays.
+                    if _workspace_saved_since(session, row):
+                        session.execute(
+                            sa_update(HearingDecision)
+                            .where(col(HearingDecision.id) == row.id)
+                            .values(updated_datetime=now)
+                        )
+                        session.commit()
+                        session.refresh(row)
                     return StatusChange(_with_state(session, built, row), written=False)
                 values.update(status=READY, ready_hash=built.hash)
                 kind, lines, action = KIND_READY, [*lines, LINE_READY], DECISION_READY
@@ -986,8 +1006,14 @@ def _document_after_reopen(session, record, user, jurisdiction, row, fallback: D
     try:
         return read_decision(session, record, user, jurisdiction)
     except Refused:
+        # Reopened from issued: the issued version is kept (DIAAT-542).
         return fallback.model_copy(
-            update={"version": row.revision, "saved_at": _iso(row.updated_datetime), "issued_at": None}
+            update={
+                "version": row.revision,
+                "saved_at": _iso(row.updated_datetime),
+                "issued_at": None,
+                "has_issued_version": True,
+            }
         )
 
 
@@ -1913,6 +1939,7 @@ def version_document(
             "version": row.revision,
             "saved_at": moment,
             "issued_at": moment if target.locked else None,
+            "has_issued_version": _has_issued_version(session, row),
             "view": DocumentView(version=number, current=number == row.version),
         }
     )
