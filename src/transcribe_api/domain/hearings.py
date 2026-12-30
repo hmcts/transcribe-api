@@ -45,6 +45,7 @@ unless ``force``.
 from __future__ import annotations
 
 import argparse
+import copy
 import html
 import json
 import re
@@ -1030,6 +1031,77 @@ def save_workspace(
     touch_activity(session, record.id, now)
     session.commit()
     return WorkspaceSaved("saved", created=created, revision=revision, saved_at=now)
+
+
+def put_answers(
+    session: Session,
+    record: HearingRecord,
+    user_id: UUID,
+    jurisdiction_id: UUID,
+    changes: dict[str, Any],
+    *,
+    now: datetime | None = None,
+) -> int | None:
+    """Change some of the hearing's Details answers (``form_data.template.values``) in the caller's transaction, without
+    committing: a decision restore puts a version's answers back (DIAAT-543 AC 5.1.3) and commits them with its version.
+
+    ``changes`` is tag to answer, ``None`` to clear it. Every other answer, the template it is for, the notes and the
+    dictation stay as they are. The share lock ``save_workspace`` takes on the jurisdiction's document content is taken
+    too, for the same reason (an answer may choose a list item a deletion is checking for). The workspace's revision goes
+    up by one, as for any save, so a tab that read before is refused and puts its own changes on top. A hearing with no
+    workspace is given one holding only these answers. Returns the new revision; ``None`` when nothing changed."""
+    content_loader.share_document_content(session, jurisdiction_id)
+    moment = now or _now()
+    workspace = session.exec(
+        select(HearingWorkspace).where(col(HearingWorkspace.hearing_id) == record.id).with_for_update()
+    ).first()
+    form_data = (
+        copy.deepcopy(workspace.form_data) if workspace is not None and isinstance(workspace.form_data, dict) else {}
+    )
+    template = form_data.get("template")
+    template = dict(template) if isinstance(template, dict) else {}
+    values = template.get("values")
+    values = dict(values) if isinstance(values, dict) else {}
+    before = dict(values)
+    for tag, value in changes.items():
+        if value is None:
+            values.pop(tag, None)
+        else:
+            values[tag] = copy.deepcopy(value)
+    if values == before:
+        return None
+    if not template.get("id") and record.template_id is not None:
+        template["id"] = str(record.template_id)
+        if record.template_revision:
+            template["revision"] = record.template_revision
+    template["values"] = values
+    form_data["template"] = template
+    transcript = workspace.transcript if workspace is not None else {}
+    counts = workspace_counts(transcript, form_data)
+    written = {
+        "form_data": form_data,
+        "notes_words": counts.words,
+        "notes_sections": counts.sections,
+        "has_content": counts.has_content,
+        "updated_datetime": moment,
+        "updated_by": user_id,
+    }
+    if workspace is None:
+        first = session.execute(
+            select(col(Hearing.workspace_revision)).where(col(Hearing.id) == record.id).with_for_update(key_share=True)
+        ).scalar_one()
+        workspace = HearingWorkspace(
+            hearing_id=record.id, transcript={}, revision=first, created_datetime=moment, **written
+        )
+        session.add(workspace)
+    else:
+        for name, value in written.items():
+            setattr(workspace, name, value)
+        workspace.revision = workspace.revision + 1
+        session.add(workspace)
+    session.flush()
+    touch_activity(session, record.id, moment)
+    return workspace.revision
 
 
 def delete_workspace(session: Session, hearing_id: UUID) -> bool:

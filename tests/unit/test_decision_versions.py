@@ -35,7 +35,7 @@ from tests.unit.test_decision_store import (
     stored_row,
 )
 from tests.unit.test_jurisdiction_templates_api import VALUES
-from transcribe_api.domain import decision_changes, decisions
+from transcribe_api.domain import decisions, hearings
 from transcribe_api.domain.models_dictation import User
 from transcribe_api.domain.models_recording import HearingDecision, HearingDecisionVersion, HearingWorkspace
 
@@ -453,12 +453,16 @@ def test_viewing_writes_nothing(judge, jurisdiction_db, history):
 # --- restoring a version -------------------------------------------------------------------------------------------------------
 
 
-def test_a_restore_puts_back_the_edits_and_never_the_answers_or_the_notes(judge, template, jurisdiction_db, history):
-    """Version 2 had the dictated box edited; since then Details changed (Party1) and the written box was edited. Restoring 2
-    gives back the dictated box's edit and takes the written box's edit away; Party1 stays what Details says now."""
-    hearing_id, _ = history
+def test_a_restore_puts_back_the_versions_text_and_answers(judge, template, jurisdiction_db, history):
+    """DIAAT-543 AC 5.1.3: "This makes a new version with version {n}'s text and answers." Version 2 had the dictated box
+    edited and Party1 answered "A Smith"; since then Details changed (Party1 "B Jones") and the written box was edited.
+    Restoring 2 gives back the dictated box's edit, takes the written box's edit away and answers Party1 in Details as it
+    was; the dictation is not written."""
+    hearing_id, at_two = history
     tag = dictated_tag(template)
-    workspace_before = workspace_of(jurisdiction_db, hearing_id)
+    _form_before, transcript_before = workspace_of(jurisdiction_db, hearing_id)
+    with Session(jurisdiction_db) as session:
+        revision_before = session.get(HearingWorkspace, hearing_id).revision
     token = get(judge, hearing_id).json()["version"]
 
     response = restore(judge, hearing_id, 2, token)
@@ -470,18 +474,24 @@ def test_a_restore_puts_back_the_edits_and_never_the_answers_or_the_notes(judge,
     assert texts(document, tag) == ["Costs are for the appellant."]
     assert document["blocks"][tag]["edited"] is True
     assert document["blocks"]["Jurisdiction"]["edited"] is False  # version 2 had no edit of it
-    assert texts(document, "Party1") == ["B Jones"]  # the answer is the one in Details now, not version 2's
+    assert texts(document, "Party1") == texts(at_two, "Party1") == ["A Smith"]  # version 2's answer
+    assert document["restored_answers"] == {"Party1": "A Smith"}
+    with Session(jurisdiction_db) as session:
+        workspace = session.get(HearingWorkspace, hearing_id)
+        assert workspace.form_data["template"]["values"] == VALUES  # Details answers as at version 2
+        assert workspace.revision == revision_before + 1  # a save of Details: a tab that read before is refused
+    assert workspace_of(jurisdiction_db, hearing_id)[1] == transcript_before  # the dictation: the same bytes
     assert "view" not in document
-    assert workspace_of(jurisdiction_db, hearing_id) == workspace_before  # Details and notes: the same bytes
     row = stored_row(jurisdiction_db, hearing_id)
     assert set(row.edits) == {tag}
     assert row.version == 4 and row.revision == token + 1
-    assert get(judge, hearing_id).json() == document  # a reload shows the same
+    reloaded = get(judge, hearing_id).json()
+    assert reloaded == {k: v for k, v in document.items() if k != "restored_answers"}  # a reload shows the same
 
 
 def test_the_restore_is_a_new_version_of_its_own_with_lines_that_say_which(judge, template, jurisdiction_db, history):
     hearing_id, _ = history
-    label = get(judge, hearing_id).json()["blocks"]["Jurisdiction"]["label"]
+    blocks = get(judge, hearing_id).json()["blocks"]
     token = get(judge, hearing_id).json()["version"]
 
     restore(judge, hearing_id, 2, token)
@@ -490,19 +500,84 @@ def test_the_restore_is_a_new_version_of_its_own_with_lines_that_say_which(judge
     assert [v.number for v in kept] == [1, 2, 3, 4]
     newest = kept[-1]
     assert (newest.kind, newest.locked) == ("restored", False)
-    assert newest.summary == [
-        "Restored version 2",
-        f"Reset “{label}”",
-        decisions.LINE_RESTORE_SCOPE,
-    ]
+    assert newest.summary[0] == "Restored version 2"
+    assert f"Changed the answer to “{blocks['Party1']['label']}”" in newest.summary
+    assert f"Reset “{blocks['Jurisdiction']['label']}”" in newest.summary
     assert newest.snapshot["edits"].keys() == {dictated_tag(template)}
-    assert newest.snapshot["answers"]["Party1"] == "B Jones"  # a later comparison sees the answers as they are
+    assert newest.snapshot["answers"]["Party1"] == "A Smith"  # a later comparison sees the answers as they are now
     assert [v.snapshot for v in kept[:3]] == [v.snapshot for v in versions(jurisdiction_db)[:3]]
-    assert (
-        decisions.LINE_RESTORE_SCOPE == "Edits and quotes were put back. Answers in Details and notes were not changed."
-    )
+    assert not hasattr(decisions, "LINE_RESTORE_SCOPE")  # restore no longer leaves the answers out
     shown = list_versions(judge, hearing_id).json()["versions"]
     assert shown[0]["number"] == 4 and shown[0]["current"] is True and shown[1]["current"] is False
+
+
+def test_a_restore_gives_a_dictated_box_the_versions_words_and_leaves_the_notes(
+    judge, template, jurisdiction_db, complete_hearing, clock
+):
+    """The judge dictated more since version 1: restoring 1 prints what version 1 printed, as an edit of the box; what was
+    dictated stays in Notes."""
+    tag = dictated_tag(template)
+    second = edit(judge, complete_hearing, "Jurisdiction", ["ET (Employment Tribunals)"], 1)
+    assert second.status_code == 200, second.text
+    at_one_words = texts(view(judge, complete_hearing, 1).json(), tag)
+    clock.advance(120)
+    set_workspace(jurisdiction_db, complete_hearing, said="Something said later.")
+    _form, transcript_before = workspace_of(jurisdiction_db, complete_hearing)
+    now = get(judge, complete_hearing).json()
+    assert texts(now, tag) != at_one_words
+
+    response = restore(judge, complete_hearing, 1, now["version"])
+
+    assert response.status_code == 200, response.text
+    assert texts(response.json(), tag) == at_one_words
+    assert response.json()["blocks"][tag]["edited"] is True
+    assert response.json()["blocks"][tag]["source_changed"] is False  # made from the dictation as it is now
+    assert workspace_of(jurisdiction_db, complete_hearing)[1] == transcript_before
+
+
+def test_a_question_the_version_did_not_have_keeps_its_answer(judge, jurisdiction_db, history):
+    """An answer to a question the template asks since the version was made is left as Details has it."""
+    hearing_id, _ = history
+    edit_snapshot(jurisdiction_db, 2, lambda snapshot: snapshot["document"]["blocks"].pop("Party1"))
+    token = get(judge, hearing_id).json()["version"]
+
+    response = restore(judge, hearing_id, 2, token)
+
+    assert response.status_code == 200, response.text
+    assert texts(response.json(), "Party1") == ["B Jones"]
+    assert "Party1" not in response.json()["restored_answers"]
+
+
+def test_a_tab_that_read_details_before_the_restore_is_refused(judge, jurisdiction_db, history):
+    """The restore is a save of Details: a save naming the revision read before it is refused (and the page then puts
+    only its own changes on top), so the restored answers are never silently written over."""
+    hearing_id, _ = history
+    with Session(jurisdiction_db) as session:
+        held = session.get(HearingWorkspace, hearing_id).revision
+    token = get(judge, hearing_id).json()["version"]
+    assert restore(judge, hearing_id, 2, token).status_code == 200
+
+    with Session(jurisdiction_db) as session:
+        record = hearings.find_hearing(session, hearing_id)
+        workspace = session.get(HearingWorkspace, hearing_id)
+        saved = hearings.save_workspace(
+            session, record, workspace.updated_by, record.jurisdiction_id, workspace.transcript, {}, base_revision=held
+        )
+    assert saved.status == "conflict"
+
+
+def test_restoring_the_current_answers_writes_nothing_to_details(judge, jurisdiction_db, history):
+    hearing_id, _ = history
+    token = get(judge, hearing_id).json()["version"]
+    with Session(jurisdiction_db) as session:
+        held = session.get(HearingWorkspace, hearing_id).revision
+
+    response = restore(judge, hearing_id, 3, token)
+
+    assert response.status_code == 200, response.text
+    assert response.json()["restored_answers"] == {}
+    with Session(jurisdiction_db) as session:
+        assert session.get(HearingWorkspace, hearing_id).revision == held
 
 
 def test_a_restore_writes_one_audit_row_with_the_two_version_numbers_only(judge, jurisdiction_db, history):
@@ -853,23 +928,6 @@ def test_nothing_the_judge_wrote_is_in_the_logs_the_audit_rows_or_the_lines_of_a
 
 
 # --- the pure helpers ----------------------------------------------------------------------------------------------------------
-
-
-def test_restored_edit_lines_name_edited_and_reset_boxes_in_the_order_of_the_template():
-    def edit_of(*words):
-        return {"paragraphs": [{"text": w} for w in words]}
-
-    before = {"A": edit_of("same"), "B": edit_of("old"), "C": edit_of("gone")}
-    after = {"A": edit_of("same"), "B": edit_of("new"), "D": edit_of("fresh")}
-    labels = {"D": "Dee", "A": "Ay", "B": "Bee", "C": "Cee", "E": "Eee"}
-
-    assert decisions._restored_edit_lines(before, after, labels) == [
-        decision_changes.edited_line("Dee"),
-        decision_changes.edited_line("Bee"),
-        decision_changes.reset_line("Cee"),
-    ]
-    assert decisions._restored_edit_lines({}, {}, labels) == []
-    assert decisions._restored_edit_lines({"A": "not an edit"}, {"A": {"paragraphs": "no"}}, labels) == []
 
 
 def test_quote_line_is_made_only_when_the_quoted_passages_change():
