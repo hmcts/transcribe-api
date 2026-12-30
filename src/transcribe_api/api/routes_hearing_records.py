@@ -857,6 +857,8 @@ class SummaryDecision(BaseModel):
     state: Literal["none", "draft", "ready", "issued"]
     missing: int | None
     source: Literal["decision", "dictation"] | None
+    # DIAAT-542: a version was issued, also after a reopen, so the delete confirm can say the issued decision goes too.
+    has_issued_version: bool = False
 
 
 class SummaryItem(BaseModel):

@@ -9,18 +9,18 @@ is not asked; no judge text and no ``edits`` or ``quotes`` column is read.
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from uuid import UUID, uuid4
 
 import pytest
 from sqlalchemy import event
-from sqlmodel import Session
+from sqlmodel import Session, select
 
 from tests.unit.jurisdiction_fixtures import IAC_JURISDICTION_ID
 from tests.unit.recording.unit.async_upload_helpers import USER_ID, new_engine
 from transcribe_api.domain import feature_flags
 from transcribe_api.domain.decisions import DecisionSummary, decision_summaries
-from transcribe_api.domain.models_recording import Hearing, HearingDecision
+from transcribe_api.domain.models_recording import Hearing, HearingDecision, HearingDecisionVersion, HearingWorkspace
 from transcribe_api.runtime import settings_dictation
 
 
@@ -145,11 +145,48 @@ def test_a_stored_state_the_code_does_not_know_reads_draft_not_blank(engine):
 
 
 def test_the_stored_state_is_not_the_effective_one(engine):
-    """A ``ready`` row whose sources have since changed still reads ``ready`` here (BD-decision-9-1): the list does not build a document."""
+    """A ``ready`` row with no later workspace save still reads ``ready`` here (BD-decision-9-1): the list does not build a
+    document, so a change it cannot see (a legal text list) waits for the decision to be opened."""
     hearing = _hearing(engine)
     _decision(engine, hearing, "ready", 0, ready_hash="0" * 64)
     with Session(engine) as session:
         assert decision_summaries(session, [hearing])[hearing].state == "ready"
+
+
+def _workspace_saved(engine, hearing_id: UUID, at: datetime) -> None:
+    with Session(engine) as session:
+        session.add(
+            HearingWorkspace(
+                hearing_id=hearing_id, transcript={}, form_data={}, updated_by=USER_ID, updated_datetime=at
+            )
+        )
+        session.commit()
+
+
+MARKED = datetime(2026, 12, 1, 10, 0, tzinfo=UTC)
+
+
+def test_a_ready_whose_workspace_was_saved_after_it_reads_draft(engine):
+    """DIAAT-542 AC 4.3.3: an answer or dictation saved after the decision was marked ready means it is no longer ready."""
+    later, earlier = _hearing(engine), _hearing(engine)
+    _decision(engine, later, "ready", 0, updated_datetime=MARKED)
+    _decision(engine, earlier, "ready", 0, updated_datetime=MARKED)
+    _workspace_saved(engine, later, MARKED + timedelta(seconds=1))
+    _workspace_saved(engine, earlier, MARKED - timedelta(minutes=5))
+    with Session(engine) as session:
+        found = decision_summaries(session, [later, earlier])
+    assert (found[later].state, found[earlier].state) == ("draft", "ready")
+
+
+def test_a_later_workspace_save_never_changes_draft_or_issued(engine):
+    draft, issued = _hearing(engine), _hearing(engine)
+    _decision(engine, draft, "draft", 1, updated_datetime=MARKED)
+    _decision(engine, issued, "issued", 0, updated_datetime=MARKED, issued_at=MARKED)
+    for hearing in (draft, issued):
+        _workspace_saved(engine, hearing, MARKED + timedelta(hours=1))
+    with Session(engine) as session:
+        found = decision_summaries(session, [draft, issued])
+    assert (found[draft].state, found[issued].state) == ("draft", "issued")
 
 
 def test_two_hundred_ids_are_one_query(engine):
@@ -216,3 +253,22 @@ def test_the_function_is_read_only(engine):
     with Session(engine) as session:
         decision_summaries(session, [hearing])
         assert not session.new and not session.dirty and not session.deleted
+
+
+def test_has_issued_version_stays_true_after_a_reopen(engine):
+    """DIAAT-542: a reopened decision is a draft that keeps its issued version, so the list's delete can warn that it goes
+    too."""
+    reopened, never = _hearing(engine), _hearing(engine)
+    _decision(engine, reopened, "draft", 0, version=4)
+    _decision(engine, never, "draft", 0, version=2)
+    with Session(engine) as session:
+        (decision,) = session.exec(select(HearingDecision).where(HearingDecision.hearing_id == reopened)).all()
+        session.add(
+            HearingDecisionVersion(
+                decision_id=decision.id, number=3, user_id=USER_ID, kind="issued", locked=True, content_hash="a"
+            )
+        )
+        session.commit()
+        found = decision_summaries(session, [reopened, never])
+    assert (found[reopened].state, found[reopened].has_issued_version) == ("draft", True)
+    assert found[never].has_issued_version is False

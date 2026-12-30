@@ -306,6 +306,9 @@ class DecisionDocument(BaseModel):
     version: int | None = None
     saved_at: str | None = None
     issued_at: str | None = None
+    # Whether a version of the stored decision was issued (DIAAT-542): true while issued, and still true after a reopen
+    # (the issued version is kept), so deleting the hearing warns that an issued decision goes too. False for a preview.
+    has_issued_version: bool = False
     progress: Progress = Progress(done=0, total=0)
     view: DocumentView | None = None
 

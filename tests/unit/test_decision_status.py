@@ -379,6 +379,22 @@ def test_reopen_keeps_the_issued_version_byte_identical_and_makes_n_plus_1(judge
     assert audit.detail == {"from": "issued", "to": "draft", "version": 4, "gap_count": 0}
 
 
+def test_the_document_says_a_version_was_issued_while_issued_and_after_a_reopen(
+    judge, complete_hearing, jurisdiction_db
+):
+    """DIAAT-542: ``has_issued_version`` lets a delete warn that an issued decision goes too, also once the decision is a draft
+    again after "Make a new version"."""
+    assert get(judge, complete_hearing).json()["has_issued_version"] is False
+    issued = issue(judge, complete_hearing)
+    assert issued["has_issued_version"] is True
+    assert get(judge, complete_hearing).json()["has_issued_version"] is True
+
+    reopened = status(judge, complete_hearing, "draft", issued["version"]).json()
+
+    assert (reopened["state"], reopened["has_issued_version"]) == ("draft", True)
+    assert get(judge, complete_hearing).json()["has_issued_version"] is True
+
+
 def _version_dump(engine, number: int) -> dict:
     with Session(engine) as session:
         row = session.exec(select(HearingDecisionVersion).where(HearingDecisionVersion.number == number)).one()
