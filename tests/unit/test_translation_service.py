@@ -391,3 +391,40 @@ async def test_a_failure_wins_over_an_end_that_finishes_at_the_same_time():
     assert first_to_end(await finished(returns(Ending.ENDED), returns(Ending.ERROR))) is Ending.ERROR
     assert first_to_end(await finished(returns(Ending.ENDED), raises())) is Ending.ERROR
     assert first_to_end(await finished(returns(Ending.SWITCHED_OFF))) is Ending.SWITCHED_OFF
+
+
+class StalledSocket:
+    """A client that took the ready message and then stopped reading: later writes never complete."""
+
+    application_state = session_module.WebSocketState.CONNECTED
+
+    def __init__(self):
+        self.closed_with: int | None = None
+        self._ready_sent = False
+
+    async def receive(self):
+        await asyncio.Event().wait()
+
+    async def send_json(self, message):
+        if self._ready_sent:
+            await asyncio.Event().wait()
+        self._ready_sent = True
+
+    async def close(self, code):
+        self.closed_with = code
+
+
+async def test_a_client_that_stops_reading_does_not_make_the_service_buffer_without_bound(monkeypatch):
+    monkeypatch.setattr(session_module, "MAX_QUEUED_EVENTS", 50)
+    monkeypatch.setattr(session_module, "DRAIN_SECONDS", 0.05)
+
+    class Floods(SimulatedBackend):
+        async def start(self):
+            for _ in range(200):
+                self.events.put_nowait(Status("listening"))
+
+    language, ws = language_for("sq"), StalledSocket()
+    session = session_module.TranslationSession(ws, Floods(language), language, still_allowed=_allowed)
+
+    assert await asyncio.wait_for(session.run(), 5) is session_module.Ending.ERROR
+    assert ws.closed_with == 1011

@@ -35,6 +35,9 @@ MAX_FRAME_BYTES = 64 * 1024
 CLOSE_FORBIDDEN = 4403
 # How long the end of a session waits for the sender to write what is still queued (the web app waits 2 s for "ended").
 DRAIN_SECONDS = 1.0
+# A client that reads this far behind (minutes of speech at a few messages a second) is not keeping up: the session
+# ends rather than buffer without bound.
+MAX_QUEUED_EVENTS = 2000
 _DRAINED = object()
 
 
@@ -202,6 +205,9 @@ class TranslationSession:
         next_check = time.monotonic() + self._recheck_seconds
         while True:
             await asyncio.sleep(self._tick_seconds)
+            if self._backend.events.qsize() > MAX_QUEUED_EVENTS:
+                logger.warning("Translation client too far behind; ending the session")
+                return Ending.ERROR
             now = time.monotonic()
             if not self._paused and not self._silent and now - self._last_audio > self._no_audio_seconds:
                 self._silent = True
