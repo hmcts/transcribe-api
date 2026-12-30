@@ -187,6 +187,9 @@
   "GET /api/transcriptions/{transcription_id}/tags": [
     "Judge"
   ],
+  "GET /api/translation/languages": [
+    "Judge"
+  ],
   "GET /api/user": [
     "Judge",
     "LegalTextManager",
@@ -371,6 +374,9 @@
     "Judge"
   ],
   "POST /api/transcriptions/{transcription_id}/tags": [
+    "Judge"
+  ],
+  "POST /api/translation/sessions": [
     "Judge"
   ],
   "POST /api/user": [

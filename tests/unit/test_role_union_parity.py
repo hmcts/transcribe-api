@@ -105,11 +105,11 @@ def test_the_matrix_is_over_three_roles_and_so_seven_subsets():
 
 
 # What each subset must and must not have, written by hand from the contract (not computed), and how many
-# permissions it holds in all. Judge: COMMON (3) + 7 own-data and content. LegalTextManager: COMMON + 4.
+# permissions it holds in all. Judge: COMMON (3) + 8 own-data, content and translation. LegalTextManager: COMMON + 4.
 # JurisdictionAdministrator: COMMON + 5. Overlaps (document_content.read, admin.access) count once.
 HAND_WRITTEN = {
     ("Judge",): (
-        10,
+        11,
         {"dictation.use", "recording.own", "hearing.own", "document_content.read"},
         {"admin.access", "legal_text.manage", "templates.manage", "users.manage"},
     ),
@@ -124,12 +124,12 @@ HAND_WRITTEN = {
         {"dictation.use", "recording.own", "legal_text.manage", "document_content.read"},
     ),
     ("Judge", "LegalTextManager"): (
-        13,
+        14,
         {"dictation.use", "legal_text.manage", "document_content.write", "recording.own"},
         {"templates.manage", "users.manage", "access.approve"},
     ),
     ("Judge", "JurisdictionAdministrator"): (
-        15,
+        16,
         {"templates.manage", "recording.own", "users.manage", "dictation.use"},
         {"legal_text.manage", "document_content.write"},
     ),
@@ -139,7 +139,7 @@ HAND_WRITTEN = {
         {"dictation.use", "recording.own", "recording.upload", "hearing.own"},
     ),
     ("Judge", "LegalTextManager", "JurisdictionAdministrator"): (
-        17,
+        18,
         {"dictation.use", "recording.own", "legal_text.manage", "templates.manage", "users.manage"},
         set(),
     ),

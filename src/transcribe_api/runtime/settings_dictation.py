@@ -61,6 +61,8 @@ class Settings(BaseSettings):
     # DIAAT-531: the default of the flag `hearing_assistant` (a Judge asks about a hearing). See docs/ask-governance-gate.md:
     # tests/unit/test_ask_gate.py fails if a chart, a compose file or a workflow sets it before the sign-off is recorded.
     HEARING_ASSISTANT: bool = False
+    # DIAAT-573: the default of the flag `live_translation`.
+    LIVE_TRANSLATION: bool = False
     # DIAAT-547: the default of the flag `redesign`, the one redesign switch: on, everyone gets the redesigned app; off,
     # everyone gets the app as it was before. The nine page flags follow it and have no setting of their own.
     REDESIGN: bool = False

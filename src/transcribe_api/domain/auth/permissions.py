@@ -91,6 +91,7 @@ PERMISSIONS: tuple[str, ...] = (
     "system.settings",
     "security.alert_test",
     "feedback.read",
+    "translation.use",
 )
 
 _COMMON = {"app.access", "context.switch", "access.request"}
@@ -106,6 +107,7 @@ ROLE_PERMISSIONS: dict[str, frozenset[str]] = {
             "recording.audit.read",
             "hearing.own",
             "document_content.read",
+            "translation.use",
         }
     ),
     ROLE_LEGAL_TEXT_MANAGER: frozenset(

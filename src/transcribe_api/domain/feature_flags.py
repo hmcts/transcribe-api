@@ -1,7 +1,7 @@
 """System feature flags (DIAAT-388, DIAAT-392): the layer that says whether a switch is on.
 
 A settable flag is a row of ``system_feature_flag`` (name, value) that a SystemAdministrator sets; a flag
-with no row has its default, which comes from configuration. The settable flags are the seven others below and
+with no row has its default, which comes from configuration. The settable flags are the eight others below and
 ``redesign``; the 15 flags of the BenchNotes redesign (DIAAT-547) are not settable and follow ``redesign`` (see its
 entry at the end). The flags:
 
@@ -47,6 +47,12 @@ entry at the end). The flags:
     DIAAT-531. Whether a Judge can ask about one of their hearings, typed or by voice, whatever
     ``dictation_enabled`` says. Switch it on together with ``feedback_reports``: "Report a problem" under an
     answer isn't shown while that is off. Default: ``HEARING_ASSISTANT`` (false).
+
+``live_translation``
+    DIAAT-573. Whether a Judge can start a live translation of a hearing (``POST /api/translation/sessions``,
+    api/routes_translation.py) and whether the translation service (transcribe_api/translation) accepts its
+    WebSocket. Both refuse while it is off, and the service ends a session in progress within
+    ``SESSION_FLAG_RECHECK_SECONDS`` of it going off. Default: ``LIVE_TRANSLATION`` (false).
 
 ``redesign``
     DIAAT-547. The one redesign switch, and the only settable redesign flag: the rollout and the rollback in
@@ -145,6 +151,7 @@ HEARING_DRAFT_ROUTES = "hearing_draft_routes"
 TRANSCRIPT_EXPORT = "transcript_export"
 DECISION_TAB = "decision_tab"
 HEARING_ASSISTANT = "hearing_assistant"
+LIVE_TRANSLATION = "live_translation"
 TEMPLATE_VERSIONING = "template_versioning"
 
 # DIAAT-547: the nine page flags. Each reads exactly ``redesign``: no row, no setting, nothing else.
@@ -188,6 +195,7 @@ FLAG_DEFAULTS: dict[str, str] = {
     TRANSCRIPT_ANNOUNCEMENTS: "TRANSCRIPT_ANNOUNCEMENTS",
     FEEDBACK_REPORTS: "FEEDBACK_REPORTS",
     HEARING_ASSISTANT: "HEARING_ASSISTANT",
+    LIVE_TRANSLATION: "LIVE_TRANSLATION",
     REDESIGN: "REDESIGN",
 }
 # What each settable flag does, for the admin list.
@@ -219,6 +227,7 @@ FLAG_DESCRIPTIONS: dict[str, str] = {
         "hearing's transcript and cite the passages they come from. Switch feedback_reports on with it, so Judges "
         "can report a problem with an answer."
     ),
+    LIVE_TRANSLATION: "Live translation of hearings (AI interpreter): spoken words shown as text in English and the other language.",
     REDESIGN: (
         "The redesign of BenchNotes. On: everyone gets the redesigned screens. "
         "Off: everyone gets the app as it was before the redesign, and nothing saved is deleted. "
@@ -429,6 +438,11 @@ def is_decision_tab_enabled() -> bool:
 def is_hearing_assistant_enabled() -> bool:
     """Whether a Judge can ask about one of their hearings (DIAAT-531). A flag of its own: it does not follow ``redesign``."""
     return flag_value(HEARING_ASSISTANT)
+
+
+def is_live_translation_enabled() -> bool:
+    """Whether a Judge can use live translation (DIAAT-573)."""
+    return flag_value(LIVE_TRANSLATION)
 
 
 def is_templates_redesign_enabled() -> bool:

@@ -107,6 +107,10 @@ AUDIT_ACTIONS_APP = (
     "feedback.submit",
     "feedback.view",
     "feedback.play",
+    # DIAAT-573: a live translation session started (POST /api/translation/sessions) and ended (the translation
+    # service): the language and, at the end, how long it ran and why it ended. Never what was said.
+    "translation.session_started",
+    "translation.session_ended",
 )
 AUDIT_ACTIONS = AUDIT_ACTIONS_AUTH_LIBRARY + AUDIT_ACTIONS_APP
 

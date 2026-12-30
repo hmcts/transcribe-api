@@ -28,6 +28,7 @@ class FlagsResponse(BaseModel):
     transcript_announcements: bool
     feedback_reports: bool
     hearing_assistant: bool
+    live_translation: bool = False
     # DIAAT-547: the one redesign switch (default off), as set. Every other redesign flag below is an EFFECTIVE value: the
     # nine page flags equal it, and each of the six sign-off flags is on only when its environment setting is and it is.
     redesign: bool = False
@@ -69,6 +70,7 @@ def get_flags(response: Response, _user=Depends(signed_in_endpoint)) -> FlagsRes
         transcript_announcements=feature_flags.is_transcript_announcements_enabled(),
         feedback_reports=feature_flags.is_feedback_reports_enabled(),
         hearing_assistant=feature_flags.is_hearing_assistant_enabled(),
+        live_translation=feature_flags.is_live_translation_enabled(),
         redesign=feature_flags.is_redesign_enabled(),
         redesign_shell=feature_flags.is_redesign_shell_enabled(),
         redesign_front_door=feature_flags.is_redesign_front_door_enabled(),

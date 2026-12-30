@@ -75,6 +75,8 @@
         "transcript.rename_speaker",
         "transcript.rollback",
         "transcript.view",
+        "translation.session_ended",
+        "translation.session_started",
         "user.deactivated",
         "user.delete",
         "user.reactivated"

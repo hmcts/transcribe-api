@@ -46,6 +46,7 @@ def build_app() -> FastAPI:
         routes_jurisdictions,
         routes_recording,
         routes_session,
+        routes_translation,
     )
 
     app = FastAPI()
@@ -64,6 +65,7 @@ def build_app() -> FastAPI:
         routes_access_requests.router,
         routes_access_requests.admin_router,
         routes_feedback.router,
+        routes_translation.router,
     ):
         app.include_router(router, prefix="/api")
     return app

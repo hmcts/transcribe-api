@@ -33,6 +33,7 @@ legal-wording routes).
 | app.access, context.switch, access.request | yes | yes | yes | yes | |
 | dictation.use, recording.upload, recording.own, documents.export, recording.audit.read | yes | | | | |
 | hearing.own (DIAAT-547: the caller's own hearing records and hearing summary; not `dictation.use`, so it does not depend on the dictation switch. The four live-draft and submission routes declare it next to `dictation.use`, and only while the flag `hearing_draft_routes` is on: see "Draft and submission routes (D34)") | yes | | | | |
+| translation.use (DIAAT-573: live translation of a hearing; both routes also need the flag `live_translation`) | yes | | | | |
 | document_content.read | yes | yes | | | |
 | document_content.write, legal_text.manage | | yes | | | |
 | admin.access | | yes | yes | yes | yes |
@@ -109,6 +110,8 @@ the shared routes.)
 | `GET` | `/api/transcriptions/{transcription_id}/tags` | `dictation.use` | Judge |
 | `POST` | `/api/transcriptions/{transcription_id}/tags` | `dictation.use` | Judge |
 | `DELETE` | `/api/transcriptions/{transcription_id}/tags/{tag_name}` | `dictation.use` | Judge |
+| `GET` | `/api/translation/languages` | `translation.use` (and the flag `live_translation`: 403 `translation_disabled`) | Judge |
+| `POST` | `/api/translation/sessions` | `translation.use` (and the flag `live_translation`: 403 `translation_disabled`) | Judge |
 | `GET` | `/api/user` | `app.access` | Judge, LTM, JA, JSA |
 | `GET` | `/api/users/me` | `app.access` | Judge, LTM, JA, JSA |
 | `GET` | `/api/user/profile` | `app.access` | Judge, LTM, JA, JSA |

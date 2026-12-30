@@ -408,6 +408,7 @@ def create_app() -> FastAPI:
     from transcribe_api.api.routes_recording import limiter
     from transcribe_api.api.routes_recording import router as recording_router
     from transcribe_api.api.routes_session import router as session_router
+    from transcribe_api.api.routes_translation import router as translation_router
     from transcribe_api.domain.auth.authorisation import public_endpoint
 
     # Prefixes matter and differ between the two upstream apps:
@@ -435,6 +436,7 @@ def create_app() -> FastAPI:
     app.include_router(feedback_router, prefix="/api")
     app.include_router(hearing_records_router, prefix="/api")
     app.include_router(decisions_router, prefix="/api")
+    app.include_router(translation_router, prefix="/api")
     app.include_router(recording_router)
 
     # Polled by the CNP pipeline's startup check.

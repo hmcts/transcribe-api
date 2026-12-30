@@ -30,13 +30,13 @@ flag is on. Phase 1 is unchanged.
 
 | Roles held in the jurisdiction acted in | Permissions |
 |---|---|
-| Judge | 10 |
+| Judge | 11 |
 | LegalTextManager | 7 |
 | JurisdictionAdministrator | 8 |
-| Judge + LegalTextManager | 13 |
-| Judge + JurisdictionAdministrator | 15 |
+| Judge + LegalTextManager | 14 |
+| Judge + JurisdictionAdministrator | 16 |
 | LegalTextManager + JurisdictionAdministrator | 11 |
-| Judge + LegalTextManager + JurisdictionAdministrator | 17 |
+| Judge + LegalTextManager + JurisdictionAdministrator | 18 |
 
 (The counts are the size of the plain union of the role map in `authz-permissions.md`. The test
 `tests/unit/test_role_union_parity.py` computes them from the fixtures and fails if this table drifts.)
