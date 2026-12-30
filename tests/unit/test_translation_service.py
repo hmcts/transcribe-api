@@ -3,6 +3,7 @@ checks, and whole sessions on the simulated backend, through Starlette's TestCli
 
 from __future__ import annotations
 
+import asyncio
 import json
 from uuid import uuid4
 
@@ -13,6 +14,7 @@ from starlette.websockets import WebSocketDisconnect
 from transcribe_api.domain import feature_flags
 from transcribe_api.domain.auth import translation_ticket
 from transcribe_api.realtime.translation import session as session_module
+from transcribe_api.realtime.translation.backend import Utterance
 from transcribe_api.realtime.translation.languages import language_for
 from transcribe_api.realtime.translation.simulated import SimulatedBackend, script_for
 from transcribe_api.runtime import settings_dictation
@@ -270,3 +272,63 @@ def test_the_service_will_not_start_without_the_key_that_signs_tickets(monkeypat
 
     with pytest.raises(RuntimeError, match="APP_JWT_SIGNING_KEY"), TestClient(service.create_app(backend=fast)):
         pass
+
+
+def test_resuming_after_a_no_audio_warning_warns_again_if_audio_stays_away(client, monkeypatch):
+    monkeypatch.setattr(session_module, "NO_AUDIO_SECONDS", 0.05)
+    with client.websocket_connect("/translation/ws", subprotocols=[PROTOCOL, ticket()]) as ws:
+        until(ws, lambda m: m.get("state") == "no_audio")
+        ws.send_text(json.dumps({"type": "pause"}))
+        until(ws, lambda m: m.get("state") == "paused")
+        ws.send_text(json.dumps({"type": "resume"}))
+        until(ws, lambda m: m.get("state") == "listening")
+        until(ws, lambda m: m.get("state") == "no_audio")
+        ws.send_text(json.dumps({"type": "end"}))
+        until(ws, lambda m: m["type"] == "ended")
+
+
+class SlowSocket:
+    """A client on a slow link: each write takes a while. It says end once what came first has been written."""
+
+    application_state = session_module.WebSocketState.CONNECTED
+
+    def __init__(self):
+        self.sent: list[dict] = []
+        self.closed_with: int | None = None
+        self._said_end = False
+
+    async def receive(self):
+        if self._said_end:
+            await asyncio.Event().wait()
+        self._said_end = True
+        await asyncio.sleep(0.2)
+        return {"type": "websocket.receive", "text": json.dumps({"type": "end"})}
+
+    async def send_json(self, message):
+        await asyncio.sleep(0.05)
+        self.sent.append(message)
+
+    async def close(self, code):
+        self.closed_with = code
+
+
+async def test_the_last_final_result_is_written_before_ended_even_on_a_slow_link():
+    class FlushesAtStop(SimulatedBackend):
+        async def stop(self):
+            await super().stop()
+            self.events.put_nowait(Utterance(True, "u9", "en", "Last words.", "Fjalët e fundit."))
+            await asyncio.sleep(0.01)
+
+    ws = SlowSocket()
+    ending = await session_module.TranslationSession(
+        ws, FlushesAtStop(language_for("sq")), language_for("sq"), still_allowed=_allowed
+    ).run()
+
+    assert ending is session_module.Ending.ENDED
+    types = [m["type"] for m in ws.sent]
+    assert types[-2:] == ["final", "ended"] and ws.sent[-2]["id"] == "u9"
+    assert ws.closed_with == 1000
+
+
+async def _allowed() -> bool:
+    return True

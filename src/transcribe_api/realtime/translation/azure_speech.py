@@ -155,8 +155,7 @@ def _heard(result: Any, final: bool) -> Heard:
 
 def _cancellation(evt: Any) -> tuple[str, str]:
     """The reason and error code of a cancellation, by name (never its error text)."""
-    details = getattr(evt, "cancellation_details", None)
-    reason, code = getattr(details, "reason", None), getattr(details, "code", None)
+    reason, code = getattr(evt, "reason", None), getattr(evt, "error_code", None)
     return getattr(reason, "name", str(reason)), getattr(code, "name", str(code))
 
 

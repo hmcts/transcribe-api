@@ -260,8 +260,8 @@ async def test_pause_stops_recognition_and_resume_starts_it_again(fake):
 async def test_a_cancellation_for_an_error_is_an_error_status_and_the_end_of_the_stream_is_not(fake):
     backend = backend_on(fake)
     await backend.start()
-    error = SimpleNamespace(cancellation_details=SimpleNamespace(reason=SimpleNamespace(name="Error"), code=None))
-    end = SimpleNamespace(cancellation_details=SimpleNamespace(reason=SimpleNamespace(name="EndOfStream"), code=None))
+    error = SimpleNamespace(reason=SimpleNamespace(name="Error"), error_code=SimpleNamespace(name="ConnectionFailure"))
+    end = SimpleNamespace(reason=SimpleNamespace(name="EndOfStream"), error_code=SimpleNamespace(name="NoError"))
 
     fake.recognizer.from_sdk_thread(fake.recognizer.canceled, end)
     fake.recognizer.from_sdk_thread(fake.recognizer.canceled, error)

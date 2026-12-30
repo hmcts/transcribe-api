@@ -33,6 +33,9 @@ TICK_SECONDS = 0.5
 # About ten times a 100 ms frame: anything bigger is not what the browser sends.
 MAX_FRAME_BYTES = 64 * 1024
 CLOSE_FORBIDDEN = 4403
+# How long the end of a session waits for the sender to write what is still queued (the web app waits 2 s for "ended").
+DRAIN_SECONDS = 1.0
+_DRAINED = object()
 
 
 class Ending(StrEnum):
@@ -100,11 +103,9 @@ class TranslationSession:
             # Also on cancellation (shutdown): the recogniser must not outlive the socket.
             await _cancel(receiver, watchdog)
             await self._backend.stop()
-            await _cancel(sender)
+            await self._drain(sender)
         if ending is Ending.DISCONNECTED:
             return ending
-        while not self._backend.events.empty():
-            await self._send(self._backend.events.get_nowait().to_message())
         if ending is Ending.ENDED:
             await self._send({"type": "ended"})
             await self._close(1000)
@@ -118,11 +119,21 @@ class TranslationSession:
     def _status(self, status: Status) -> None:
         self._backend.events.put_nowait(status)
 
-    async def _sender(self) -> Ending:
+    async def _sender(self) -> Ending | None:
         while True:
             event = await self._backend.events.get()
+            if event is _DRAINED:
+                return None
             if not await self._send(event.to_message()):
                 return Ending.DISCONNECTED
+
+    async def _drain(self, sender: asyncio.Task) -> None:
+        """Let the sender finish what is queued and in flight (bounded), so no final result is cut off."""
+        if not sender.done():
+            self._backend.events.put_nowait(_DRAINED)
+            with contextlib.suppress(TimeoutError, asyncio.CancelledError, Exception):
+                await asyncio.wait_for(asyncio.shield(sender), DRAIN_SECONDS)
+        await _cancel(sender)
 
     async def _receiver(self) -> Ending:
         while True:
@@ -163,6 +174,7 @@ class TranslationSession:
             self._status(Status("paused"))
         elif kind == "resume" and self._paused:
             self._paused = False
+            self._silent = False
             self._last_audio = time.monotonic()
             await self._backend.resume()
             self._status(Status("listening"))
