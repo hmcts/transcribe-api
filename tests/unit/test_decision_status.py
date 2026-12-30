@@ -18,6 +18,7 @@ from uuid import UUID
 
 import pytest
 from sqlalchemy import event
+from sqlalchemy import update as sa_update
 from sqlmodel import Session, select
 
 from tests.unit import test_decision_store as store
@@ -132,11 +133,18 @@ def test_marking_ready_again_after_a_workspace_save_that_changed_nothing_puts_th
     judge, complete_hearing, jurisdiction_db
 ):
     """DIAAT-542: a workspace saved after the ready mark makes the list say drafting even when nothing in the decision
-    changed; marking ready again moves the mark's time on (no version, the same token), so the list says ready again."""
+    changed; marking ready again moves the mark's time on (no version, the same token), so the list says ready again.
+    The times are set, not waited for: the ready mark 10 s ago, the save 5 s ago, then the re-mark now."""
     status(judge, complete_hearing, "ready", 1)
+    marked = datetime.now(UTC) - timedelta(seconds=10)
     with Session(jurisdiction_db) as session:
+        session.execute(
+            sa_update(HearingDecision)
+            .where(HearingDecision.hearing_id == complete_hearing)
+            .values(updated_datetime=marked)
+        )
         workspace = session.get(HearingWorkspace, complete_hearing)
-        workspace.updated_datetime = datetime.now(UTC) + timedelta(seconds=5)
+        workspace.updated_datetime = marked + timedelta(seconds=5)
         session.add(workspace)
         session.commit()
         assert decisions.decision_summaries(session, [complete_hearing])[complete_hearing].state == "draft"
@@ -146,11 +154,16 @@ def test_marking_ready_again_after_a_workspace_save_that_changed_nothing_puts_th
     assert (again.status_code, again.json()["state"], again.json()["version"]) == (200, "ready", 2)
     assert len(versions(jurisdiction_db)) == 2
     with Session(jurisdiction_db) as session:
-        workspace = session.get(HearingWorkspace, complete_hearing)
-        workspace.updated_datetime = datetime.now(UTC) - timedelta(seconds=1)
-        session.add(workspace)
-        session.commit()
         assert decisions.decision_summaries(session, [complete_hearing])[complete_hearing].state == "ready"
+
+
+def test_marking_ready_again_with_no_later_workspace_save_moves_nothing(judge, complete_hearing, jurisdiction_db):
+    status(judge, complete_hearing, "ready", 1)
+    before = stored_row(jurisdiction_db, complete_hearing).updated_datetime
+
+    assert status(judge, complete_hearing, "ready", 2).status_code == 200
+
+    assert stored_row(jurisdiction_db, complete_hearing).updated_datetime == before
 
 
 def test_marking_ready_again_is_a_no_op(judge, complete_hearing, jurisdiction_db):
@@ -201,6 +214,7 @@ def test_back_to_draft_from_ready_clears_the_mark_and_writes_a_version_but_no_au
     response = status(judge, complete_hearing, "draft", 2)
 
     assert (response.status_code, response.json()["state"], response.json()["version"]) == (200, "draft", 3)
+    assert response.json()["has_issued_version"] is False  # never issued: the fallback copy says so (DIAAT-542)
     row = stored_row(jurisdiction_db, complete_hearing)
     assert (row.status, row.ready_hash) == ("draft", None)
     last = versions(jurisdiction_db)[-1]

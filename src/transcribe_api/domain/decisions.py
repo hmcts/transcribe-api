@@ -1006,13 +1006,13 @@ def _document_after_reopen(session, record, user, jurisdiction, row, fallback: D
     try:
         return read_decision(session, record, user, jurisdiction)
     except Refused:
-        # Reopened from issued: the issued version is kept (DIAAT-542).
+        # Also used after back-to-draft and an edit reset, so the flag is read, not assumed (DIAAT-542).
         return fallback.model_copy(
             update={
                 "version": row.revision,
                 "saved_at": _iso(row.updated_datetime),
                 "issued_at": None,
-                "has_issued_version": True,
+                "has_issued_version": _has_issued_version(session, row),
             }
         )
 
