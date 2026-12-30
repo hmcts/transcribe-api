@@ -19,7 +19,7 @@ from transcribe_api.runtime import settings_dictation
 
 pytestmark = [pytest.mark.real_jurisdictions, pytest.mark.real_feature_flags]
 
-# The admin list is exactly these eight: the seven other flags and ``redesign``. All but the first are off by default.
+# The admin list is exactly these nine: the eight other flags and ``redesign``. All but the first are off by default.
 ALL_FLAGS = [
     "dictation_enabled",
     "async_upload_preparation",
@@ -28,6 +28,7 @@ ALL_FLAGS = [
     "transcript_announcements",
     "feedback_reports",
     "hearing_assistant",
+    "live_translation",
     "redesign",
 ]
 # The 15 flags that follow ``redesign`` and cannot be set: the nine page flags and the six that need a sign-off.

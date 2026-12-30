@@ -61,6 +61,9 @@ TEST_ENV: dict[str, str] = {
     # The fallback when no feature flag row is stored: pinned so a runner's
     # DICTATION_ENABLED=false cannot turn dictation off for the whole suite.
     "DICTATION_ENABLED": "true",
+    # .env.example suggests switching these on locally, and some imports load .env into the environment.
+    "LIVE_TRANSLATION": "false",
+    "TRANSLATION_BACKEND": "azure",
 }
 
 

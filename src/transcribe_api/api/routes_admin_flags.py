@@ -2,7 +2,7 @@
 
 ``GET /api/admin/feature-flags`` lists them and ``PUT /api/admin/feature-flags/{name}`` sets one;
 both need ``feature_flags.manage`` (acting as SystemAdministrator). The list is the settable flags
-only: the seven others and ``redesign`` (``feature_flags.FLAG_DEFAULTS``). The 15 other redesign flags follow
+only: the eight others and ``redesign`` (``feature_flags.FLAG_DEFAULTS``). The 15 other redesign flags follow
 ``redesign`` and cannot be set: the PUT refuses their names as it refuses any unknown flag. A change is audited as ``feature_flag.changed`` with the flag, the
 value it had, the value it has now and the roles the caller acted as; the process that took the
 change clears its flag cache, so ``GET /api/flags`` and the dictation off-switch see it at once

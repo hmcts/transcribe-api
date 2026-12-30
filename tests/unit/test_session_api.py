@@ -544,6 +544,7 @@ def test_acting_in_another_context_a_system_administrator_has_that_roles_permiss
         "recording.audit.read",
         "hearing.own",
         "document_content.read",
+        "translation.use",
     }
     as_judge = bearer(judge["token"])
     for method, path in (("GET", "/api/admin/me"), ("GET", "/api/admin/roles"), ("POST", "/api/security/alert-test")):

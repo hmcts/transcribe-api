@@ -35,11 +35,12 @@ one-way rule is what keeps the transcription capability extractable later.
 ```
 src/transcribe_api/
 ├── stt/         capability A + C — file transcription (batch + fast), quality
-├── realtime/    capability B — Speech token brokering, live draft
+├── realtime/    capability B — Speech token brokering, live draft, live translation backends
 ├── documents/   capability D + E — LLM orchestration, docx generation
 ├── domain/      capability F — users, roles, tags, templates, audit
 ├── runtime/     cross-cutting leaves — settings, db, blob, logging, security
 ├── api/         HTTP surface and the merged app factory
+├── translation/ the live translation service's app factory (WebSocket), run as a separate workload
 └── worker.py    background pollers, run as a separate workload
 ```
 
@@ -67,7 +68,7 @@ Every PR build deploys the API to the CFT preview cluster at `https://transcribe
 - Deleting it: hmcts/cnp-pr-cleanup-aks deletes the release when the PR is closed or merged. Removing the label uninstalls it at the end of the next build.
 - Sign-in: there is none. Previews set `ENVIRONMENT=preview` and `AUTH_PREVIEW_USER_ENABLED=true`, so a request without an `Authorization` header is treated as a fixed preview user (`preview-user`) holding `AUTH_PREVIEW_USER_ROLES`, still checked against `AUTH_ACCESS_ROLES`. A request that sends a token is verified as usual. The API refuses to start with the flag on in any other environment. See `domain/auth/token_auth.py`.
 - Data is throwaway: Postgres, Azurite and a Speech stub run in the release. The stub (`charts/transcribe-api/files/speech_stub.py`, deployed by `templates/speech-stub.yaml`) answers the API's Azure Speech calls with fixed transcripts. The preview cluster shuts down every night, which wipes all three. Azurite is also recreated on every push, so blobs go while database rows stay.
-- What works: hearing recordings, transcribed by the stub (a fixed transcript), and dictation uploads (`PUT /api/upload-audio`, picked up by the blob poller, also given a fixed transcript). Storage is Azurite through `AZURE_STORAGE_CONNECTION_STRING`; SAS URLs are signed with Azurite's account key and point at the in-cluster Azurite host, so only server-side flows use them (`DIRECT_SDK_ACCESS` stays off). Minutes and titles need Langfuse and Azure OpenAI, which previews do not have, so those steps fail and the job finishes degraded (`minutes.failed`); the transcript and its Word document are still saved. No email is sent. `POST /api/live-transcription/submission` also works. Live dictation and asking by voice (the browser Speech SDK) are not available: the stub issues no Speech tokens, so `GET /api/get-speech-token` and `GET /api/v1/ask/speech-token` return 500.
+- What works: hearing recordings, transcribed by the stub (a fixed transcript), and dictation uploads (`PUT /api/upload-audio`, picked up by the blob poller, also given a fixed transcript). Storage is Azurite through `AZURE_STORAGE_CONNECTION_STRING`; SAS URLs are signed with Azurite's account key and point at the in-cluster Azurite host, so only server-side flows use them (`DIRECT_SDK_ACCESS` stays off). Minutes and titles need Langfuse and Azure OpenAI, which previews do not have, so those steps fail and the job finishes degraded (`minutes.failed`); the transcript and its Word document are still saved. No email is sent. `POST /api/live-transcription/submission` also works. Live dictation and asking by voice (the browser Speech SDK) are not available: the stub issues no Speech tokens, so `GET /api/get-speech-token` and `GET /api/v1/ask/speech-token` return 500. Live translation works on the scripted exchange (`TRANSLATION_BACKEND=simulated`) once `live_translation` is on: the release's translation service is `transcribe-api-pr-<n>-translation`, and the API and it share an `APP_JWT_SIGNING_KEY` generated in the cluster for the release (`templates/preview-signing-key.yaml`).
 - Web previews will embed this API (to be added in transcribe-web), using this chart with the same preview settings.
 
 ## Local development
@@ -115,6 +116,37 @@ Uploads are converted with `ffmpeg` and probed with `ffprobe`, which the image
 provides (Dockerfile). Install both to exercise uploads locally; deployed pods
 refuse to start without them.
 
+## Live translation (local)
+
+DIAAT-573. Live translation is two parts: the API mints a session (`POST /api/translation/sessions`, a Judge with
+`translation.use`, while the flag `live_translation` is on) and the translation service
+(`transcribe_api.translation.app:create_app`, its own workload, the chart's `translation`) takes the browser's audio
+over the WebSocket `/translation/ws` and sends back text in English and the other language. Nothing said is
+stored; the audit log has the start and end of each session (`translation.session_started`, `translation.session_ended`).
+The contract is in `api/routes_translation.py`, `translation/app.py` and `realtime/translation/session.py`.
+
+`./run-local.sh` starts the service on 127.0.0.1:8001 with the API. With `.env.example`'s
+`TRANSLATION_BACKEND=simulated` it replays a scripted bail hearing in the chosen language, word by word, once audio
+arrives: no Azure needed. The web app connects to `NEXT_PUBLIC_TRANSLATION_WS_URL=ws://127.0.0.1:8001/translation/ws`.
+
+```bash
+# .env: TRANSLATION_BACKEND=simulated, and LIVE_TRANSLATION=true (or switch the flag on in Admin > Feature flags)
+./run-local.sh
+# or the service alone:
+.venv/bin/python -m uvicorn transcribe_api.translation.app:create_app --factory --host 127.0.0.1 --port 8001
+```
+
+The service checks tickets with `APP_JWT_SIGNING_KEY`, so it and the API need the same one: `run-local.sh` gives
+both a key for the run when `.env` has none. If you start them separately, put a key in `.env`.
+
+Real Speech locally: `TRANSLATION_BACKEND=azure` with a key-enabled Speech account's `AZURE_SPEECH_KEY` and
+`AZURE_SPEECH_REGION` (the universal v2 endpoint of that region is used, for continuous language identification).
+Deployed, the service reaches Speech at `AZURE_SPEECH_ENDPOINT` with the workload identity; a key is never mounted.
+
+Limits: Azure has no real-time recognition for Kurdish Sorani, so a Sorani session translates English speech into
+Sorani and captures no Sorani speech. A ticket's single use is remembered in the service's memory, so the chart
+runs one translation replica.
+
 ## Telemetry
 
 Logging, tracing and metrics come from [hmcts-otel](https://github.com/hmcts/hmcts-otel), set up once per
@@ -123,7 +155,7 @@ file names), every request gets an `X-Request-Id`, and health probes are not tra
 
 - `APPLICATIONINSIGHTS_CONNECTION_STRING` exports to Application Insights; unset, telemetry goes to stdout only.
   Deployed, it is mounted from Key Vault (`AppInsightsConnectionString`) for the API and the worker.
-- `OTEL_SERVICE_NAME` is `transcribe-api` for the API and `transcribe-api-worker` for the worker.
+- `OTEL_SERVICE_NAME` is `transcribe-api` for the API, `transcribe-api-worker` for the worker and `transcribe-api-translation` for the live translation service.
 - There is no Sentry: errors go to Application Insights. `SENTRY_DSN` is ignored.
 - The base image's `/opt/otel` distro is kept off `PYTHONPATH` (Dockerfile), so Azure Monitor is configured once.
 
@@ -157,6 +189,7 @@ operator checklist (not yet executed) are in [`docs/long-recordings.md`](docs/lo
 | `template_versioning` (setting, not in the admin list) | `TEMPLATE_VERSIONING=false` | DIAAT-563 (D32, provisional): changing a Live template makes a new version in draft; judges keep the live version until the new one has been tested and signed off. The web app reads it from `GET /api/flags`. Per environment: it is on only when this setting is true **and** `redesign` is on, so `redesign` off is the pre-redesign app in full; a stored value of it is ignored. Signed off by: the product owner, once the provisional version rules (D32) are agreed. |
 | `HEARING_RETENTION_AGREED` | false | D38: set to true only once the retention rule for notes, decisions and exports exists. Without it `hearing_records` does nothing in any environment but `local`, `dev`, `test`, `preview` and `aat`. |
 | `hearing_assistant` | `HEARING_ASSISTANT=false` | DIAAT-531: `POST /api/v1/hearings/{id}/ask` answers a Judge's question about one of their hearings from its transcript, as they see it, streaming the answer as newline-delimited JSON with the passages it cites. The question goes to the gpt-4o deployment without Langfuse; up to 20 questions an hour and 100 a day for each Judge, whichever hearings they ask about, counted in the table `rate_limit_count` so that every copy of the API counts together; every question counts, even one refused or not answered. Each ask is a `transcript.view` of the hearing with `via` `ask`. DIAAT-536: `GET /api/v1/ask/speech-token` gives a Judge the speech token dictation uses, whether or not dictation is on, to ask by voice. Switch `feedback_reports` on with it: DIAAT-537's "Report a problem" under an answer sends through `POST /api/feedback`, and the web app hides it while that flag is off. |
+| `live_translation` | `LIVE_TRANSLATION=false` | DIAAT-573: a Judge (`translation.use`) can start a live translation of a hearing: `POST /api/translation/sessions` returns a single-use ticket for the translation service's WebSocket (it and `GET /api/translation/languages` answer 403 `translation_disabled` while the flag is off); the service also refuses while the flag is off and ends a session in progress within 30 seconds of it going off. See "Live translation (local)". |
 | `FEEDBACK_RETENTION_DAYS` | 30 | DIAAT-461: how many days a feedback report and its recording are kept (1 to 365). Every hour the worker deletes older reports, and any recording under `feedback/` older than that; Admin lists none past it, deleted or not. The API and the worker each read it: set it the same for both. |
 
 The effective limit is what `GET /api/flags` returns as `max_recording_seconds`. Turning either flag off needs no deploy and

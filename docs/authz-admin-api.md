@@ -243,7 +243,7 @@ and so is every flag it requires: a flag can be on and not in effect. The PUT do
 `long_recordings_enabled` (both off by default; defaults `ASYNC_UPLOAD_PREPARATION`, `LONG_RECORDINGS_ENABLED`; see [long-recordings.md](long-recordings.md)), and, from DIAAT-428,
 `multi_day_hearings` (off by default; `MULTI_DAY_HEARINGS`), and, from DIAAT-458, `transcript_announcements`
 (off by default; `TRANSCRIPT_ANNOUNCEMENTS`), and, from DIAAT-461, `feedback_reports` (off by default; `FEEDBACK_REPORTS`), and, from DIAAT-531,
-`hearing_assistant` (off by default; `HEARING_ASSISTANT`), and, from DIAAT-547, `redesign`
+`hearing_assistant` (off by default; `HEARING_ASSISTANT`), and, from DIAAT-573, `live_translation` (off by default; `LIVE_TRANSLATION`), and, from DIAAT-547, `redesign`
 (off by default; `REDESIGN`): the one redesign switch, the rollout and the rollback in one step. On: everyone gets the redesigned app. Off: everyone gets the app as it
 was before the redesign, and nothing saved is deleted. It is the only redesign flag in the list and the only one a PUT accepts. The 15 other redesign flags follow it and are
 **not** in the list: `redesign_shell`, `redesign_front_door`, `redesign_hearings`, `redesign_today`, `redesign_add_recording`, `redesign_new_hearing`, `redesign_manage`, `hearing_workspace`

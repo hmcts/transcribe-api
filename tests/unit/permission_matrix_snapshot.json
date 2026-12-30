@@ -207,6 +207,9 @@
   "GET /api/transcriptions/{transcription_id}/tags": [
     "dictation.use"
   ],
+  "GET /api/translation/languages": [
+    "translation.use"
+  ],
   "GET /api/user": [
     "app.access"
   ],
@@ -399,6 +402,9 @@
   ],
   "POST /api/transcriptions/{transcription_id}/tags": [
     "dictation.use"
+  ],
+  "POST /api/translation/sessions": [
+    "translation.use"
   ],
   "POST /api/user": [
     "app.access"

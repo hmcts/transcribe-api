@@ -398,6 +398,7 @@ def test_flags_are_visible_to_any_signed_in_user_with_no_context_needed(app, rou
         "hearing_workspace": False,
         "decision_tab": False,
         "hearing_assistant": False,
+        "live_translation": False,
         "templates_redesign": False,
         "template_versioning": False,
     }
@@ -447,7 +448,7 @@ SIGN_OFF = {
     "template_versioning": ("TEMPLATE_VERSIONING", feature_flags.is_template_versioning_enabled),
 }
 FIFTEEN = [*PAGES, *SIGN_OFF]
-OTHER_SEVEN = [
+OTHER_EIGHT = [
     "dictation_enabled",
     "async_upload_preparation",
     "long_recordings_enabled",
@@ -455,6 +456,7 @@ OTHER_SEVEN = [
     "transcript_announcements",
     "feedback_reports",
     "hearing_assistant",
+    "live_translation",
 ]
 
 
@@ -512,11 +514,11 @@ def _readings() -> dict[str, bool]:
     return {name: reader() for name, reader in readers.items()}
 
 
-def test_the_sets_are_nine_pages_six_sign_offs_and_eight_settable_flags():
+def test_the_sets_are_nine_pages_six_sign_offs_and_nine_settable_flags():
     assert set(feature_flags.REDESIGN_PAGES) == set(PAGES) and len(feature_flags.REDESIGN_PAGES) == 9
     assert set(feature_flags.SIGN_OFF_FLAGS) == set(SIGN_OFF) and len(feature_flags.SIGN_OFF_FLAGS) == 6
     assert {name: setting for name, (setting, _r) in SIGN_OFF.items()} == feature_flags.SIGN_OFF_SETTINGS
-    assert list(feature_flags.FLAG_DEFAULTS) == [*OTHER_SEVEN, "redesign"]
+    assert list(feature_flags.FLAG_DEFAULTS) == [*OTHER_EIGHT, "redesign"]
     assert not set(FIFTEEN) & set(feature_flags.FLAG_DEFAULTS)
     assert not set(FIFTEEN) & set(feature_flags.FLAG_DESCRIPTIONS)
     assert set(feature_flags.FLAG_DESCRIPTIONS) == set(feature_flags.FLAG_DEFAULTS)
@@ -788,6 +790,7 @@ def test_get_flags_keeps_its_shape_with_effective_values(flag_rows, monkeypatch,
         "transcript_announcements",
         "feedback_reports",
         "hearing_assistant",
+        "live_translation",
         "redesign",
         *FIFTEEN,
     }
