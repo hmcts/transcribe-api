@@ -28,8 +28,12 @@ dependencies:
     condition: worker.enabled,global.activeCronCluster
   # The live translation service (uvicorn transcribe_api.translation.app:create_app), same image. Its Service is
   # <release>-translation (transcribe-api-translation), which transcribe-web's Caddy proxies /translation/* to.
+  # 0.1.0, not 0.1.1: Helm 3 shares one copy of the python chart's dependency list between the aliases of the same
+  # version, so a second enabled alias of 0.1.1 gets an unaliased hmcts-postgresql it cannot switch off (it
+  # crash-looped in the PR preview). 0.1.0 differs from 0.1.1 only in two dev App Insights defaults
+  # (https://github.com/hmcts/chart-python/compare/0.1.0...0.1.1).
   - name: python
     alias: translation
-    version: 0.1.1
+    version: 0.1.0
     repository: "oci://hmctsprod.azurecr.io/helm"
     condition: translation.enabled
