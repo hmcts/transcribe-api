@@ -53,6 +53,22 @@ async def _cancel(*tasks: asyncio.Task) -> None:
             await task
 
 
+def _first_to_end(done: set[asyncio.Task]) -> Ending:
+    """How the session ended, from the tasks that finished together: a failure wins over an ``end`` at the same time."""
+    endings = []
+    for task in done:
+        if task.cancelled():
+            continue
+        if (exc := task.exception()) is not None:
+            logger.error("Translation session failed (%s)", type(exc).__name__)
+            return Ending.ERROR
+        if (ending := task.result()) is not None:
+            endings.append(ending)
+    if not endings or Ending.ERROR in endings:
+        return Ending.ERROR
+    return endings[0]
+
+
 class TranslationSession:
     def __init__(
         self,
@@ -92,18 +108,13 @@ class TranslationSession:
         ending = Ending.ERROR
         try:
             done, _pending = await asyncio.wait({receiver, watchdog, sender}, return_when=asyncio.FIRST_COMPLETED)
-            for task in done:
-                if task.cancelled():
-                    continue
-                if (exc := task.exception()) is not None:
-                    logger.error("Translation session failed (%s)", type(exc).__name__)
-                else:
-                    ending = task.result()
+            ending = _first_to_end(done)
         finally:
             # Also on cancellation (shutdown): the recogniser must not outlive the socket.
             await _cancel(receiver, watchdog)
             await self._backend.stop()
-            await self._drain(sender)
+            if await self._drain(sender) is Ending.ERROR and ending is not Ending.DISCONNECTED:
+                ending = Ending.ERROR
         if ending is Ending.DISCONNECTED:
             return ending
         if ending is Ending.ENDED:
@@ -130,13 +141,17 @@ class TranslationSession:
             if isinstance(event, Status) and event.state == "error":
                 return Ending.ERROR
 
-    async def _drain(self, sender: asyncio.Task) -> None:
-        """Let the sender finish what is queued and in flight (bounded), so no final result is cut off."""
-        if not sender.done():
-            self._backend.events.put_nowait(_DRAINED)
-            with contextlib.suppress(TimeoutError, asyncio.CancelledError, Exception):
-                await asyncio.wait_for(asyncio.shield(sender), DRAIN_SECONDS)
+    async def _drain(self, sender: asyncio.Task) -> Ending | None:
+        """Let the sender finish what is queued and in flight (bounded), so no final result is cut off; how it ended."""
+        if sender.done():
+            return None
+        self._backend.events.put_nowait(_DRAINED)
+        with contextlib.suppress(TimeoutError, asyncio.CancelledError, Exception):
+            await asyncio.wait_for(asyncio.shield(sender), DRAIN_SECONDS)
+        ended = sender.done() and not sender.cancelled() and sender.exception() is None
+        result = sender.result() if ended else None
         await _cancel(sender)
+        return result
 
     async def _receiver(self) -> Ending:
         while True:

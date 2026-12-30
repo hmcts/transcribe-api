@@ -351,3 +351,42 @@ async def test_the_last_final_result_is_written_before_ended_even_on_a_slow_link
 
 async def _allowed() -> bool:
     return True
+
+
+def test_an_error_while_the_session_shuts_down_is_not_reported_as_ended(flag, audits):
+    class FailsAtStop(SimulatedBackend):
+        async def stop(self):
+            await super().stop()
+            self.events.put_nowait(Status("error", "Live translation stopped. Start it again."))
+
+    with (
+        TestClient(service.create_app(backend=FailsAtStop)) as client,
+        client.websocket_connect("/translation/ws", subprotocols=[PROTOCOL, ticket()]) as ws,
+    ):
+        ws.receive_json()
+        ws.send_text(json.dumps({"type": "end"}))
+        until(ws, lambda m: m.get("state") == "error")
+        with pytest.raises(WebSocketDisconnect) as closed:
+            until(ws, lambda m: m["type"] == "ended" and pytest.fail("ended after an error"))
+
+    assert closed.value.code == 1011
+    assert audits[0][1]["detail"]["ending"] == "error"
+
+
+async def test_a_failure_wins_over_an_end_that_finishes_at_the_same_time():
+    async def returns(value):
+        return value
+
+    async def raises():
+        raise RuntimeError("boom")
+
+    async def finished(*coros):
+        tasks = {asyncio.create_task(c) for c in coros}
+        await asyncio.wait(tasks)
+        return tasks
+
+    Ending = session_module.Ending
+    first_to_end = session_module._first_to_end
+    assert first_to_end(await finished(returns(Ending.ENDED), returns(Ending.ERROR))) is Ending.ERROR
+    assert first_to_end(await finished(returns(Ending.ENDED), raises())) is Ending.ERROR
+    assert first_to_end(await finished(returns(Ending.SWITCHED_OFF))) is Ending.SWITCHED_OFF
