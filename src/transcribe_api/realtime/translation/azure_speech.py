@@ -285,4 +285,4 @@ class AzureSpeechBackend:
         if reason == "EndOfStream":
             return
         logger.error("Translation recogniser cancelled: reason=%s code=%s", reason, code)
-        self.events.put_nowait(Status("error", "The translation service stopped. End the session and start again."))
+        self.events.put_nowait(Status("error", "Live translation stopped. Start it again."))

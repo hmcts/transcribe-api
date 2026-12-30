@@ -126,6 +126,9 @@ class TranslationSession:
                 return None
             if not await self._send(event.to_message()):
                 return Ending.DISCONNECTED
+            # A backend reports an error only once it can no longer translate.
+            if isinstance(event, Status) and event.state == "error":
+                return Ending.ERROR
 
     async def _drain(self, sender: asyncio.Task) -> None:
         """Let the sender finish what is queued and in flight (bounded), so no final result is cut off."""

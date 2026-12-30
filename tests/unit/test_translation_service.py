@@ -14,7 +14,7 @@ from starlette.websockets import WebSocketDisconnect
 from transcribe_api.domain import feature_flags
 from transcribe_api.domain.auth import translation_ticket
 from transcribe_api.realtime.translation import session as session_module
-from transcribe_api.realtime.translation.backend import Utterance
+from transcribe_api.realtime.translation.backend import Status, Utterance
 from transcribe_api.realtime.translation.languages import language_for
 from transcribe_api.realtime.translation.simulated import SimulatedBackend, script_for
 from transcribe_api.runtime import settings_dictation
@@ -243,6 +243,25 @@ def test_a_backend_that_cannot_start_ends_the_session_as_an_error(flag, audits):
 
     assert closed.value.code == 1011
     assert audits[0][1]["outcome"] == "failed"
+
+
+def test_a_backend_that_stops_with_an_error_mid_session_ends_it_as_an_error(flag, audits):
+    class FailsMidway(SimulatedBackend):
+        def push_audio(self, pcm):
+            self.events.put_nowait(Status("error", "Live translation stopped. Start it again."))
+
+    with (
+        TestClient(service.create_app(backend=FailsMidway)) as client,
+        client.websocket_connect("/translation/ws", subprotocols=[PROTOCOL, ticket()]) as ws,
+    ):
+        ws.receive_json()
+        ws.send_bytes(FRAME)
+        until(ws, lambda m: m.get("state") == "error")
+        with pytest.raises(WebSocketDisconnect) as closed:
+            until(ws, lambda _m: False)
+
+    assert closed.value.code == 1011
+    assert audits[0][1]["outcome"] == "failed" and audits[0][1]["detail"]["ending"] == "error"
 
 
 def test_the_backend_follows_the_setting(monkeypatch):
