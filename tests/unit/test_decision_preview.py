@@ -854,9 +854,11 @@ def test_the_json_leaves_out_what_has_no_value_and_keeps_the_nulls_that_mean_som
         "version",
         "saved_at",
         "issued_at",
+        "has_issued_version",
         "progress",
     }
     assert (wire["state"], wire["version"], wire["saved_at"], wire["issued_at"]) == ("none", None, None, None)
+    assert wire["has_issued_version"] is False
     assert wire["template"]["version_number"] is None
     assert wire["blocks"]["Reference"] == {
         "tag": "Reference",

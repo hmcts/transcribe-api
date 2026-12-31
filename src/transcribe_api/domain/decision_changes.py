@@ -136,11 +136,19 @@ def _edit_line(tag: str, label: str, previous: dict[str, Any], new: dict[str, An
 def summary_lines(previous_snapshot: dict[str, Any] | None, new_snapshot: dict[str, Any]) -> list[str]:
     """The plain-words lines for what changed from ``previous_snapshot`` to ``new_snapshot`` (no previous: none). See the
     module's text for each line. Never raises on a snapshot of an older shape; it gives the lines it can."""
+    return [line for _tag, line in summary_entries(previous_snapshot, new_snapshot)]
+
+
+def summary_entries(
+    previous_snapshot: dict[str, Any] | None, new_snapshot: dict[str, Any]
+) -> list[tuple[str | None, str]]:
+    """``summary_lines`` with the tag of the box each line is about (``None`` for the template's line): two boxes may share
+    a label, and so a line, and a rule about one box must not reach the other."""
     if not previous_snapshot:
         return []
-    lines: list[str] = []
+    lines: list[tuple[str | None, str]] = []
     if (line := _template_line(previous_snapshot, new_snapshot)) is not None:
-        lines.append(line)
+        lines.append((None, line))
     new_blocks, old_blocks = _blocks(new_snapshot), _blocks(previous_snapshot)
     for tag in [*new_blocks, *(t for t in old_blocks if t not in new_blocks)]:
         block = new_blocks.get(tag) or old_blocks[tag]
@@ -149,12 +157,12 @@ def summary_lines(previous_snapshot: dict[str, Any] | None, new_snapshot: dict[s
         if kind == "question":
             line = _answer_line(tag, label, previous_snapshot, new_snapshot)
             if line is not None:
-                lines.append(line)
+                lines.append((tag, line))
         if kind == "dictated":
             line = _dictation_line(tag, label, previous_snapshot, new_snapshot)
             if line is not None:
-                lines.append(line)
+                lines.append((tag, line))
         line = _edit_line(tag, label, previous_snapshot, new_snapshot)
         if line is not None:
-            lines.append(line)
+            lines.append((tag, line))
     return lines
