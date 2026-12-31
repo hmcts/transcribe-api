@@ -45,6 +45,7 @@ unless ``force``.
 from __future__ import annotations
 
 import argparse
+import copy
 import html
 import json
 import re
@@ -1030,6 +1031,115 @@ def save_workspace(
     touch_activity(session, record.id, now)
     session.commit()
     return WorkspaceSaved("saved", created=created, revision=revision, saved_at=now)
+
+
+class WorkspaceRaced(Exception):
+    """A first save of the hearing's workspace was made while ``put_answers`` was making one: nothing was written."""
+
+
+def lock_workspace(session: Session, hearing_id: UUID, jurisdiction_id: UUID) -> HearingWorkspace | None:
+    """Hold the hearing's workspace still until the caller commits, as ``save_workspace`` does: the share lock on the
+    jurisdiction's document content first, then the workspace row, read again from the database (``populate_existing``:
+    never an earlier read of it this session holds). ``None`` when the hearing has no workspace (a first save may make one
+    meanwhile: ``put_answers`` says so). Taken before any decision row, as deleting a hearing takes them, so the two never
+    wait for each other."""
+    content_loader.share_document_content(session, jurisdiction_id)
+    return session.exec(
+        select(HearingWorkspace)
+        .where(col(HearingWorkspace.hearing_id) == hearing_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    ).first()
+
+
+def workspace_exists(session: Session, hearing_id: UUID) -> bool:
+    """Whether the hearing has a workspace now, read from the database (no lock taken, nothing this session holds)."""
+    return (
+        session.execute(
+            select(col(HearingWorkspace.hearing_id)).where(col(HearingWorkspace.hearing_id) == hearing_id)
+        ).first()
+        is not None
+    )
+
+
+def put_answers(
+    session: Session,
+    record: HearingRecord,
+    user_id: UUID,
+    jurisdiction_id: UUID,
+    changes: dict[str, Any],
+    *,
+    now: datetime | None = None,
+    had_workspace: bool | None = None,
+) -> int | None:
+    """Change some of the hearing's Details answers (``form_data.template.values``) in the caller's transaction, without
+    committing: a decision restore puts a version's answers back (DIAAT-543 AC 5.1.3) and commits them with its version.
+
+    ``changes`` is tag to answer, ``None`` to clear it. Every other answer, the template it is for, the notes and the
+    dictation stay as they are. The workspace is locked and read fresh first (``lock_workspace``; the caller should have
+    locked it before reading what it compares, and this takes the same locks again). The workspace's revision goes up by
+    one, as for any save, so a tab that read before is refused and puts its own changes on top. A hearing with no
+    workspace is given one holding only these answers; if a first save makes one meanwhile, ``WorkspaceRaced`` and
+    nothing is written. ``had_workspace`` is whether the caller's earlier ``lock_workspace`` found one: a workspace made
+    (or gone) since is ``WorkspaceRaced`` too, as the caller compared answers it no longer holds. Returns the new revision;
+    ``None`` when nothing changed."""
+    moment = now or _now()
+    workspace = lock_workspace(session, record.id, jurisdiction_id)
+    if had_workspace is not None and (workspace is not None) != had_workspace:
+        raise WorkspaceRaced
+    form_data = (
+        copy.deepcopy(workspace.form_data) if workspace is not None and isinstance(workspace.form_data, dict) else {}
+    )
+    template = form_data.get("template")
+    template = dict(template) if isinstance(template, dict) else {}
+    values = template.get("values")
+    values = dict(values) if isinstance(values, dict) else {}
+    before = dict(values)
+    for tag, value in changes.items():
+        if value is None:
+            values.pop(tag, None)
+        else:
+            values[tag] = copy.deepcopy(value)
+    if values == before:
+        return None
+    if not template.get("id") and record.template_id is not None:
+        template["id"] = str(record.template_id)
+        if record.template_revision:
+            template["revision"] = record.template_revision
+    template["values"] = values
+    form_data["template"] = template
+    transcript = workspace.transcript if workspace is not None else {}
+    counts = workspace_counts(transcript, form_data)
+    written = {
+        "form_data": form_data,
+        "notes_words": counts.words,
+        "notes_sections": counts.sections,
+        "has_content": counts.has_content,
+        "updated_datetime": moment,
+        "updated_by": user_id,
+    }
+    if workspace is None:
+        first = session.execute(
+            select(col(Hearing.workspace_revision)).where(col(Hearing.id) == record.id).with_for_update(key_share=True)
+        ).scalar_one()
+        inserted = session.execute(
+            _insert_for(session)(HearingWorkspace.__table__)
+            .values(hearing_id=record.id, transcript={}, revision=first, created_datetime=moment, **written)
+            .on_conflict_do_nothing(index_elements=["hearing_id"])
+        )
+        if not inserted.rowcount:
+            raise WorkspaceRaced
+        revision = first
+    else:
+        revision = session.execute(
+            sa_update(HearingWorkspace)
+            .where(col(HearingWorkspace.hearing_id) == record.id)
+            .values(**written, revision=col(HearingWorkspace.revision) + 1)
+            .returning(col(HearingWorkspace.revision))
+        ).scalar_one()
+        session.expire(workspace)
+    touch_activity(session, record.id, moment)
+    return revision
 
 
 def delete_workspace(session: Session, hearing_id: UUID) -> bool:

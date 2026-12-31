@@ -49,8 +49,9 @@ speakers said is logged, and an issued decision refuses both (409 ``decision_iss
 
 The versions (``decision-7``): ``GET /{hearing_id}/versions`` (newest first, 50 a page, ``?before=<number>&limit=``),
 ``GET /{hearing_id}/versions/{number}`` (a version as it was, read only, ``view`` set) and ``POST
-/{hearing_id}/versions/{number}/restore`` ``{version}`` (puts back the version's edits and quotes only, never the answers or
-the notes; refused for an issued decision; a new version and a ``decision.restore`` audit row). Only the owner reads them.
+/{hearing_id}/versions/{number}/restore`` ``{version}`` (puts back the version's text and answers, DIAAT-543 AC 5.1.3: the
+answers in Details and the version's words in its boxes, never the notes; refused for an issued decision; a new version
+and a ``decision.restore`` audit row). Only the owner reads them.
 """
 
 from __future__ import annotations
@@ -642,14 +643,21 @@ def _view_version(
         return decisions.version_document(session, record, number)
 
 
+class RestoredDocument(DecisionDocument):
+    """The decision after a restore, and the Details answers the restore changed (tag to answer, ``null``: cleared), so the
+    page shows them in Details without reading the hearing again (DIAAT-543 AC 5.1.3)."""
+
+    restored_answers: dict[str, Any] = Field(default_factory=dict)
+
+
 def _restore(
     hearing_id: UUID, number: int, user: AuthenticatedUser, jurisdiction: ActiveJurisdiction, body: RestoreRequest
-) -> DecisionDocument:
+) -> RestoredDocument:
     with Session(get_engine()) as session, _answers():
         record = _own(session, hearing_id, user, jurisdiction, WRITE)
         change = decisions.restore_version(session, record, user, jurisdiction, number, body.version)
     decisions.audit_restore(user, hearing_id, change)
-    return change.document
+    return RestoredDocument(**change.document.model_dump(), restored_answers=change.answers)
 
 
 @router.get(
@@ -695,7 +703,7 @@ def view_decision_version(
 
 @router.post(
     "/{hearing_id}/versions/{number}/restore",
-    response_model=DecisionDocument,
+    response_model=RestoredDocument,
     openapi_extra=body_openapi(RestoreRequest),
     responses={
         404: {
@@ -712,11 +720,12 @@ def restore_decision_version(
     jurisdiction: ActiveJurisdiction = Depends(get_active_jurisdiction),
     _on: None = Depends(require_decision_store),
     body: RestoreRequest = Depends(_restore_body),
-) -> DecisionDocument:
-    """Put version ``number``'s edits and quotes back as a new version (``decisions.restore_version``): never the answers in
-    Details or the notes, and the hearing's current template is kept. ``version`` is the one the caller read. Refused for an
-    issued decision (409 ``decision_issued``: make a new version first). Answers the document; writes one
-    ``decision.restore`` audit row (the two version numbers, nothing else)."""
+) -> RestoredDocument:
+    """Put version ``number``'s text and answers back as a new version (``decisions.restore_version``, DIAAT-543 AC 5.1.3):
+    the answers in Details as they were, and the version's words in its boxes; the notes are not changed, and the
+    hearing's current template is kept. ``version`` is the one the caller read. Refused for an issued decision (409
+    ``decision_issued``: make a new version first). Answers the document and the answers it changed
+    (``restored_answers``); writes one ``decision.restore`` audit row (the two version numbers, nothing else)."""
     response.headers["Cache-Control"] = NO_STORE
     return _restore(hearing_id, number, user, jurisdiction, body)
 

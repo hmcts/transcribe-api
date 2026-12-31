@@ -61,7 +61,13 @@ from transcribe_api.documents.decision_model import (
     Quote,
 )
 from transcribe_api.documents.template_layout import LayoutTooLarge, layout_of
-from transcribe_api.documents.uploaded_templates import TemplateField, TemplateFileError, dictation_sections, modernise
+from transcribe_api.documents.uploaded_templates import (
+    TemplateField,
+    TemplateFileError,
+    check_values_detailed,
+    dictation_sections,
+    modernise,
+)
 from transcribe_api.domain import (
     decision_changes,
     decision_inputs,
@@ -128,9 +134,9 @@ BATCH_WINDOW = timedelta(seconds=60)
 VERSIONS_PAGE_SIZE = 50
 MAX_VERSION_NUMBER = 2_147_483_647  # the column is a 32-bit integer: a larger number is no version
 LINE_RESTORED = "Restored version {number}"
-LINE_RESTORE_SCOPE = "Edits and quotes were put back. Answers in Details and notes were not changed."
 LINE_NOT_IN_TEMPLATE = "Not restored: “{label}” is not in this template"
 LINE_NOT_EDITABLE = "Not restored: “{label}” cannot be edited in this template"
+LINE_NOT_AN_ANSWER = "Not restored: the answer to “{label}” is no longer one it takes"
 LINE_QUOTES_REMOVED = "Removed all quotes"
 LINE_QUOTED = "Quoted {speaker} at {time} under “{label}”"
 LINE_QUOTE_REMOVED = "Removed the quote at {time}"
@@ -1141,6 +1147,46 @@ def _edited_paragraphs(current: list[Paragraph], texts: list[str]) -> list[Parag
     return made
 
 
+def _edit_for(
+    built: Built, tag: str, clean: list[str], earlier: Any, moment: datetime, *, inline: bool = True
+) -> dict[str, Any] | None:
+    """The stored edit that makes box ``tag`` of ``built`` print ``clean`` (the words a judge saves, or a restore puts
+    back). ``None`` when they are the words the box's sources give: the box follows its sources again, as after a reset,
+    rather than staying "edited" with nothing different to see. The edit keeps ``base_hash`` (the words the sources gave
+    when the box was first edited, DA-11) from ``earlier``, the box's edit before, if it had one.
+
+    ``inline=False`` (a restore): ``clean`` is the box's own words only, and the quotes under the box stay quotes,
+    printed under it as before; they are never taken into the edit."""
+    current = _current_paragraphs(built.document.blocks[tag])
+    own = current[: len(current) - len(built.extras.get(tag, []))]  # what the box prints without the quotes under it
+    derived_texts = [p.text for p in built.derived[tag]] if tag in built.derived else [p.text for p in own]
+    quoted = built.quoted.get(tag, [])
+    quote_texts = [decision_preview.quote_text(q) for q in built.document.quotes if q.id in quoted]
+    if not inline:
+        if tag in built.derived and clean == derived_texts:
+            return None
+        base = earlier.get("base_hash") if isinstance(earlier, dict) and earlier.get("base_hash") else None
+        return {
+            "paragraphs": [p.model_dump(mode="json") for p in _edited_paragraphs(own, clean)],
+            "edited_at": _iso(moment),
+            "base_hash": base or derived_hash(derived_texts),
+        }
+    if tag in built.derived and clean == [*derived_texts, *quote_texts]:
+        return None
+    made = _edited_paragraphs(current, clean)
+    base = earlier.get("base_hash") if isinstance(earlier, dict) and earlier.get("base_hash") else None
+    edit: dict[str, Any] = {
+        "paragraphs": [p.model_dump(mode="json") for p in made],
+        "edited_at": _iso(moment),
+        "base_hash": base or derived_hash(derived_texts),
+    }
+    if quoted:
+        # The judge saw every quote of this box in the text they saved, so what is left of them is theirs now: the
+        # quotes are not printed under the box again (DA-15, BD-decision-8-3).
+        edit["quotes_inline"] = list(quoted)
+    return edit
+
+
 def _batchable(
     session: Session, row: HearingDecision, user: AuthenticatedUser, now: datetime
 ) -> HearingDecisionVersion | None:
@@ -1355,28 +1401,12 @@ def save_edit(
     if row is not None:  # a write is certain now: a template that has moved is shown first
         _refuse_if_pin_moved(session, record, user, jurisdiction, row, moment)
     stored = dict(row.edits or {}) if row is not None else {}
-    earlier = stored.get(tag)
-    own = current[: len(current) - len(built.extras.get(tag, []))]  # what the box prints without the quotes under it
-    derived_texts = [p.text for p in built.derived[tag]] if tag in built.derived else [p.text for p in own]
-    quoted = built.quoted.get(tag, [])
-    quote_texts = [decision_preview.quote_text(q) for q in built.document.quotes if q.id in quoted]
-    returned_to_source = tag in built.derived and clean == [*derived_texts, *quote_texts]
-    if returned_to_source:
-        # The words are the ones the sources give: the box follows its sources again, as after a reset, rather than
-        # staying "edited" with nothing different to see.
-        stored.pop(tag)
+    edit = _edit_for(built, tag, clean, stored.get(tag), moment)
+    returned_to_source = edit is None
+    if edit is None:
+        stored.pop(tag, None)
     else:
-        made = _edited_paragraphs(current, clean)
-        base = earlier.get("base_hash") if isinstance(earlier, dict) and earlier.get("base_hash") else None
-        stored[tag] = {
-            "paragraphs": [p.model_dump(mode="json") for p in made],
-            "edited_at": _iso(moment),
-            "base_hash": base or derived_hash(derived_texts),
-        }
-        if quoted:
-            # The judge saw every quote of this box in the text they saved, so what is left of them is theirs now: the
-            # quotes are not printed under the box again (DA-15, BD-decision-8-3).
-            stored[tag]["quotes_inline"] = list(quoted)
+        stored[tag] = edit
     after = _build(session, record, user, jurisdiction, row, edits=stored)
     snapshot = _snapshot(after, stored, (row.quotes if row is not None else None) or [])
     gap_count = len(after.document.gaps)
@@ -1979,6 +2009,18 @@ class RestoreChange:
 
     document: DecisionDocument
     audit_detail: dict[str, Any]
+    # The Details answers the restore changed, tag to answer (``None``: cleared), for the page to show (never audited).
+    answers: dict[str, Any] = field(default_factory=dict)
+
+
+def _without_trailing(words: list[str], quoted: list[str]) -> list[str]:
+    """``words`` without the quote paragraphs printed at their end: each of ``quoted`` (in the order printed) that the last
+    paragraphs are, matched from the end, one paragraph each. A paragraph of the box's own with a quote's words stays."""
+    end = len(words)
+    for text in reversed(quoted):
+        if end > 0 and words[end - 1] == text:
+            end -= 1
+    return words[:end]
 
 
 def _edit_words(edit: Any) -> list[str] | None:
@@ -1986,19 +2028,6 @@ def _edit_words(edit: Any) -> list[str] | None:
     if not isinstance(paragraphs, list):
         return None
     return [p.get("text", "") for p in paragraphs if isinstance(p, dict)]
-
-
-def _restored_edit_lines(before: dict[str, Any], after: dict[str, Any], labels: dict[str, str]) -> list[str]:
-    """The lines for the boxes whose edit a restore changed: ``Edited “<label>”`` (its edit is new or other words) and
-    ``Reset “<label>”`` (its edit went), in the order of ``labels`` (the template's boxes)."""
-    lines: list[str] = []
-    for tag, label in labels.items():
-        was, now = _edit_words(before.get(tag)), _edit_words(after.get(tag))
-        if now is not None and now != was:
-            lines.append(decision_changes.edited_line(label))
-        elif now is None and was is not None:
-            lines.append(decision_changes.reset_line(label))
-    return lines
 
 
 def _quote_line(before: list[Any], after: list[Any]) -> list[str]:
@@ -2024,23 +2053,33 @@ def restore_version(
     *,
     now: datetime | None = None,
 ) -> RestoreChange:
-    """Put a version's edits and quotes back (``POST /{h}/versions/{n}/restore``, DIAAT-543, DA-12).
+    """Put a version's text and answers back (``POST /{h}/versions/{n}/restore``, DIAAT-543 AC 5.1.3, DA-12): "This makes
+    a new version with version {n}'s text and answers."
 
-    **Only what the decision itself owns is put back: the edits and the quotes.** The answers in Details and the notes are
-    never written (the answers are recomputed from the hearing, so they stay what they are now), and the hearing's
-    current template pin is kept: the restore never moves the decision back to the template the old version was made
-    under. An edit whose box is not in the current template, or is no longer one a judge can edit, is dropped and the
-    version's lines say which (``Not restored: “<label>” ...``). The edits and quotes now stored are replaced by the
-    snapshot's, so a box edited since but not in the old version follows its sources again.
+    * **Answers.** Each question box the version had is answered in Details as it was then (an answer it did not have is
+      cleared), in the same transaction (``hearings.put_answers``): the hearing's workspace changes as a save of Details
+      would, so a tab that read it before is refused and puts its own changes on top. A question the template has asked
+      since the version was made is left as it is. ``RestoreChange.answers`` is what changed, for the page to show.
+    * **Text.** The version's edits and quotes are put back, then every box the version had that still prints other words
+      than it did is given the version's words as the judge's edit (as if typed: ``_edit_for``), so the decision reads as
+      the version did. The notes and the dictation are not written: a dictated box shows the version's words as an edit.
+      A box the version had as a gap (nothing to print) is left as it is now.
+    * The hearing's current template pin is kept: a restore never moves the decision back to the template the old version
+      was made under. A box not in the current template, or no longer one a judge can edit, is not restored, and the
+      version's lines say which (``Not restored: “<label>” ...``).
 
     ``version`` is the current ``revision`` the caller read (the concurrency token): a stale or missing one is 409
     ``decision_changed`` with the current document, and nothing is written. An issued decision is refused (409
     ``decision_issued``: make a new version first); an unknown version is 404 ``version_not_found``; no stored decision is
     404 ``no_decision``. The restore is always a new version of kind ``restored``, never joined to another, with the lines
-    ``Restored version <n>``, what changed, what was not restored and what was left alone. A ready decision whose content
-    now differs goes back to draft. If the hearing's template has moved since the decision was last written, the pin moves
-    first and the answer is 409 ``decision_changed`` with the document under the new template (BD-decision-5-11)."""
+    ``Restored version <n>``, what changed and what was not restored. A ready decision whose content now differs goes back
+    to draft. If the hearing's template has moved since the decision was last written, the pin moves first and the answer
+    is 409 ``decision_changed`` with the document under the new template (BD-decision-5-11)."""
     moment = now or _now()
+    # The workspace is held still before it is read, and before the decision row, the order deleting a hearing takes them
+    # in: the answers compared below are the ones the restore writes over, and a Details save waits until the restore has
+    # committed (then it is refused and puts its own changes on top).
+    had_workspace = hearings.lock_workspace(session, record.id, jurisdiction.id) is not None
     row = decision_row(session, record.id, lock=True)
     if row is None:
         raise Refused(404, NO_DECISION, "This hearing has no stored decision yet.")
@@ -2054,11 +2093,50 @@ def restore_version(
 
     current = _build_or_follow_pin(session, record, user, jurisdiction, row, moment)
     _refuse_if_pin_moved(session, record, user, jurisdiction, row, moment)  # a write is certain now
+    base_version = _version_row(session, row.id, row.version)
+    assert base_version is not None
 
     snapshot_before = target.snapshot or {}
-    old_blocks = (snapshot_before.get("document") or {}).get("blocks") or {}
-    kept: dict[str, Any] = {}
+    # Read as stored, not validated: a version written by an earlier release keeps whatever its document had then.
+    old_blocks: dict[str, dict[str, Any]] = {
+        tag: block
+        for tag, block in ((snapshot_before.get("document") or {}).get("blocks") or {}).items()
+        if isinstance(block, dict)
+    }
+
+    # The answers: every question box the version had, as it was then.
+    old_answers = snapshot_before.get("answers") or {}
+    questions = {tag for tag, block in current.document.blocks.items() if block.kind == "question"}
+    answers = {
+        tag: copy.deepcopy(old_answers.get(tag))
+        for tag in sorted(questions)
+        if (old_blocks.get(tag) or {}).get("kind") == "question"
+        and old_answers.get(tag) != current.inputs.values.get(tag)
+    }
     left_out: list[str] = []
+    # A question the version had that this template no longer asks: its answer is not put back.
+    for tag, old in old_blocks.items():
+        if old.get("kind") == "question" and tag not in current.document.blocks:
+            left_out.append(LINE_NOT_IN_TEMPLATE.format(label=old.get("label") or tag))
+    # An answer the question no longer takes (a list item deleted since, an option removed) is not put back.
+    _kept, _missing, problems = check_values_detailed(
+        current.fields, {tag: value for tag, value in answers.items() if value is not None}, current.lists
+    )
+    for problem in problems:
+        if problem.kind == "invalid" and problem.tag in answers:
+            answers.pop(problem.tag)
+            left_out.append(LINE_NOT_AN_ANSWER.format(label=current.document.blocks[problem.tag].label))
+    workspace_revision: int | None = None
+    if answers:
+        try:
+            workspace_revision = hearings.put_answers(
+                session, record, user.id, jurisdiction.id, answers, now=moment, had_workspace=had_workspace
+            )
+        except hearings.WorkspaceRaced:
+            session.rollback()
+            raise _changed(session, record, user, jurisdiction) from None
+
+    kept: dict[str, Any] = {}
     for tag, edit in (snapshot_before.get("edits") or {}).items():
         block = current.document.blocks.get(tag)
         if block is None:
@@ -2068,20 +2146,83 @@ def restore_version(
         elif _edit_words(edit) is not None:
             kept[tag] = copy.deepcopy(edit)
     quotes = copy.deepcopy(snapshot_before.get("quotes") or [])
+    snapshot_edits = set(kept)
+
+    # The text: every box the version had that prints other words now is given the version's words.
+    made = _build(session, record, user, jurisdiction, row, edits=kept, quotes=quotes)
+    for tag, old in old_blocks.items():
+        block = made.document.blocks.get(tag)
+        paragraphs = old.get("paragraphs")
+        if block is None or not block.editable:
+            # A box the judge could edit then that this template no longer has, or no longer lets them edit.
+            if old.get("editable") is True:
+                line = (
+                    LINE_NOT_IN_TEMPLATE.format(label=old.get("label") or tag)
+                    if block is None
+                    else LINE_NOT_EDITABLE.format(label=block.label)
+                )
+                if line not in left_out:
+                    left_out.append(line)
+            continue
+        if old.get("state") is None or not isinstance(paragraphs, list):
+            continue
+        if old.get("state") in ("gap", "empty_dictated"):
+            # The version printed nothing of its own here (a placeholder, and any quotes under it, which come back as
+            # quotes). The box's own words go back to none: an edit with no words, which leaves the box empty and its
+            # gap in place (the decision stays incomplete, as it was), never the quotes taken as words.
+            current = _current_paragraphs(block)
+            own = current[: len(current) - len(made.extras.get(tag, []))]
+            if block.state in ("gap", "empty_dictated") or not any(p.text.strip() for p in own):
+                continue
+            kept[tag] = {
+                "paragraphs": [],
+                "edited_at": _iso(moment),
+                # As a save makes it (``_edit_for``): the words the box's sources give, or its own words now.
+                "base_hash": derived_hash(
+                    [p.text for p in made.derived[tag]] if tag in made.derived else [p.text for p in own]
+                ),
+            }
+            continue
+        words = [p.get("text", "") if isinstance(p, dict) else "" for p in paragraphs]
+        if words == [p.text for p in _current_paragraphs(block)]:
+            continue
+        if tag in snapshot_edits:
+            # The version's own edit of this box is back already (with any quotes reworded in it): it prints what the
+            # version printed; a quote moved under it since prints under it, as a quote.
+            continue
+        # The quotes the box prints under it stay quotes (a quote moved here from a box the template lost, too): the
+        # version printed its quotes after its own words, so only those last paragraphs are taken off.
+        under = [decision_preview.quote_text(q) for q in made.document.quotes if q.id in made.quoted.get(tag, [])]
+        own_words = _without_trailing(words, under)
+        edit = _edit_for(made, tag, own_words, kept.get(tag) or (row.edits or {}).get(tag), moment, inline=False)
+        if edit is None:
+            kept.pop(tag, None)
+        else:
+            kept[tag] = edit
 
     after = _build(session, record, user, jurisdiction, row, edits=kept, quotes=quotes)
     snapshot = _snapshot(after, kept, quotes)
-    labels = {tag: block.label for tag, block in after.document.blocks.items()}
+    if not answers and not had_workspace and hearings.workspace_exists(session, record.id):
+        # A first Details save was made while the restore read a hearing with none (checked after the last read, so
+        # any it saw is caught): the version would record its answers as the restored ones. Nothing is written; the
+        # judge reads the decision as it now is.
+        session.rollback()
+        raise _changed(session, record, user, jurisdiction)
     lines = [
         LINE_RESTORED.format(number=number),
-        *_restored_edit_lines(row.edits or {}, kept, labels),
+        *decision_changes.summary_lines(base_version.snapshot, snapshot),
         *_quote_line(row.quotes or [], quotes),
         *sorted(left_out),
-        LINE_RESTORE_SCOPE,
     ]
     values: dict[str, Any] = {"edits": kept, "quotes": quotes, "gap_count": len(after.document.gaps)}
     if row.status == READY and after.hash != row.ready_hash:
         values.update(status=DRAFT, ready_hash=None)
+    elif row.status == READY:
+        # Still ready: the restore checked the whole decision against Details as they now are (held still since it
+        # began), so the list compares against this revision (DIAAT-542), the one it saved if it saved one.
+        values["ready_workspace_revision"] = (
+            workspace_revision if workspace_revision is not None else _workspace_revision(session, record.id)
+        )
     _write_version(
         session,
         record,
@@ -2096,7 +2237,11 @@ def restore_version(
         now=moment,
     )
     session.refresh(row)
-    return RestoreChange(_with_state(session, after, row), {"from_version": number, "to_version": row.version})
+    return RestoreChange(
+        _with_state(session, after, row),
+        {"from_version": number, "to_version": row.version},
+        answers=answers,
+    )
 
 
 def audit_restore(user: AuthenticatedUser, hearing_id: UUID, change: RestoreChange) -> None:
