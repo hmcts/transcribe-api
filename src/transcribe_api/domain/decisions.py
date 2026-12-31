@@ -1147,16 +1147,30 @@ def _edited_paragraphs(current: list[Paragraph], texts: list[str]) -> list[Parag
     return made
 
 
-def _edit_for(built: Built, tag: str, clean: list[str], earlier: Any, moment: datetime) -> dict[str, Any] | None:
+def _edit_for(
+    built: Built, tag: str, clean: list[str], earlier: Any, moment: datetime, *, inline: bool = True
+) -> dict[str, Any] | None:
     """The stored edit that makes box ``tag`` of ``built`` print ``clean`` (the words a judge saves, or a restore puts
     back). ``None`` when they are the words the box's sources give: the box follows its sources again, as after a reset,
     rather than staying "edited" with nothing different to see. The edit keeps ``base_hash`` (the words the sources gave
-    when the box was first edited, DA-11) from ``earlier``, the box's edit before, if it had one."""
+    when the box was first edited, DA-11) from ``earlier``, the box's edit before, if it had one.
+
+    ``inline=False`` (a restore): ``clean`` is the box's own words only, and the quotes under the box stay quotes,
+    printed under it as before; they are never taken into the edit."""
     current = _current_paragraphs(built.document.blocks[tag])
     own = current[: len(current) - len(built.extras.get(tag, []))]  # what the box prints without the quotes under it
     derived_texts = [p.text for p in built.derived[tag]] if tag in built.derived else [p.text for p in own]
     quoted = built.quoted.get(tag, [])
     quote_texts = [decision_preview.quote_text(q) for q in built.document.quotes if q.id in quoted]
+    if not inline:
+        if tag in built.derived and clean == derived_texts:
+            return None
+        base = earlier.get("base_hash") if isinstance(earlier, dict) and earlier.get("base_hash") else None
+        return {
+            "paragraphs": [p.model_dump(mode="json") for p in _edited_paragraphs(own, clean)],
+            "edited_at": _iso(moment),
+            "base_hash": base or derived_hash(derived_texts),
+        }
     if tag in built.derived and clean == [*derived_texts, *quote_texts]:
         return None
     made = _edited_paragraphs(current, clean)
@@ -2161,7 +2175,11 @@ def restore_version(
         words = [p.get("text", "") if isinstance(p, dict) else "" for p in paragraphs]
         if words == [p.text for p in _current_paragraphs(block)]:
             continue
-        edit = _edit_for(made, tag, words, kept.get(tag) or (row.edits or {}).get(tag), moment)
+        # The quotes the box prints under it now stay quotes (a quote moved here from a box the template lost, too):
+        # the version's words without them are the box's own.
+        under = {decision_preview.quote_text(q) for q in made.document.quotes if q.id in made.quoted.get(tag, [])}
+        own_words = [w for w in words if w not in under]
+        edit = _edit_for(made, tag, own_words, kept.get(tag) or (row.edits or {}).get(tag), moment, inline=False)
         if edit is None:
             kept.pop(tag, None)
         else:

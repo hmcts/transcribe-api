@@ -688,6 +688,36 @@ def test_a_box_the_version_had_empty_under_a_quote_stays_a_gap_with_its_quote(
     assert document["blocks"][tag]["source_changed"] is False
 
 
+def test_a_quote_under_a_box_stays_a_quote_when_the_box_gets_the_versions_words(
+    judge, template, jurisdiction_db, complete_hearing, clock
+):
+    """Copilot review: the version's words for a box that now has a quote under it (one moved there from a box the
+    template lost, say) don't hold that quote: the quote is still printed under the box, not lost in the edit."""
+    tag = dictated_tag(template)
+    set_quotes(jurisdiction_db, complete_hearing, [quote(1, tag=tag)])
+    two = edit(judge, complete_hearing, tag, ["Words of version two."], 1)
+    assert two.status_code == 200, two.text
+
+    def without_the_quote(snapshot):
+        snapshot["document"]["blocks"][tag]["paragraphs"] = [{"text": "Words of version two."}]
+        snapshot["edits"].pop(tag, None)
+
+    edit_snapshot(jurisdiction_db, 2, without_the_quote)
+    clock.advance(120)
+    three = edit(judge, complete_hearing, tag, ["Words since."], two.json()["version"])
+    assert three.status_code == 200, three.text
+    clock.advance(120)
+
+    response = restore(judge, complete_hearing, 2, three.json()["version"])
+
+    assert response.status_code == 200, response.text
+    printed = texts(response.json(), tag)
+    assert printed[0] == "Words of version two."
+    assert any("Quoted words 1" in text for text in printed)
+    assert [q["id"] for q in response.json()["quotes"]] == ["q1"]
+    assert "quotes_inline" not in stored_row(jurisdiction_db, complete_hearing).edits[tag]
+
+
 def test_a_box_the_version_could_edit_that_the_template_no_longer_has_is_named(judge, jurisdiction_db, history):
     """Copilot review: a box with no edit of its own is not dropped without a line either."""
     hearing_id, _ = history
