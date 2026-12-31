@@ -2525,6 +2525,15 @@ def restore_version(
         # those last paragraphs are taken off. Which ones is the version's placement, not today's (a template change
         # may have moved a quote since): its own box's, and any whose box the version's template did not have.
         own_words = _without_trailing(words, _quotes_printed_under(snapshot_before, old_blocks, tag, fallback))
+        if fallback is None and tag not in kept:
+            # The version's fallback box is not known. A box that printed its sources' words and then quotes that would
+            # have printed under it as the fallback held those quotes, not words of the judge's (what is left is the
+            # words the box prints now from its sources, so nothing of the judge's is taken off): it is not made an
+            # edit, and goes on following dictation.
+            printed_now = _current_paragraphs(block)
+            sources = [p.text for p in printed_now[: len(printed_now) - len(made.extras.get(tag, []))]]
+            if _without_trailing(words, _quotes_printed_under(snapshot_before, old_blocks, tag, tag)) == sources:
+                continue
         edit = _edit_for(made, tag, own_words, kept.get(tag) or (row.edits or {}).get(tag), moment, inline=False)
         if edit is None:
             kept.pop(tag, None)
