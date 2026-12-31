@@ -2059,8 +2059,10 @@ def create_version(
     if row is None:
         session.rollback()
         document, made = start_decision(session, record, user, jurisdiction)
-        stored = decision_row(session, record.id)
-        return CreatedVersion(document, stored.version if stored is not None else 1, made)
+        if made:
+            return CreatedVersion(document, 1, True)  # started now: its version 1 is the one kept
+        # Another request started it meanwhile (a first save, say, into a working version): kept as any other.
+        return create_version(session, record, user, jurisdiction)
     if row.status == ISSUED:
         number = row.version
         document = _issued_document(session, row)
@@ -2247,9 +2249,13 @@ def _without_trailing(words: list[str], quoted: list[str]) -> list[str]:
     return words[:end]
 
 
-def _quotes_printed_under(snapshot: dict[str, Any], blocks: dict[str, Any], tag: str) -> list[str]:
-    """The quote paragraphs a version printed under box ``tag``, in order: the quotes for that box, and those whose own
-    box the version's template did not have as a dictated box (they printed under the box a new quote went to)."""
+def _quotes_printed_under(
+    snapshot: dict[str, Any], blocks: dict[str, Any], tag: str, fallback: str | None
+) -> list[str]:
+    """The quote paragraphs a version printed under box ``tag``, in order (``decision_preview._placed`` as the version
+    had it): the quotes for that box, and, under ``fallback`` only (the box a new quote went to in the version's
+    template), those whose own box that template did not have as a dictated box. With no ``fallback`` known (the
+    version's template cannot be read), those are taken off nowhere: a paragraph of the judge's own is never lost."""
     dictated = {t for t, b in blocks.items() if isinstance(b, dict) and b.get("kind") == "dictated"}
     texts: list[str] = []
     for raw in snapshot.get("quotes") or []:
@@ -2257,9 +2263,24 @@ def _quotes_printed_under(snapshot: dict[str, Any], blocks: dict[str, Any], tag:
             quote = Quote.model_validate(raw)
         except ValueError:
             continue
-        if quote.section_tag == tag or quote.section_tag not in dictated:
+        own_box = quote.section_tag in dictated
+        if (own_box and quote.section_tag == tag) or (not own_box and fallback is not None and tag == fallback):
             texts.append(decision_preview.quote_text(quote))
     return texts
+
+
+def _fallback_box_of(
+    session: Session, jurisdiction: ActiveJurisdiction, user: AuthenticatedUser, snapshot: dict[str, Any]
+) -> str | None:
+    """The box a new quote went to under the version's template (``decision_preview.quote_target``), or None when that
+    template cannot be read."""
+    pin = snapshot.get("template") or {}
+    try:
+        template = _template_of(session, jurisdiction, user, UUID(str(pin.get("id"))), pin.get("revision"))
+    except (Refused, ValueError, TypeError):
+        return None
+    target = decision_preview.quote_target(template.fields)
+    return target.tag if target is not None else None
 
 
 def _edit_words(edit: Any) -> list[str] | None:
@@ -2389,6 +2410,7 @@ def restore_version(
 
     # The text: every box the version had that prints other words now is given the version's words.
     made = _build(session, record, user, jurisdiction, row, edits=kept, quotes=quotes)
+    fallback = _fallback_box_of(session, jurisdiction, user, snapshot_before) if quotes else None
     for tag, old in old_blocks.items():
         block = made.document.blocks.get(tag)
         paragraphs = old.get("paragraphs")
@@ -2432,7 +2454,7 @@ def restore_version(
         # The quotes the version printed under this box stay quotes: they were printed after its own words, so only
         # those last paragraphs are taken off. Which ones is the version's placement, not today's (a template change
         # may have moved a quote since): its own box's, and any whose box the version's template did not have.
-        own_words = _without_trailing(words, _quotes_printed_under(snapshot_before, old_blocks, tag))
+        own_words = _without_trailing(words, _quotes_printed_under(snapshot_before, old_blocks, tag, fallback))
         edit = _edit_for(made, tag, own_words, kept.get(tag) or (row.edits or {}).get(tag), moment, inline=False)
         if edit is None:
             kept.pop(tag, None)

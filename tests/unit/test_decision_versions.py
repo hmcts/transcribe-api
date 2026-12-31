@@ -1428,13 +1428,35 @@ def test_the_quotes_a_version_printed_under_a_box_are_its_own_placement_not_toda
     snapshot = {"quotes": [q(1, "Evidence"), q(2, "Reasons"), q(3, "Gone")]}
     blocks = {"Evidence": {"kind": "dictated"}, "Reasons": {"kind": "dictated"}, "Title": {"kind": "question"}}
 
-    # Under Evidence: its own, and the one whose box the version's template did not have.
-    assert decisions._quotes_printed_under(snapshot, blocks, "Evidence") == [
+    # Under the fallback box (Evidence): its own, and the one whose box the version's template did not have.
+    assert decisions._quotes_printed_under(snapshot, blocks, "Evidence", "Evidence") == [
         "Witness said: “Words 1.”",
         "Witness said: “Words 3.”",
     ]
-    # Under Reasons: only its own, wherever the template would place it now.
-    assert decisions._quotes_printed_under(snapshot, blocks, "Reasons")[0] == "Witness said: “Words 2.”"
+    # Under Reasons: only its own; the orphan printed under the fallback box, not here.
+    assert decisions._quotes_printed_under(snapshot, blocks, "Reasons", "Evidence") == ["Witness said: “Words 2.”"]
+    # The version's template cannot be read: the orphan is taken off nowhere.
+    assert decisions._quotes_printed_under(snapshot, blocks, "Evidence", None) == ["Witness said: “Words 1.”"]
+
+
+def test_create_version_keeps_the_working_version_when_another_request_starts_the_decision_first(
+    judge, template, jurisdiction_db, et, monkeypatch
+):
+    hearing_id = store.make_hearing(jurisdiction_db, et, template)
+    tag = dictated_tag(template)
+    original = decisions.start_decision
+
+    def a_first_save_lands_first(*args, **kwargs):
+        # The judge's first save starts the decision (version 1, and the save as working version 2) just before.
+        assert edit(judge, hearing_id, tag, ["Mine."], None).status_code == 200
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(decisions, "start_decision", a_first_save_lands_first)
+    made = create(judge, hearing_id)
+
+    assert made.status_code == 200, made.text
+    assert (made.json()["version_number"], made.json()["created"]) == (2, True)
+    assert [(v.number, v.kind) for v in versions(jurisdiction_db)] == [(1, "started"), (2, "saved")]
 
 
 def test_create_version_keeps_nothing_when_the_document_cannot_be_built(
