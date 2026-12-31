@@ -65,6 +65,9 @@ def jurisdiction_db(fresh_postgres, monkeypatch):
         # of ``at_once`` always end and a test reports the error instead of hanging.
         with connection.cursor() as cursor:
             cursor.execute(f"SET lock_timeout = '{LOCK_TIMEOUT}'; SET statement_timeout = '{STATEMENT_TIMEOUT}'")
+        # Committed: a setting made in a transaction is undone by its rollback, and a session that only read rolls back
+        # before the pool hands the connection on.
+        connection.commit()
 
     engine.dispose()  # every connection from here on is opened with them
     monkeypatch.setattr(jurisdictions, "get_engine", lambda: engine)
@@ -244,9 +247,22 @@ def test_deleting_the_hearing_racing_a_decision_save_both_finish(judge, template
 
 
 def test_the_race_connections_give_up_on_a_lock_within_seconds(jurisdiction_db):
-    """Copilot review: so a blocked request ends and ``at_once`` never waits for ever on its threads."""
+    """Copilot review: so a blocked request ends and ``at_once`` never waits for ever on its threads, on every connection
+    the pool hands out, a reused one too (the settings are committed, so a rollback does not undo them)."""
     from sqlalchemy import text
 
-    with jurisdiction_db.connect() as connection:
-        assert connection.execute(text("SHOW lock_timeout")).scalar() == LOCK_TIMEOUT
-        assert connection.execute(text("SHOW statement_timeout")).scalar() == STATEMENT_TIMEOUT
+    def settings() -> tuple[str, str]:
+        with jurisdiction_db.connect() as connection:
+            found = (
+                connection.execute(text("SHOW lock_timeout")).scalar(),
+                connection.execute(text("SHOW statement_timeout")).scalar(),
+            )
+            connection.rollback()  # as a session that only read leaves it
+            return found
+
+    assert settings() == (LOCK_TIMEOUT, STATEMENT_TIMEOUT)
+    # The connection back from the pool, after that rollback (and a session's): the settings are still there.
+    with Session(jurisdiction_db) as session:
+        session.exec(select(Hearing)).all()
+        session.rollback()
+    assert settings() == (LOCK_TIMEOUT, STATEMENT_TIMEOUT)
