@@ -1532,6 +1532,57 @@ def test_create_version_read_with_the_hearings_old_template_never_moves_the_deci
     assert versions(jurisdiction_db)[-1].kind == "saved"
 
 
+def test_create_version_holds_the_hearing_only_once_a_decision_is_there(
+    judge, template, jurisdiction_db, et, monkeypatch
+):
+    """Copilot review: with no decision yet, the hearing's pin is read but not held: the decision is inserted first and the
+    hearing row taken after it, as every first decision write takes them, so a first edit made meanwhile never deadlocks
+    with this one. With a decision, it is held (after the decision row)."""
+    calls: list[bool] = []
+    real = hearings.lock_template_pin
+
+    def recording(session, record, *, lock=True):
+        calls.append(lock)
+        return real(session, record, lock=lock)
+
+    monkeypatch.setattr(hearings, "lock_template_pin", recording)
+    hearing_id = store.make_hearing(jurisdiction_db, et, template)
+
+    assert create(judge, hearing_id).json()["created"] is True  # starts the decision
+    assert edit(judge, hearing_id, dictated_tag(template), ["Mine."], 1).status_code == 200
+    assert create(judge, hearing_id).json()["created"] is True
+
+    assert calls == [False, True]
+
+
+def test_a_restore_read_with_the_hearings_old_template_follows_the_one_it_has_now(
+    judge, template, jurisdiction_db, complete_hearing, as_admin, monkeypatch
+):
+    """Copilot review: the route reads the hearing before the locks; the pin is read again, held, under them. A hearing
+    moved to another template since is followed (409, the document under it to read first), never restored under the old
+    one with its answers checked against that."""
+    tag = dictated_tag(template)
+    two = edit(judge, complete_hearing, tag, ["Mine."], 1)
+    assert two.status_code == 200, two.text
+    original, new = status_tests._hearing_on_a_new_template_version(
+        judge, template, jurisdiction_db, as_admin, complete_hearing
+    )
+    real = decisions.restore_version
+
+    def with_the_hearing_as_read_before(session, record, *args, **kwargs):
+        return real(session, dataclasses.replace(record, template_revision=original), *args, **kwargs)
+
+    monkeypatch.setattr(decisions, "restore_version", with_the_hearing_as_read_before)
+
+    response = restore(judge, complete_hearing, 1, two.json()["version"])
+
+    assert response.status_code == 409, response.text
+    detail = response.json()["detail"]
+    assert detail["code"] == "decision_changed"
+    assert detail["document"]["template"]["revision"] == new
+    assert stored_row(jurisdiction_db, complete_hearing).template_revision == new
+
+
 def test_create_version_keeps_a_version_when_only_what_was_dictated_under_an_edited_box_changed(
     judge, template, jurisdiction_db, complete_hearing
 ):

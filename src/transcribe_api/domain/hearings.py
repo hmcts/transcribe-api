@@ -1052,17 +1052,15 @@ def lock_workspace(session: Session, hearing_id: UUID, jurisdiction_id: UUID) ->
     ).first()
 
 
-def lock_template_pin(session: Session, record: HearingRecord) -> HearingRecord:
+def lock_template_pin(session: Session, record: HearingRecord, *, lock: bool = True) -> HearingRecord:
     """``record`` with the template pin the hearing has now, its row held so the pin cannot change until the caller
-    commits (``edit_hearing`` takes the same lock). Taken after the workspace and the decision row, the order every
-    decision write already takes the hearing row in (``touch_activity``). A job from before hearings has no row: the
-    record as it is."""
-    hearing = session.exec(
-        select(Hearing)
-        .where(col(Hearing.id) == record.id)
-        .with_for_update(key_share=True)
-        .execution_options(populate_existing=True)
-    ).first()
+    commits (``edit_hearing`` takes the same lock, and so does a first save of the workspace before it inserts one).
+    Taken after the workspace and the decision row, the order every decision write already takes the hearing row in
+    (``touch_activity``). ``lock=False`` reads it afresh without holding it: for a request about to insert the decision,
+    which takes the hearing row after that insert, as every first decision write does. A job from before hearings has no
+    row: the record as it is."""
+    query = select(Hearing).where(col(Hearing.id) == record.id).execution_options(populate_existing=True)
+    hearing = session.exec(query.with_for_update(key_share=True) if lock else query).first()
     if hearing is None:
         return record
     return replace(record, template_id=hearing.template_id, template_revision=hearing.template_revision)

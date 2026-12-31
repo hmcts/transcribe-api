@@ -2090,7 +2090,9 @@ def create_version(
     row = decision_row(session, record.id, lock=True)
     # The hearing's template pin as it is now, held still: the one the route read may be older, and this request has no
     # ``version`` to be refused on, so following that one could move the decision back to a template the hearing has left.
-    record = hearings.lock_template_pin(session, record)
+    # With no decision yet it is read but not held: the insert below comes first and the hearing row after it, as in every
+    # first decision write, so a first edit made meanwhile never waits on this one while this waits on its insert.
+    record = hearings.lock_template_pin(session, record, lock=row is not None)
     if row is None:
         # Started now, under the locks already held (a Details or Notes save waits for them): version 1, kept.
         built = _build(session, record, user, jurisdiction, None)
@@ -2422,6 +2424,10 @@ def restore_version(
     row = decision_row(session, record.id, lock=True)
     if row is None:
         raise Refused(404, NO_DECISION, "This hearing has no stored decision yet.")
+    # The hearing's template pin as it is now, held still until the commit (as ``create_version``): the restore checks its
+    # answers against that template, and a hearing moved since the route read it is followed (409), never missed. A first
+    # Details save takes this row before it inserts the workspace, so none lands after the check for one below either.
+    record = hearings.lock_template_pin(session, record)
     if row.status == ISSUED:
         session.rollback()
         raise Refused(409, DECISION_ISSUED_CODE, "This decision is issued. Make a new version to change it.")
