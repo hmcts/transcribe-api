@@ -1986,28 +1986,67 @@ def create_version(
     user: AuthenticatedUser,
     jurisdiction: ActiveJurisdiction,
 ) -> CreatedVersion:
-    """The judge's "Create version" (agreed 2026-12-31): the working version is kept as it is, and the next save starts a
-    new one. With nothing stored yet the decision is started, and that is version 1. With no working version (nothing has
-    changed since the newest version was kept, or the decision is issued), nothing is written and ``created`` is false.
-    The row is locked first, so a save that lands meanwhile is written either before (into the version kept) or after
-    (into a new working version)."""
+    """The judge's "Create version" (agreed 2026-12-31): the decision as it now stands is kept as a version, and the next
+    save starts a new one. Details and Notes are saved to the hearing, not to the decision, so the document is built now:
+    the working version takes what they changed and is kept; with none (the newest is kept already), a version is added
+    if the document differs from it. Nothing has changed (or the decision is issued, its version kept already): nothing
+    is written and ``created`` is false. With nothing stored yet the decision is started, and that is version 1.
+
+    The hearing's workspace is held still first, then the decision row (the order a restore and a hearing's delete take
+    them), so neither a Details save nor a decision save lands between the build and the commit. The answer is made
+    before the commit: a build that fails (the template is not available) keeps nothing. ``revision`` is not raised: what
+    the page shows does not change, so a save the page has in flight is not refused."""
+    hearings.lock_workspace(session, record.id, jurisdiction.id)
     row = decision_row(session, record.id, lock=True)
     if row is None:
         session.rollback()
         document, made = start_decision(session, record, user, jurisdiction)
         stored = decision_row(session, record.id)
         return CreatedVersion(document, stored.version if stored is not None else 1, made)
-    working = _working(session, row)
-    if working is None:
+    if row.status == ISSUED:
         number = row.version
+        document = _issued_document(session, row)
         session.rollback()
-        return CreatedVersion(read_decision(session, record, user, jurisdiction), number, False)
-    working.kind = KIND_SAVED
-    working.created_datetime = _now()
-    number = working.number
-    session.add(working)
-    session.commit()
-    return CreatedVersion(read_decision(session, record, user, jurisdiction), number, True)
+        return CreatedVersion(document, number, False)
+    built = _build(session, record, user, jurisdiction, row)
+    document = _with_state(session, built, row)
+    snapshot = _snapshot(built, row.edits or {}, row.quotes or [])
+    now = _now()
+    working = _working(session, row)
+    if working is not None:
+        if working.content_hash != built.hash:
+            working.summary = _joined_lines(session, row, working, [], snapshot)
+            working.snapshot, working.content_hash = snapshot, built.hash
+        working.kind, working.created_datetime = KIND_SAVED, now
+        number = working.number
+        session.add(working)
+    else:
+        newest = _version_row(session, row.id, row.version)
+        if newest is not None and newest.content_hash == built.hash:
+            number = row.version
+            session.rollback()
+            return CreatedVersion(document, number, False)
+        number = row.version + 1
+        session.execute(sa_update(HearingDecision).where(col(HearingDecision.id) == row.id).values(version=number))
+        session.add(
+            HearingDecisionVersion(
+                decision_id=row.id,
+                number=number,
+                created_datetime=now,
+                user_id=user.id,
+                kind=KIND_SAVED,
+                summary=decision_changes.summary_lines(newest.snapshot if newest is not None else None, snapshot),
+                locked=False,
+                snapshot=snapshot,
+                content_hash=built.hash,
+            )
+        )
+    try:
+        session.commit()
+    except IntegrityError:  # pragma: no cover - the row is locked, so no other write can take the number
+        session.rollback()
+        raise _changed(session, record, user, jurisdiction) from None
+    return CreatedVersion(document, number, True)
 
 
 @dataclass(frozen=True)

@@ -1323,6 +1323,66 @@ def test_create_version_keeps_the_working_version_and_the_next_edit_makes_the_ne
     assert (third["version_number"], third["created"]) == (3, True)
 
 
+def test_create_version_takes_a_details_change_into_the_working_version_it_keeps(
+    judge, template, jurisdiction_db, complete_hearing, clock
+):
+    # Details are saved to the hearing, not to the decision: the version kept is the document as it now is.
+    tag = dictated_tag(template)
+    assert edit(judge, complete_hearing, tag, ["Mine."], 1).status_code == 200
+    stale = _kept_columns(jurisdiction_db, 2)
+    set_workspace(jurisdiction_db, complete_hearing, values={**VALUES, "Party1": "B Jones"})
+    shown = get(judge, complete_hearing).json()
+
+    made = create(judge, complete_hearing)
+
+    assert made.status_code == 200, made.text
+    assert (made.json()["version_number"], made.json()["created"]) == (2, True)
+    kept = versions(jurisdiction_db)[-1]
+    assert (kept.number, kept.kind) == (2, "saved")
+    assert kept.content_hash != stale[3]  # the answer changed the document since that save
+    assert kept.snapshot["document"]["blocks"] == shown["blocks"]
+    assert any(line.startswith("Changed the answer to") for line in kept.summary)
+    assert any(line.startswith(("Edited", "Dictated")) for line in kept.summary)
+
+
+def test_create_version_after_a_kept_one_adds_a_version_when_details_have_changed_since(
+    judge, template, jurisdiction_db, complete_hearing, clock
+):
+    tag = dictated_tag(template)
+    assert edit(judge, complete_hearing, tag, ["Mine."], 1).status_code == 200
+    assert create(judge, complete_hearing).json()["created"] is True
+    set_workspace(jurisdiction_db, complete_hearing, values={**VALUES, "Party1": "B Jones"})
+    shown = get(judge, complete_hearing).json()
+
+    made = create(judge, complete_hearing)
+
+    assert made.status_code == 200, made.text
+    assert (made.json()["version_number"], made.json()["created"]) == (3, True)
+    assert [(v.number, v.kind) for v in versions(jurisdiction_db)] == [(1, "started"), (2, "saved"), (3, "saved")]
+    third = versions(jurisdiction_db)[-1]
+    assert third.snapshot["document"]["blocks"] == shown["blocks"]
+    assert any(line.startswith("Changed the answer to") for line in third.summary)
+    assert stored_row(jurisdiction_db, complete_hearing).version == 3
+
+
+def test_create_version_keeps_nothing_when_the_document_cannot_be_built(
+    judge, template, jurisdiction_db, complete_hearing, monkeypatch
+):
+    tag = dictated_tag(template)
+    assert edit(judge, complete_hearing, tag, ["Mine."], 1).status_code == 200
+    before = _kept_columns(jurisdiction_db, 2)
+
+    def unavailable(*_args, **_kwargs):
+        raise decisions.Refused(404, decisions.TEMPLATE_NOT_AVAILABLE, "The template is not available.")
+
+    monkeypatch.setattr(decisions, "_build", unavailable)
+    made = create(judge, complete_hearing)
+
+    assert made.status_code == 404, made.text
+    assert _kept_columns(jurisdiction_db, 2) == before  # still the working version: a later save goes into it
+    assert before[0] == "edit"
+
+
 def test_create_version_with_nothing_changed_since_the_decision_started_writes_nothing(
     judge, jurisdiction_db, complete_hearing
 ):
