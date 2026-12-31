@@ -1277,7 +1277,7 @@ def test_saves_join_the_working_version_and_its_lines_describe_them(
     assert [(v.number, v.kind) for v in versions(jurisdiction_db)] == [(1, "started"), (2, "edit")]
     labels = {t: other_box.json()["blocks"][t]["label"] for t in (tag, "Jurisdiction")}
     working = versions(jurisdiction_db)[-1]
-    assert working.summary == [f"Edited “{labels['Jurisdiction']}”", f"Edited “{labels[tag]}”"]
+    assert working.summary == [f"Edited “{labels[tag]}”", f"Edited “{labels['Jurisdiction']}”"]
     assert [p["text"] for p in working.snapshot["edits"][tag]["paragraphs"]] == ["First, then more and more."]
     assert working.created_datetime.replace(tzinfo=UTC) == clock.now  # the time of the last save written into it
     row = stored_row(jurisdiction_db, complete_hearing)
@@ -1383,6 +1383,78 @@ def test_create_version_keeps_nothing_when_the_document_cannot_be_built(
     assert before[0] == "edit"
 
 
+def test_a_working_version_after_a_kept_one_keeps_each_events_own_line_and_says_the_reset_once(
+    judge, template, jurisdiction_db, complete_hearing
+):
+    tag = dictated_tag(template)
+    edited = edit(judge, complete_hearing, tag, ["Mine."], 1)
+    label = edited.json()["blocks"][tag]["label"]
+    assert create(judge, complete_hearing).json()["created"] is True
+    reset_answer = reset(judge, complete_hearing, tag)
+    assert reset_answer.status_code == 200, reset_answer.text
+
+    later = edit(judge, complete_hearing, "Jurisdiction", ["ET (Employment Tribunals)"], reset_answer.json()["version"])
+
+    assert later.status_code == 200, later.text
+    other = later.json()["blocks"]["Jurisdiction"]["label"]
+    assert [(v.number, v.kind) for v in versions(jurisdiction_db)][-1] == (3, "reset")
+    assert versions(jurisdiction_db)[-1].summary == [f"Reset “{label}” to the filled-in text", f"Edited “{other}”"]
+
+
+def test_the_same_hash_under_another_template_is_not_the_same_content():
+    version = HearingDecisionVersion(
+        decision_id=uuid4(),
+        number=2,
+        user_id=uuid4(),
+        kind="saved",
+        summary=[],
+        snapshot={"template": {"id": "a", "revision": "1"}},
+        content_hash="h",
+    )
+
+    assert decisions._same_content(version, {"template": {"id": "a"}}, "h") is True
+    assert decisions._same_content(version, {"template": {"id": "b"}}, "h") is False  # a move between two alike
+    assert decisions._same_content(version, {"template": {"id": "a"}}, "other") is False
+    assert decisions._same_content(None, {"template": {"id": "a"}}, "h") is False
+
+
+def test_what_a_snapshot_holds_leaves_out_only_when_and_by_which_save_it_was_read():
+    one = {"document": {"blocks": {"A": 1}, "version": 1, "saved_at": "x", "state": "draft"}, "dictation": {"A": 3}}
+    two = {"document": {"blocks": {"A": 1}, "version": 2, "saved_at": "y", "state": "ready"}, "dictation": {"A": 3}}
+    moved = {**two, "dictation": {"A": 4}}
+
+    assert decisions._what_it_holds(one) == decisions._what_it_holds(two)
+    assert decisions._what_it_holds(one) != decisions._what_it_holds(moved)  # what was dictated under a box changed
+
+
+def test_create_version_keeps_nothing_when_a_first_workspace_save_lands_while_it_builds(
+    judge, template, jurisdiction_db, complete_hearing, monkeypatch
+):
+    tag = dictated_tag(template)
+    assert edit(judge, complete_hearing, tag, ["Mine."], 1).status_code == 200
+    with Session(jurisdiction_db) as session:
+        held = session.get(HearingWorkspace, complete_hearing)
+        copied = {c.name: getattr(held, c.name) for c in HearingWorkspace.__table__.columns}
+        session.delete(held)
+        session.commit()
+    before = _kept_columns(jurisdiction_db, 2)
+    original = decisions._build
+
+    def build_while_a_first_save_lands(*args, **kwargs):
+        with Session(jurisdiction_db) as other:
+            if other.get(HearingWorkspace, complete_hearing) is None:
+                other.add(HearingWorkspace(**copied))
+                other.commit()
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(decisions, "_build", build_while_a_first_save_lands)
+    made = create(judge, complete_hearing)
+
+    assert made.status_code == 409, made.text
+    assert made.json()["detail"]["code"] == "decision_changed"
+    assert _kept_columns(jurisdiction_db, 2) == before  # still the working version
+
+
 def test_create_version_with_nothing_changed_since_the_decision_started_writes_nothing(
     judge, jurisdiction_db, complete_hearing
 ):
@@ -1483,14 +1555,14 @@ def test_marking_ready_and_back_to_draft_with_a_working_version_join_its_lines(
     assert ready.status_code == 200, ready.text
     assert [(v.number, v.kind) for v in versions(jurisdiction_db)] == [(1, "started"), (2, "edit")]
     working = versions(jurisdiction_db)[-1]
-    assert working.summary == ["Marked as ready", f"Edited “{label}”"]
+    assert working.summary == [f"Edited “{label}”", "Marked as ready"]
     assert working.content_hash == stored_row(jurisdiction_db, complete_hearing).ready_hash
 
     back = status(judge, complete_hearing, "draft", ready.json()["version"])
 
     assert back.status_code == 200, back.text
     assert len(versions(jurisdiction_db)) == 2
-    assert versions(jurisdiction_db)[-1].summary == ["Marked as ready", "Back to draft", f"Edited “{label}”"]
+    assert versions(jurisdiction_db)[-1].summary == [f"Edited “{label}”", "Marked as ready", "Back to draft"]
 
 
 # --- the pure helpers ----------------------------------------------------------------------------------------------------------

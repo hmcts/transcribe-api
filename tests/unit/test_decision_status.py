@@ -939,12 +939,8 @@ def test_marking_ready_after_the_template_moved_moves_the_pin_and_is_409_with_th
     # the pin's version is the working one: the ready mark is written into it (DIAAT-543), no version of its own
     last = versions(jurisdiction_db)[-1]
     assert (len(versions(jurisdiction_db)), last.number) == (2, 2)
-    # The template change is said once, by the comparison's own line, never also as a bare "Changed template".
-    assert last.summary[0] == "Marked as ready"
-    assert [line for line in last.summary if line.startswith("Changed template")] == [
-        line for line in last.summary if line.startswith("Changed template: ")
-    ]
-    assert sum(line.startswith("Changed template") for line in last.summary) == 1
+    # The template change is said once, then the ready mark.
+    assert last.summary == ["Changed template", "Marked as ready"]
 
 
 def test_issuing_after_the_template_moved_is_also_409_and_a_ready_mark_does_not_survive_it(

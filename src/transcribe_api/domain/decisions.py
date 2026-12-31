@@ -584,7 +584,7 @@ def _snapshot(built: Built, edits: dict[str, Any], quotes: list[Any]) -> dict[st
     plain words: ``choices`` (the answer to each answered choice question, as text: the template's own options, and an
     answer of the judge's own only as "their own answer") and
     ``dictation`` (the words and a hash of what was dictated for each dictated box, so a change is seen whatever an edit
-    prints). Written once (an edit's version may be written again within the batch window, DA-12); a locked one never."""
+    prints). A working version's is written again at each save into it; a kept one's never."""
     return {
         "document": built.document.model_copy(update={"layout": []}).model_dump(mode="json"),
         "edits": copy.deepcopy(edits),
@@ -1245,32 +1245,35 @@ def _working(session: Session, row: HearingDecision) -> HearingDecisionVersion |
     return newest
 
 
-def _joined_lines(
-    session: Session,
-    row: HearingDecision,
-    working: HearingDecisionVersion,
-    lines: list[str],
-    snapshot: dict[str, Any],
-) -> list[str]:
-    """The lines of the working version once this save is written into it: what changed since the version before it (made
-    again from the two snapshots), after the event lines it already had and this save's own (a quote, a status, a restore:
-    lines no snapshot comparison makes). ``lines`` were made against the working version's snapshot."""
-    before = _version_row(session, row.id, working.number - 1)
-    base = before.snapshot if before is not None else None
-    old_content = set(decision_changes.summary_lines(base, working.snapshot))
-    new_content = set(decision_changes.summary_lines(working.snapshot, snapshot))
-    events = [str(line) for line in (working.summary or []) if str(line) not in old_content]
-    events += [line for line in lines if line not in new_content]
-    content = decision_changes.summary_lines(base, snapshot)
-    if any(line.startswith(LINE_TEMPLATE_CHANGED) for line in content):
-        # The comparison names the template change itself ("Changed template: version 2 to version 3 of …").
-        events = [line for line in events if line != LINE_TEMPLATE_CHANGED]
+def _joined_lines(working: HearingDecisionVersion, lines: list[str]) -> list[str]:
+    """The lines of the working version once a save is written into it: the ones it has, then this save's (made against
+    its snapshot, with each event's own wording: a reset, a quote, a status), each once. The working version's lines are
+    the record of what was done in it, in order."""
     joined: list[str] = []
-    for line in [*events, *content]:
+    for line in [*(str(line) for line in (working.summary or [])), *lines]:
         if line not in joined:
             joined.append(line)
-    # Nothing left to say (the box's words were put back as they were): this save's own line says what it did.
-    return joined or list(lines)
+    return joined
+
+
+# The document's own record of when and by which save it was read: not what it says.
+_READ_FIELDS = ("version", "saved_at", "issued_at", "state", "has_issued_version", "view")
+
+
+def _what_it_holds(snapshot: dict[str, Any] | None) -> dict[str, Any]:
+    """A snapshot without the document's read fields, to compare what two snapshots hold."""
+    held = dict(snapshot or {})
+    held["document"] = {k: v for k, v in (held.get("document") or {}).items() if k not in _READ_FIELDS}
+    return held
+
+
+def _same_content(version: HearingDecisionVersion | None, snapshot: dict[str, Any], content_hash_: str) -> bool:
+    """Whether ``version`` holds this content: the same hash and the same template (the hash has the template's revision,
+    not which template, so a move between two alike is still a change)."""
+    if version is None or version.content_hash != content_hash_:
+        return False
+    pinned = (version.snapshot or {}).get("template") or {}
+    return str(pinned.get("id")) == str(snapshot["template"]["id"])
 
 
 def _write_version(
@@ -1308,12 +1311,12 @@ def _write_version(
     try:
         working = None if new_version else _working(session, row)
         if working is not None:
-            working.summary = _joined_lines(session, row, working, lines, snapshot)
+            working.summary = _joined_lines(working, lines)
             working.snapshot, working.content_hash, working.created_datetime = snapshot, content_hash_, now
             session.add(working)
         else:
             newest = _version_row(session, row.id, expected)
-            if not (only_if_changed and newest is not None and newest.content_hash == content_hash_):
+            if not (only_if_changed and _same_content(newest, snapshot, content_hash_)):
                 session.execute(
                     sa_update(HearingDecision).where(col(HearingDecision.id) == row.id).values(version=expected + 1)
                 )
@@ -1996,7 +1999,7 @@ def create_version(
     them), so neither a Details save nor a decision save lands between the build and the commit. The answer is made
     before the commit: a build that fails (the template is not available) keeps nothing. ``revision`` is not raised: what
     the page shows does not change, so a save the page has in flight is not refused."""
-    hearings.lock_workspace(session, record.id, jurisdiction.id)
+    had_workspace = hearings.lock_workspace(session, record.id, jurisdiction.id) is not None
     row = decision_row(session, record.id, lock=True)
     if row is None:
         session.rollback()
@@ -2009,20 +2012,27 @@ def create_version(
         session.rollback()
         return CreatedVersion(document, number, False)
     built = _build(session, record, user, jurisdiction, row)
+    if not had_workspace and hearings.workspace_exists(session, record.id):
+        # A first Details or Notes save was made while this built from a hearing with none: there was no row to hold
+        # still. Nothing is kept; the judge asks again.
+        session.rollback()
+        raise _changed(session, record, user, jurisdiction)
     document = _with_state(session, built, row)
     snapshot = _snapshot(built, row.edits or {}, row.quotes or [])
     now = _now()
     working = _working(session, row)
     if working is not None:
-        if working.content_hash != built.hash:
-            working.summary = _joined_lines(session, row, working, [], snapshot)
+        # What Details and Notes changed since its last save (the words, an answer, what was dictated under a box) is
+        # written in before it is kept.
+        if _what_it_holds(working.snapshot) != _what_it_holds(snapshot):
+            working.summary = _joined_lines(working, decision_changes.summary_lines(working.snapshot, snapshot))
             working.snapshot, working.content_hash = snapshot, built.hash
         working.kind, working.created_datetime = KIND_SAVED, now
         number = working.number
         session.add(working)
     else:
         newest = _version_row(session, row.id, row.version)
-        if newest is not None and newest.content_hash == built.hash:
+        if _same_content(newest, snapshot, built.hash):
             number = row.version
             session.rollback()
             return CreatedVersion(document, number, False)
