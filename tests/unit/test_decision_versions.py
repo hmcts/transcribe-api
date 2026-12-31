@@ -15,6 +15,7 @@ the audit rows or the lines. The flag and production guards are the parametrised
 
 from __future__ import annotations
 
+import copy
 import dataclasses
 import json
 import logging
@@ -2067,6 +2068,41 @@ def test_marking_ready_and_back_to_draft_with_a_working_version_join_its_lines(
 
 
 # --- the pure helpers ----------------------------------------------------------------------------------------------------------
+
+
+def test_a_box_left_quiet_does_not_hide_another_box_with_the_same_label(monkeypatch):
+    """Copilot review: the "Edited" line an event left out is kept out by the box's tag, not its label: a written box and
+    a dictated box may share a label, and an edit of the other one is still said."""
+    from types import SimpleNamespace
+
+    def snapshot(**edits: str) -> dict:
+        return {
+            "document": {
+                "blocks": {
+                    "Written": {"label": "Reasons", "kind": "written"},
+                    "Dictated": {"label": "Reasons", "kind": "dictated"},
+                }
+            },
+            "edits": {tag: {"paragraphs": [{"text": words}]} for tag, words in edits.items()},
+        }
+
+    base = snapshot()
+    monkeypatch.setattr(decisions, "_version_row", lambda *_args: SimpleNamespace(snapshot=base))
+    row = SimpleNamespace(id=uuid4())
+    # The judge edits the written box: its save says so.
+    first = snapshot(Written="The judge's words.")
+    working = SimpleNamespace(number=2, snapshot=copy.deepcopy(base), summary=[])
+    lines = decisions._joined_lines(None, row, working, ["Edited “Reasons”"], first)
+    assert lines == ["Edited “Reasons”"]
+
+    # Then a quote taken out of the dictated box (the same label) changes its edit; the event's own line says what
+    # happened, and that box's "Edited" is left out. The written box's edit is still said.
+    second = snapshot(Written="The judge's words.", Dictated="Words without the quote.")
+    working = SimpleNamespace(number=2, snapshot=first, summary=lines)
+    lines = decisions._joined_lines(None, row, working, ["Removed a quote"], second)
+
+    assert lines == ["Removed a quote", "Edited “Reasons”"]
+    assert second[decisions.QUIET_EDITS] == ["Dictated"]
 
 
 def test_without_trailing_takes_off_only_the_quotes_printed_at_the_end():

@@ -1281,13 +1281,19 @@ def _working(session: Session, row: HearingDecision) -> HearingDecisionVersion |
 
 _EDITED_PREFIX, _RESET_PREFIX = "Edited “", "Reset “"
 _RESET_TO_SOURCE_SUFFIX = "” to the filled-in text"
-# A working version's snapshot key: the boxes whose "Edited" line an event left out (a quote taken out of a box's text
-# changes its edit, and the event's own line says what happened), so the comparison made again leaves it out too.
+# A working version's snapshot key: the tags of the boxes whose "Edited" line an event left out (a quote taken out of a
+# box's text changes its edit, and the event's own line says what happened), so the comparison made again leaves it out
+# too. Tags, not labels: two boxes may share a label, and another box's edit must still be said.
 QUIET_EDITS = "quiet_edits"
 
 
 def _label_of(line: str, prefix: str) -> str:
     return line[len(prefix) : -1]
+
+
+def _quieted(entries: list[tuple[str | None, str]], lines: list[str]) -> set[str]:
+    """The boxes whose "Edited" line in ``entries`` this save's ``lines`` left out."""
+    return {tag for tag, line in entries if tag and line.startswith(_EDITED_PREFIX) and line not in lines}
 
 
 def _joined_lines(
@@ -1305,13 +1311,17 @@ def _joined_lines(
     "Reset “L” to the filled-in text"."""
     before = _version_row(session, row.id, working.number - 1)
     base = before.snapshot if before is not None else None
-    step = decision_changes.summary_lines(working.snapshot, snapshot)
+    step_entries = decision_changes.summary_entries(working.snapshot, snapshot)
+    step = [line for _tag, line in step_entries]
+    content_entries = decision_changes.summary_entries(base, snapshot)
     old_content = set(decision_changes.summary_lines(base, working.snapshot))
     events = [str(line) for line in (working.summary or []) if str(line) not in old_content]
     events += [line for line in lines if line not in step]
     quiet = set((working.snapshot or {}).get(QUIET_EDITS) or [])
-    quiet |= {_label_of(line, _EDITED_PREFIX) for line in step if line.startswith(_EDITED_PREFIX) and line not in lines}
-    quiet -= {_label_of(line, _EDITED_PREFIX) for line in lines if line.startswith(_EDITED_PREFIX)}
+    quiet |= _quieted(step_entries, lines)
+    # A box this save says it edited is said again.
+    said = {line for line in lines if line.startswith(_EDITED_PREFIX)}
+    quiet -= {tag for tag, line in [*step_entries, *content_entries] if tag and line in said}
     snapshot[QUIET_EDITS] = sorted(quiet)
     reset_to_source = {
         line[len(_RESET_PREFIX) : -len(_RESET_TO_SOURCE_SUFFIX)]
@@ -1320,8 +1330,8 @@ def _joined_lines(
     }
     content = [
         line
-        for line in decision_changes.summary_lines(base, snapshot)
-        if not (line.startswith(_EDITED_PREFIX) and _label_of(line, _EDITED_PREFIX) in quiet)
+        for tag, line in content_entries
+        if not (line.startswith(_EDITED_PREFIX) and tag in quiet)
         and not (
             line.startswith(_RESET_PREFIX) and line.endswith("”") and _label_of(line, _RESET_PREFIX) in reset_to_source
         )
@@ -1408,12 +1418,9 @@ def _write_version(
             newest = _version_row(session, row.id, expected)
             if not (only_if_changed and _same_content(newest, snapshot, content_hash_)):
                 # A new working version: the "Edited" lines this save's event left out stay out of it (``_joined_lines``).
-                step = decision_changes.summary_lines(newest.snapshot if newest is not None else None, snapshot)
-                quiet = {
-                    _label_of(line, _EDITED_PREFIX)
-                    for line in step
-                    if line.startswith(_EDITED_PREFIX) and line not in lines
-                }
+                quiet = _quieted(
+                    decision_changes.summary_entries(newest.snapshot if newest is not None else None, snapshot), lines
+                )
                 if quiet:
                     snapshot = {**snapshot, QUIET_EDITS: sorted(quiet)}
                 session.execute(
