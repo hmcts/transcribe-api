@@ -347,8 +347,8 @@ def decision_summaries(session: Session, hearing_ids: Iterable[UUID]) -> dict[UU
                 HearingDecision.gap_count,
                 HearingDecision.updated_datetime,
                 HearingDecision.ready_workspace_revision,
-                HearingDecision.ready_hash,
-                HearingDecision.ready_workspace_hash,
+                HearingDecision.revision,
+                HearingDecision.ready_workspace_mark,
                 HearingWorkspace.updated_datetime,
                 HearingWorkspace.revision,
                 sa_exists()
@@ -367,9 +367,10 @@ def decision_summaries(session: Session, hearing_ids: Iterable[UUID]) -> dict[UU
                     status,
                     _aware(updated),
                     _aware(worked),
-                    # The revision is trusted only for the mark it was recorded for (0037): a mark made by a pod that
-                    # does not write it leaves another ready_hash, and is read by the times.
-                    checked if checked_for is not None and checked_for == ready_hash else None,
+                    # The workspace revision is trusted only while the decision is at the write that recorded it (0037):
+                    # any later write, a mark by a pod that does not record it among them, moves the revision on, and
+                    # the mark is read by the times.
+                    checked if mark is not None and mark == decision_revision else None,
                     workspace_revision,
                 ),
                 missing=gap_count,
@@ -382,8 +383,8 @@ def decision_summaries(session: Session, hearing_ids: Iterable[UUID]) -> dict[UU
                 gap_count,
                 updated,
                 checked,
-                ready_hash,
-                checked_for,
+                decision_revision,
+                mark,
                 worked,
                 workspace_revision,
                 issued_version,
@@ -987,13 +988,13 @@ def set_status(
                     # Already ready. A workspace save that changed nothing may have come after the ready mark, and the
                     # list reads that as drafting (``_listed_state``): marking ready again records the revision checked
                     # now, so the list says ready again. Nothing else changes: no version, and the concurrency token stays.
-                    # Either part out of date (an older pod's ready mark changed the hash, not the revision): both
-                    # are recorded again, so the list compares revisions for this mark.
-                    if checked != row.ready_workspace_revision or row.ready_workspace_hash != row.ready_hash:
+                    # Either part out of date (a write since, an older pod's mark among them, moved the decision on): both
+                    # are recorded again, for the decision as it is now (this records no write of its own).
+                    if checked != row.ready_workspace_revision or row.ready_workspace_mark != row.revision:
                         session.execute(
                             sa_update(HearingDecision)
                             .where(col(HearingDecision.id) == row.id)
-                            .values(ready_workspace_revision=checked, ready_workspace_hash=row.ready_hash)
+                            .values(ready_workspace_revision=checked, ready_workspace_mark=row.revision)
                         )
                         session.commit()
                         session.refresh(row)
@@ -1002,7 +1003,8 @@ def set_status(
                     status=READY,
                     ready_hash=built.hash,
                     ready_workspace_revision=checked,
-                    ready_workspace_hash=built.hash,
+                    # The revision this write leaves (``_write_version`` raises it by one).
+                    ready_workspace_mark=row.revision + 1,
                 )
                 kind, lines, action = KIND_READY, [*lines, LINE_READY], DECISION_READY
             elif to == ISSUED:
@@ -2556,7 +2558,7 @@ def restore_version(
             if workspace_revision is not None
             else (_workspace_revision(session, record.id) if had_workspace else NO_WORKSPACE)
         )
-        values["ready_workspace_hash"] = row.ready_hash
+        values["ready_workspace_mark"] = row.revision + 1  # the revision this write leaves
     _write_version(
         session,
         record,

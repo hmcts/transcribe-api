@@ -1,5 +1,6 @@
-"""Migration 0037 (DIAAT-542): ``hearing_decision.ready_workspace_hash``, the ``ready_hash`` the recorded workspace
-revision was taken for (a mark by a pod from before 0036 leaves another, and the list reads it by the times).
+"""Migration 0037 (DIAAT-542): ``hearing_decision.ready_workspace_mark``, the decision ``revision`` the write that
+recorded the workspace revision left (a later write, by a pod from before 0036 too, moves it on: the list reads the
+mark by the times).
 
 Runs 0033's, 0036's and 0037's own upgrade() and downgrade() on SQLite: the column as the model declares it, existing rows
 and one made without a value (the previous release's pods) get none, and the downgrade drops only that column.
@@ -19,7 +20,7 @@ from tests.unit.recording.unit import async_upload_helpers  # noqa: F401 -- stor
 from transcribe_api.domain.models_recording import HearingDecision
 
 VERSIONS = Path(__file__).resolve().parents[2] / "alembic" / "versions"
-MIGRATION = "0037_hearing_decision_ready_workspace_hash"
+MIGRATION = "0037_hearing_decision_ready_workspace_mark"
 
 
 def _load(name: str):
@@ -66,14 +67,14 @@ def test_it_follows_0036():
 def test_existing_decisions_and_one_made_without_a_value_have_none(connection):
     _run(connection, MIGRATION, "upgrade")
     _decision(connection, "d2", "h2")
-    rows = connection.execute(text("SELECT id, ready_workspace_hash FROM hearing_decision ORDER BY id")).all()
+    rows = connection.execute(text("SELECT id, ready_workspace_mark FROM hearing_decision ORDER BY id")).all()
     assert [tuple(row) for row in rows] == [("d1", None), ("d2", None)]
 
 
 def test_the_column_is_the_one_the_model_declares(connection):
     _run(connection, MIGRATION, "upgrade")
-    (made,) = [c for c in inspect(connection).get_columns("hearing_decision") if c["name"] == "ready_workspace_hash"]
-    declared = HearingDecision.__table__.c.ready_workspace_hash
+    (made,) = [c for c in inspect(connection).get_columns("hearing_decision") if c["name"] == "ready_workspace_mark"]
+    declared = HearingDecision.__table__.c.ready_workspace_mark
     assert (str(made["type"]), made["nullable"], made["default"]) == (str(declared.type), declared.nullable, None)
 
 

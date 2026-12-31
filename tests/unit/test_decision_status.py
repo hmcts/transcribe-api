@@ -178,25 +178,26 @@ def test_marking_ready_again_after_a_workspace_save_that_changed_nothing_puts_th
     assert _listed(jurisdiction_db, complete_hearing) == "ready"
 
 
-def test_marking_ready_again_records_the_mark_again_when_an_older_pods_mark_changed_its_hash(
-    judge, complete_hearing, jurisdiction_db
-):
-    """Copilot review (DIAAT-542): a pod from before 0036 marked ready again, changing ``ready_hash`` but not the revision;
-    marking ready again records both, so the list compares revisions for this mark rather than the times."""
+def test_marking_ready_again_records_the_mark_again_after_an_older_pods_write(judge, complete_hearing, jurisdiction_db):
+    """Copilot review (DIAAT-542): a pod from before 0036 wrote the decision since the mark (taking it to draft and marking
+    it ready again with the same content), raising ``revision`` but not the recorded workspace revision; the list reads
+    that by the times, and marking ready again records both for the decision as it is now."""
     status(judge, complete_hearing, "ready", 1)
+    assert stored_row(jurisdiction_db, complete_hearing).ready_workspace_mark == 2
     with Session(jurisdiction_db) as session:
         session.execute(
             sa_update(HearingDecision)
             .where(HearingDecision.hearing_id == complete_hearing)
-            .values(ready_workspace_hash="an older mark")
+            .values(revision=HearingDecision.revision + 2)
         )
         session.commit()
 
-    again = status(judge, complete_hearing, "ready", 2)
+    again = status(judge, complete_hearing, "ready", 4)
 
     assert again.status_code == 200, again.text
     row = stored_row(jurisdiction_db, complete_hearing)
-    assert row.ready_workspace_hash == row.ready_hash
+    assert (row.ready_workspace_mark, row.revision) == (4, 4)
+    assert _listed(jurisdiction_db, complete_hearing) == "ready"
 
 
 def test_a_workspace_cleared_after_the_ready_mark_reads_drafting(judge, complete_hearing, jurisdiction_db):

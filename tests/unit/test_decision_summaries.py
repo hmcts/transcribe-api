@@ -61,9 +61,9 @@ def _hearing(engine) -> UUID:
 
 def _decision(engine, hearing_id: UUID, status: str, gap_count: int | None, **columns) -> None:
     if columns.get("ready_workspace_revision") is not None:
-        # A mark this release made records the ready_hash it was made for (0037).
-        columns.setdefault("ready_hash", "marked")
-        columns.setdefault("ready_workspace_hash", columns["ready_hash"])
+        # A mark this release made records the decision revision it left (0037).
+        columns.setdefault("revision", 1)
+        columns.setdefault("ready_workspace_mark", columns["revision"])
     with Session(engine) as session:
         session.add(
             HearingDecision(
@@ -213,8 +213,9 @@ def test_a_ready_marked_again_by_a_pod_from_before_0036_is_read_by_the_times(eng
         0,
         updated_datetime=MARKED,
         ready_workspace_revision=3,
-        ready_hash="marked again by the older pod",
-        ready_workspace_hash="marked",
+        # The older pod's mark was a later write: the revision moved on from the one the mark recorded.
+        revision=2,
+        ready_workspace_mark=1,
     )
     _workspace_saved(engine, hearing, MARKED - timedelta(minutes=5), revision=4)
     with Session(engine) as session:

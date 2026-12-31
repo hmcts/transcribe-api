@@ -70,8 +70,8 @@ def test_the_column_is_the_one_the_model_declares(connection):
 
     columns = {c["name"]: c for c in inspect(connection).get_columns("hearing_decision")}
     declared = HearingDecision.__table__.columns
-    # ``ready_workspace_revision`` is 0036's and ``ready_workspace_hash`` 0037's.
-    assert set(columns) == set(declared.keys()) - {"ready_workspace_revision", "ready_workspace_hash"}
+    # ``ready_workspace_revision`` is 0036's and ``ready_workspace_mark`` 0037's.
+    assert set(columns) == set(declared.keys()) - {"ready_workspace_revision", "ready_workspace_mark"}
     assert columns["revision"]["nullable"] is False
     assert declared["revision"].nullable is False
 
