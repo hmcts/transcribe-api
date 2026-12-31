@@ -2066,7 +2066,11 @@ def create_version(
         document = _issued_document(session, row)
         session.rollback()
         return CreatedVersion(document, number, False)
-    built = _build(session, record, user, jurisdiction, row)
+    now = _now()
+    # As for an edit: a template that can no longer be used, or a hearing that has moved to another template since,
+    # moves the pin first and is 409 ``decision_changed`` with the document under the new one, to read before keeping it.
+    built = _build_or_follow_pin(session, record, user, jurisdiction, row, now)
+    _refuse_if_pin_moved(session, record, user, jurisdiction, row, now)
     if not had_workspace and hearings.workspace_exists(session, record.id):
         # A first Details or Notes save was made while this built from a hearing with none: there was no row to hold
         # still. Nothing is kept; the judge asks again.
@@ -2074,7 +2078,10 @@ def create_version(
         raise _changed(session, record, user, jurisdiction)
     document = _with_state(session, built, row)
     snapshot = _snapshot(built, row.edits or {}, row.quotes or [])
-    now = _now()
+    # The list reads the decision's gaps from the row: Details may have filled or cleared one since its last save.
+    session.execute(
+        sa_update(HearingDecision).where(col(HearingDecision.id) == row.id).values(gap_count=len(built.document.gaps))
+    )
     working = _working(session, row)
     if working is not None:
         # What Details and Notes changed since its last save (the words, an answer, what was dictated under a box) is
@@ -2088,9 +2095,10 @@ def create_version(
         session.add(working)
     else:
         newest = _version_row(session, row.id, row.version)
-        if _same_content(newest, snapshot, built.hash):
+        # The same content: what the snapshots hold (answers, dictation and template included), not only the printed text.
+        if newest is not None and _what_it_holds(newest.snapshot) == _what_it_holds(snapshot):
             number = row.version
-            session.rollback()
+            session.commit()  # only the gap count, made right
             return CreatedVersion(document, number, False)
         number = row.version + 1
         session.execute(sa_update(HearingDecision).where(col(HearingDecision.id) == row.id).values(version=number))
@@ -2237,6 +2245,21 @@ def _without_trailing(words: list[str], quoted: list[str]) -> list[str]:
         if end > 0 and words[end - 1] == text:
             end -= 1
     return words[:end]
+
+
+def _quotes_printed_under(snapshot: dict[str, Any], blocks: dict[str, Any], tag: str) -> list[str]:
+    """The quote paragraphs a version printed under box ``tag``, in order: the quotes for that box, and those whose own
+    box the version's template did not have as a dictated box (they printed under the box a new quote went to)."""
+    dictated = {t for t, b in blocks.items() if isinstance(b, dict) and b.get("kind") == "dictated"}
+    texts: list[str] = []
+    for raw in snapshot.get("quotes") or []:
+        try:
+            quote = Quote.model_validate(raw)
+        except ValueError:
+            continue
+        if quote.section_tag == tag or quote.section_tag not in dictated:
+            texts.append(decision_preview.quote_text(quote))
+    return texts
 
 
 def _edit_words(edit: Any) -> list[str] | None:
@@ -2406,10 +2429,10 @@ def restore_version(
             # The version's own edit of this box is back already (with any quotes reworded in it): it prints what the
             # version printed; a quote moved under it since prints under it, as a quote.
             continue
-        # The quotes the box prints under it stay quotes (a quote moved here from a box the template lost, too): the
-        # version printed its quotes after its own words, so only those last paragraphs are taken off.
-        under = [decision_preview.quote_text(q) for q in made.document.quotes if q.id in made.quoted.get(tag, [])]
-        own_words = _without_trailing(words, under)
+        # The quotes the version printed under this box stay quotes: they were printed after its own words, so only
+        # those last paragraphs are taken off. Which ones is the version's placement, not today's (a template change
+        # may have moved a quote since): its own box's, and any whose box the version's template did not have.
+        own_words = _without_trailing(words, _quotes_printed_under(snapshot_before, old_blocks, tag))
         edit = _edit_for(made, tag, own_words, kept.get(tag) or (row.edits or {}).get(tag), moment, inline=False)
         if edit is None:
             kept.pop(tag, None)
@@ -2436,8 +2459,12 @@ def restore_version(
     elif row.status == READY:
         # Still ready: the restore checked the whole decision against Details as they now are (held still since it
         # began), so the list compares against this revision (DIAAT-542), the one it saved if it saved one.
+        # With no workspace when it began, the mark is "none" (a first save made since is newer, so the list reads
+        # it as drafting), never a revision read after the check above.
         values["ready_workspace_revision"] = (
-            workspace_revision if workspace_revision is not None else _workspace_revision(session, record.id)
+            workspace_revision
+            if workspace_revision is not None
+            else (_workspace_revision(session, record.id) if had_workspace else NO_WORKSPACE)
         )
     _write_version(
         session,

@@ -1365,6 +1365,78 @@ def test_create_version_after_a_kept_one_adds_a_version_when_details_have_change
     assert stored_row(jurisdiction_db, complete_hearing).version == 3
 
 
+def test_create_version_after_the_hearings_template_moved_moves_the_pin_first_and_keeps_nothing(
+    judge, template, jurisdiction_db, complete_hearing, as_admin
+):
+    tag = dictated_tag(template)
+    assert edit(judge, complete_hearing, tag, ["Mine."], 1).status_code == 200
+    _original, new = status_tests._hearing_on_a_new_template_version(
+        judge, template, jurisdiction_db, as_admin, complete_hearing
+    )
+
+    made = create(judge, complete_hearing)
+
+    assert made.status_code == 409, made.text
+    detail = made.json()["detail"]
+    assert detail["code"] == "decision_changed"
+    assert detail["document"]["template"]["revision"] == new  # the judge reads it under the new one first
+    assert "saved" not in [v.kind for v in versions(jurisdiction_db)]
+
+
+def test_create_version_keeps_a_version_when_only_what_was_dictated_under_an_edited_box_changed(
+    judge, template, jurisdiction_db, complete_hearing
+):
+    # The box prints the judge's edit, so the printed text (and its hash) stays the same: the dictation under it moved.
+    tag = dictated_tag(template)
+    assert edit(judge, complete_hearing, tag, ["Mine."], 1).status_code == 200
+    assert create(judge, complete_hearing).json()["created"] is True
+    set_workspace(jurisdiction_db, complete_hearing, said="Something else was said after all.")
+
+    made = create(judge, complete_hearing)
+
+    assert made.status_code == 200, made.text
+    assert (made.json()["version_number"], made.json()["created"]) == (3, True)
+    assert versions(jurisdiction_db)[-1].kind == "saved"
+
+
+def test_create_version_puts_the_decisions_gap_count_right(judge, template, jurisdiction_db, complete_hearing):
+    tag = dictated_tag(template)
+    assert edit(judge, complete_hearing, tag, ["Mine."], 1).status_code == 200
+    before = stored_row(jurisdiction_db, complete_hearing).gap_count
+    set_workspace(jurisdiction_db, complete_hearing, values={**VALUES, "Party1": ""})
+
+    made = create(judge, complete_hearing)
+
+    assert made.status_code == 200, made.text
+    gaps = len(made.json()["gaps"])
+    assert gaps != before  # Details cleared a required answer since the last save
+    assert stored_row(jurisdiction_db, complete_hearing).gap_count == gaps
+
+
+def test_the_quotes_a_version_printed_under_a_box_are_its_own_placement_not_todays():
+    def q(n: int, tag: str) -> dict:
+        return {
+            "id": f"q{n}",
+            "recording_id": "r",
+            "segment_id": f"s{n}",
+            "start_time": 1.0,
+            "speaker": "Witness",
+            "text": f"Words {n}.",
+            "section_tag": tag,
+        }
+
+    snapshot = {"quotes": [q(1, "Evidence"), q(2, "Reasons"), q(3, "Gone")]}
+    blocks = {"Evidence": {"kind": "dictated"}, "Reasons": {"kind": "dictated"}, "Title": {"kind": "question"}}
+
+    # Under Evidence: its own, and the one whose box the version's template did not have.
+    assert decisions._quotes_printed_under(snapshot, blocks, "Evidence") == [
+        "Witness said: “Words 1.”",
+        "Witness said: “Words 3.”",
+    ]
+    # Under Reasons: only its own, wherever the template would place it now.
+    assert decisions._quotes_printed_under(snapshot, blocks, "Reasons")[0] == "Witness said: “Words 2.”"
+
+
 def test_create_version_keeps_nothing_when_the_document_cannot_be_built(
     judge, template, jurisdiction_db, complete_hearing, monkeypatch
 ):

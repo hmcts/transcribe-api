@@ -936,6 +936,36 @@ def test_deleting_a_hearing_with_the_records_function_reports_and_removes_the_de
         assert hearings.delete_hearing_records(session, bare).decision is False
 
 
+def test_deleting_a_hearing_locks_its_decision_before_deleting_its_versions(judge, template, jurisdiction_db, et):
+    """A save holds the decision row while it writes into the working version: the delete takes them in the same order
+    (workspace, decision, versions), so the two never wait on each other. (SQLite leaves ``FOR UPDATE`` out of the SQL
+    it runs, so the statements are read as the ORM is given them.)"""
+    from sqlalchemy import event
+
+    hearing_id = make_hearing(jurisdiction_db, et, template)
+    put(judge, hearing_id)
+    seen: list[tuple[str, bool]] = []
+
+    with Session(jurisdiction_db) as session:
+
+        @event.listens_for(session, "do_orm_execute")
+        def record(state):
+            statement = state.statement
+            tables = {t.name for t in getattr(statement, "get_final_froms", list)()} | (
+                {statement.table.name} if getattr(statement, "table", None) is not None else set()
+            )
+            locked = getattr(statement, "_for_update_arg", None) is not None
+            for name in tables:
+                kind = "Select" if type(statement).__name__.startswith("Select") else type(statement).__name__
+            seen.append((f"{kind}:{name}", locked))
+
+        assert hearings.delete_hearing_records(session, hearing_id) is not None
+
+    locked = seen.index(("Select:hearing_decision", True))
+    versions_deleted = seen.index(("Delete:hearing_decision_version", False))
+    assert locked < versions_deleted
+
+
 def test_deleting_the_last_day_of_a_hearing_that_holds_a_decision_keeps_the_hearing_and_the_decision(
     judge, template, jurisdiction_db, et
 ):

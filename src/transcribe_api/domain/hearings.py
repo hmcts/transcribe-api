@@ -1403,8 +1403,10 @@ def delete_hearing_records(session: Session, hearing_id: UUID) -> HearingDeletio
         workspace = bool(
             session.execute(sa_delete(HearingWorkspace).where(col(HearingWorkspace.hearing_id) == hearing_id)).rowcount
         )
+        # The decision row is locked before its versions are deleted: a save holds it while it writes into the working
+        # version, so taking them in the same order (workspace, decision, versions) means the two never wait on each other.
         decision_id = session.exec(
-            select(col(HearingDecision.id)).where(col(HearingDecision.hearing_id) == hearing_id)
+            select(col(HearingDecision.id)).where(col(HearingDecision.hearing_id) == hearing_id).with_for_update()
         ).first()
         if decision_id is not None:
             session.execute(
