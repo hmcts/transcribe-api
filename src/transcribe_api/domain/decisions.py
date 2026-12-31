@@ -987,7 +987,9 @@ def set_status(
                     # Already ready. A workspace save that changed nothing may have come after the ready mark, and the
                     # list reads that as drafting (``_listed_state``): marking ready again records the revision checked
                     # now, so the list says ready again. Nothing else changes: no version, and the concurrency token stays.
-                    if checked != row.ready_workspace_revision:
+                    # Either part out of date (an older pod's ready mark changed the hash, not the revision): both
+                    # are recorded again, so the list compares revisions for this mark.
+                    if checked != row.ready_workspace_revision or row.ready_workspace_hash != row.ready_hash:
                         session.execute(
                             sa_update(HearingDecision)
                             .where(col(HearingDecision.id) == row.id)

@@ -178,6 +178,27 @@ def test_marking_ready_again_after_a_workspace_save_that_changed_nothing_puts_th
     assert _listed(jurisdiction_db, complete_hearing) == "ready"
 
 
+def test_marking_ready_again_records_the_mark_again_when_an_older_pods_mark_changed_its_hash(
+    judge, complete_hearing, jurisdiction_db
+):
+    """Copilot review (DIAAT-542): a pod from before 0036 marked ready again, changing ``ready_hash`` but not the revision;
+    marking ready again records both, so the list compares revisions for this mark rather than the times."""
+    status(judge, complete_hearing, "ready", 1)
+    with Session(jurisdiction_db) as session:
+        session.execute(
+            sa_update(HearingDecision)
+            .where(HearingDecision.hearing_id == complete_hearing)
+            .values(ready_workspace_hash="an older mark")
+        )
+        session.commit()
+
+    again = status(judge, complete_hearing, "ready", 2)
+
+    assert again.status_code == 200, again.text
+    row = stored_row(jurisdiction_db, complete_hearing)
+    assert row.ready_workspace_hash == row.ready_hash
+
+
 def test_a_workspace_cleared_after_the_ready_mark_reads_drafting(judge, complete_hearing, jurisdiction_db):
     """Copilot review (DIAAT-542): clearing the workspace removes the answers the mark checked, so the list says
     drafting; and the decision can't be marked ready again until they are filled in."""
