@@ -2105,6 +2105,40 @@ def test_a_box_left_quiet_does_not_hide_another_box_with_the_same_label(monkeypa
     assert second[decisions.QUIET_EDITS] == ["Dictated"]
 
 
+def test_a_box_reset_to_the_filled_in_text_does_not_hide_another_boxs_reset_with_the_same_label(monkeypatch):
+    """Copilot review: after "Reset “L” to the filled-in text" the comparison's plain "Reset “L”" for that box is not said
+    again, by the box's tag: another box with the same label whose edit is taken away later is still said."""
+    from types import SimpleNamespace
+
+    def snapshot(**edits: str) -> dict:
+        return {
+            "document": {
+                "blocks": {
+                    "Written": {"label": "Reasons", "kind": "written"},
+                    "Dictated": {"label": "Reasons", "kind": "dictated"},
+                }
+            },
+            "edits": {tag: {"paragraphs": [{"text": words}]} for tag, words in edits.items()},
+        }
+
+    base = snapshot(Written="Mine.", Dictated="Also mine.")
+    monkeypatch.setattr(decisions, "_version_row", lambda *_args: SimpleNamespace(snapshot=base))
+    row = SimpleNamespace(id=uuid4())
+    # The written box is reset to the filled-in text (as ``reset_edit`` writes it).
+    first = {**snapshot(Dictated="Also mine."), decisions.RESET_TO_SOURCE: ["Written"]}
+    working = SimpleNamespace(number=2, snapshot=copy.deepcopy(base), summary=[])
+    lines = decisions._joined_lines(None, row, working, ["Reset “Reasons” to the filled-in text"], first)
+    assert lines == ["Reset “Reasons” to the filled-in text"]
+
+    # Then the dictated box's edit goes too, by a save that does not say so (a restore's comparison, say).
+    second = snapshot()
+    working = SimpleNamespace(number=2, snapshot=first, summary=lines)
+    lines = decisions._joined_lines(None, row, working, [], second)
+
+    assert lines == ["Reset “Reasons” to the filled-in text", "Reset “Reasons”"]
+    assert second[decisions.RESET_TO_SOURCE] == ["Written"]
+
+
 def test_without_trailing_takes_off_only_the_quotes_printed_at_the_end():
     """Copilot review: a paragraph of the box's own that reads as a quote does stays (and so does its count)."""
     quoted = "Appellant said: “Yes.”"

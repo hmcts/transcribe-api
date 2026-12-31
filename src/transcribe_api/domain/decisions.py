@@ -1280,15 +1280,13 @@ def _working(session: Session, row: HearingDecision) -> HearingDecisionVersion |
 
 
 _EDITED_PREFIX, _RESET_PREFIX = "Edited “", "Reset “"
-_RESET_TO_SOURCE_SUFFIX = "” to the filled-in text"
 # A working version's snapshot key: the tags of the boxes whose "Edited" line an event left out (a quote taken out of a
 # box's text changes its edit, and the event's own line says what happened), so the comparison made again leaves it out
 # too. Tags, not labels: two boxes may share a label, and another box's edit must still be said.
 QUIET_EDITS = "quiet_edits"
-
-
-def _label_of(line: str, prefix: str) -> str:
-    return line[len(prefix) : -1]
+# A working version's snapshot key: the tags of the boxes reset to the filled-in text in it, whose plain "Reset" line the
+# comparison would make again (by tag: another box with the same label may have been reset otherwise).
+RESET_TO_SOURCE = "reset_to_source"
 
 
 def _quieted(entries: list[tuple[str | None, str]], lines: list[str]) -> set[str]:
@@ -1307,8 +1305,8 @@ def _joined_lines(
     a status, a restore, a reset to the filled-in text: what no comparison makes), then what changed since the version
     before it, made again from the two snapshots (so a box dictated twice says its last count once). ``lines`` were made
     against the working version's snapshot. The rules the events apply to the comparison are kept: an "Edited" line an
-    event left out stays out (``QUIET_EDITS``, written into ``snapshot``), and "Reset “L”" is not said again after
-    "Reset “L” to the filled-in text"."""
+    event left out stays out (``QUIET_EDITS``, written into ``snapshot``), and a box's "Reset “L”" is not said again after
+    "Reset “L” to the filled-in text" (``RESET_TO_SOURCE``: by the box's tag, as two boxes may share a label)."""
     before = _version_row(session, row.id, working.number - 1)
     base = before.snapshot if before is not None else None
     step_entries = decision_changes.summary_entries(working.snapshot, snapshot)
@@ -1323,18 +1321,16 @@ def _joined_lines(
     said = {line for line in lines if line.startswith(_EDITED_PREFIX)}
     quiet -= {tag for tag, line in [*step_entries, *content_entries] if tag and line in said}
     snapshot[QUIET_EDITS] = sorted(quiet)
-    reset_to_source = {
-        line[len(_RESET_PREFIX) : -len(_RESET_TO_SOURCE_SUFFIX)]
-        for line in events
-        if line.startswith(_RESET_PREFIX) and line.endswith(_RESET_TO_SOURCE_SUFFIX)
-    }
+    reset_to_source = set((working.snapshot or {}).get(RESET_TO_SOURCE) or []) | set(
+        snapshot.get(RESET_TO_SOURCE) or []
+    )
+    if reset_to_source:
+        snapshot[RESET_TO_SOURCE] = sorted(reset_to_source)
     content = [
         line
         for tag, line in content_entries
         if not (line.startswith(_EDITED_PREFIX) and tag in quiet)
-        and not (
-            line.startswith(_RESET_PREFIX) and line.endswith("”") and _label_of(line, _RESET_PREFIX) in reset_to_source
-        )
+        and not (line.startswith(_RESET_PREFIX) and tag in reset_to_source)
     ]
     if any(line.startswith(LINE_TEMPLATE_CHANGED) for line in content):
         events = [line for line in events if line != LINE_TEMPLATE_CHANGED]  # the comparison names the change itself
@@ -1352,7 +1348,7 @@ _READ_FIELDS = ("version", "saved_at", "issued_at", "state", "has_issued_version
 
 def _what_it_holds(snapshot: dict[str, Any] | None) -> dict[str, Any]:
     """A snapshot without the document's read fields, to compare what two snapshots hold."""
-    held = {k: v for k, v in (snapshot or {}).items() if k != QUIET_EDITS}
+    held = {k: v for k, v in (snapshot or {}).items() if k not in (QUIET_EDITS, RESET_TO_SOURCE)}
     held["document"] = {k: v for k, v in (held.get("document") or {}).items() if k not in _READ_FIELDS}
     return held
 
@@ -1749,7 +1745,7 @@ def reset_edit(
     stored.pop(tag)
     label = block.label if block is not None else tag
     after = _build(session, record, user, jurisdiction, row, edits=stored)
-    snapshot = _snapshot(after, stored, row.quotes or [])
+    snapshot = {**_snapshot(after, stored, row.quotes or []), RESET_TO_SOURCE: [tag]}
     previous = _version_row(session, row.id, row.version)
     assert previous is not None
     reset = decision_changes.reset_line(label)
@@ -1798,6 +1794,7 @@ def _reset_without_template(
     stored.pop(tag)
     snapshot = copy.deepcopy(previous.snapshot)
     snapshot["edits"] = copy.deepcopy(stored)
+    snapshot[RESET_TO_SOURCE] = [tag]
     block = ((snapshot.get("document") or {}).get("blocks") or {}).get(tag) or {}
     label = block.get("label") or tag
     values: dict[str, Any] = {"edits": stored}
