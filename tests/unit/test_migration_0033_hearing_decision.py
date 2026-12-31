@@ -137,9 +137,9 @@ def test_upgrade_creates_the_tables_the_models_declare(connection):
         ("hearing_decision_version", HearingDecisionVersion, VERSION_COLUMNS),
     ):
         columns = {c["name"]: c for c in inspect(connection).get_columns(table)}
-        # ``revision`` is 0034's (tests/unit/test_migration_0034_decision_revision.py) and ``ready_workspace_revision``
-        # 0036's (tests/unit/test_migration_0036_ready_workspace_revision.py): the model has them, 0033 did not.
-        later = {"revision", "ready_workspace_revision"}
+        # ``revision`` is 0034's (tests/unit/test_migration_0034_decision_revision.py), ``ready_workspace_revision``
+        # 0036's and ``ready_workspace_hash`` 0037's: the model has them, 0033 did not.
+        later = {"revision", "ready_workspace_revision", "ready_workspace_hash"}
         declared = {name: column for name, column in model.__table__.columns.items() if name not in later}
         assert set(columns) == expected == set(declared), table
         assert {name: column["nullable"] for name, column in columns.items()} == {

@@ -60,6 +60,10 @@ def _hearing(engine) -> UUID:
 
 
 def _decision(engine, hearing_id: UUID, status: str, gap_count: int | None, **columns) -> None:
+    if columns.get("ready_workspace_revision") is not None:
+        # A mark this release made records the ready_hash it was made for (0037).
+        columns.setdefault("ready_hash", "marked")
+        columns.setdefault("ready_workspace_hash", columns["ready_hash"])
     with Session(engine) as session:
         session.add(
             HearingDecision(
@@ -196,6 +200,25 @@ def test_a_ready_whose_workspace_was_cleared_since_reads_draft(engine):
     with Session(engine) as session:
         found = decision_summaries(session, [cleared, legacy])
     assert (found[cleared].state, found[legacy].state) == ("draft", "ready")
+
+
+def test_a_ready_marked_again_by_a_pod_from_before_0036_is_read_by_the_times(engine):
+    """Copilot review (DIAAT-542): during a rolling deploy an older pod marks the decision ready again without writing
+    the revision, so the one recorded for the earlier mark is not this mark's; the list reads it by the times."""
+    hearing = _hearing(engine)
+    _decision(
+        engine,
+        hearing,
+        "ready",
+        0,
+        updated_datetime=MARKED,
+        ready_workspace_revision=3,
+        ready_hash="marked again by the older pod",
+        ready_workspace_hash="marked",
+    )
+    _workspace_saved(engine, hearing, MARKED - timedelta(minutes=5), revision=4)
+    with Session(engine) as session:
+        assert decision_summaries(session, [hearing])[hearing].state == "ready"
 
 
 def test_a_ready_marked_with_no_workspace_and_none_since_reads_ready(engine):

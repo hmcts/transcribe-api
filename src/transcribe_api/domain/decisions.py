@@ -347,6 +347,8 @@ def decision_summaries(session: Session, hearing_ids: Iterable[UUID]) -> dict[UU
                 HearingDecision.gap_count,
                 HearingDecision.updated_datetime,
                 HearingDecision.ready_workspace_revision,
+                HearingDecision.ready_hash,
+                HearingDecision.ready_workspace_hash,
                 HearingWorkspace.updated_datetime,
                 HearingWorkspace.revision,
                 sa_exists()
@@ -361,12 +363,31 @@ def decision_summaries(session: Session, hearing_ids: Iterable[UUID]) -> dict[UU
         ).all()
         found = {
             hearing_id: DecisionSummary(
-                state=_listed_state(status, _aware(updated), _aware(worked), checked, workspace_revision),
+                state=_listed_state(
+                    status,
+                    _aware(updated),
+                    _aware(worked),
+                    # The revision is trusted only for the mark it was recorded for (0037): a mark made by a pod that
+                    # does not write it leaves another ready_hash, and is read by the times.
+                    checked if checked_for is not None and checked_for == ready_hash else None,
+                    workspace_revision,
+                ),
                 missing=gap_count,
                 updated_at=_aware(updated),
                 has_issued_version=bool(issued_version),
             )
-            for hearing_id, status, gap_count, updated, checked, worked, workspace_revision, issued_version in rows
+            for (
+                hearing_id,
+                status,
+                gap_count,
+                updated,
+                checked,
+                ready_hash,
+                checked_for,
+                worked,
+                workspace_revision,
+                issued_version,
+            ) in rows
         }
     return {hearing_id: found.get(hearing_id, DecisionSummary()) for hearing_id in ids}
 
@@ -970,12 +991,17 @@ def set_status(
                         session.execute(
                             sa_update(HearingDecision)
                             .where(col(HearingDecision.id) == row.id)
-                            .values(ready_workspace_revision=checked)
+                            .values(ready_workspace_revision=checked, ready_workspace_hash=row.ready_hash)
                         )
                         session.commit()
                         session.refresh(row)
                     return StatusChange(_with_state(session, built, row), written=False)
-                values.update(status=READY, ready_hash=built.hash, ready_workspace_revision=checked)
+                values.update(
+                    status=READY,
+                    ready_hash=built.hash,
+                    ready_workspace_revision=checked,
+                    ready_workspace_hash=built.hash,
+                )
                 kind, lines, action = KIND_READY, [*lines, LINE_READY], DECISION_READY
             elif to == ISSUED:
                 if effective != READY or gaps:
@@ -2285,17 +2311,42 @@ def _quotes_printed_under(
 
 
 def _fallback_box_of(
-    session: Session, jurisdiction: ActiveJurisdiction, user: AuthenticatedUser, snapshot: dict[str, Any]
+    session: Session,
+    jurisdiction: ActiveJurisdiction,
+    user: AuthenticatedUser,
+    snapshot: dict[str, Any],
+    blocks: dict[str, Any],
 ) -> str | None:
-    """The box a new quote went to under the version's template (``decision_preview.quote_target``), or None when that
-    template cannot be read."""
+    """The box a new quote went to under the version's template (``decision_preview.quote_target``). When that template
+    cannot be read, the version shows it: the one dictated box whose last paragraphs are the quotes that would print
+    under it as the fallback (its own and the others, in order); of several, the Evidence one. None when that does not
+    single one out: nothing is then taken off as a quote."""
     pin = snapshot.get("template") or {}
     try:
         template = _template_of(session, jurisdiction, user, UUID(str(pin.get("id"))), pin.get("revision"))
     except (Refused, ValueError, TypeError):
-        return None
-    target = decision_preview.quote_target(template.fields)
-    return target.tag if target is not None else None
+        template = None
+    if template is not None:
+        target = decision_preview.quote_target(template.fields)
+        return target.tag if target is not None else None
+    found = []
+    for tag, block in blocks.items():
+        if not isinstance(block, dict) or block.get("kind") != "dictated":
+            continue
+        printed = _quotes_printed_under(snapshot, blocks, tag, tag)
+        paragraphs = [p.get("text", "") if isinstance(p, dict) else "" for p in block.get("paragraphs") or []]
+        if printed and paragraphs[-len(printed) :] == printed:
+            found.append(tag)
+    if len(found) > 1:
+        # More than one ends so: the one a new quote goes to first, as ``quote_target`` chooses (Evidence).
+        found = [
+            tag
+            for tag in found
+            if tag.strip().casefold() == decision_preview.QUOTE_SECTION_TAG
+            or str((blocks.get(tag) or {}).get("label") or "").strip().casefold()
+            in decision_preview.QUOTE_SECTION_LABELS
+        ]
+    return found[0] if len(found) == 1 else None
 
 
 def _edit_words(edit: Any) -> list[str] | None:
@@ -2425,7 +2476,7 @@ def restore_version(
 
     # The text: every box the version had that prints other words now is given the version's words.
     made = _build(session, record, user, jurisdiction, row, edits=kept, quotes=quotes)
-    fallback = _fallback_box_of(session, jurisdiction, user, snapshot_before) if quotes else None
+    fallback = _fallback_box_of(session, jurisdiction, user, snapshot_before, old_blocks) if quotes else None
     for tag, old in old_blocks.items():
         block = made.document.blocks.get(tag)
         paragraphs = old.get("paragraphs")
@@ -2503,6 +2554,7 @@ def restore_version(
             if workspace_revision is not None
             else (_workspace_revision(session, record.id) if had_workspace else NO_WORKSPACE)
         )
+        values["ready_workspace_hash"] = row.ready_hash
     _write_version(
         session,
         record,

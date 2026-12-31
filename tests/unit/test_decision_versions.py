@@ -1439,6 +1439,43 @@ def test_the_quotes_a_version_printed_under_a_box_are_its_own_placement_not_toda
     assert decisions._quotes_printed_under(snapshot, blocks, "Evidence", None) == ["Witness said: “Words 1.”"]
 
 
+def test_with_the_versions_template_unreadable_its_fallback_box_is_the_one_its_quotes_end(monkeypatch):
+    def unavailable(*_args, **_kwargs):
+        raise decisions.Refused(404, decisions.TEMPLATE_NOT_AVAILABLE, "gone")
+
+    monkeypatch.setattr(decisions, "_template_of", unavailable)
+
+    def q(n: int, tag: str) -> dict:
+        return {
+            "id": f"q{n}",
+            "recording_id": "r",
+            "segment_id": f"s{n}",
+            "start_time": 1.0,
+            "speaker": "Witness",
+            "text": f"Words {n}.",
+            "section_tag": tag,
+        }
+
+    def box(*texts: str) -> dict:
+        return {"kind": "dictated", "paragraphs": [{"text": t} for t in texts]}
+
+    snapshot = {"template": {"id": str(uuid4()), "revision": "r"}, "quotes": [q(1, "Evidence"), q(2, "Gone")]}
+    blocks = {
+        "Evidence": box("Own words.", "Witness said: “Words 1.”", "Witness said: “Words 2.”"),
+        # Its own last paragraph happens to read as the orphan quote: it is not where the quote printed.
+        "Reasons": box("Witness said: “Words 2.”"),
+    }
+
+    assert decisions._fallback_box_of(None, None, None, snapshot, blocks) == "Evidence"
+    # Two boxes, neither the Evidence one, that both end so: which one cannot be told, so none.
+    snapshot["quotes"] = [q(2, "Gone")]
+    blocks = {
+        "Background": box("Own.", "Witness said: “Words 2.”"),
+        "Reasons": box("Mine.", "Witness said: “Words 2.”"),
+    }
+    assert decisions._fallback_box_of(None, None, None, snapshot, blocks) is None
+
+
 def test_create_version_goes_on_with_the_decision_another_request_started_meanwhile(
     judge, template, jurisdiction_db, et, monkeypatch
 ):

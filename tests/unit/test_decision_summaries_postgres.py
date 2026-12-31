@@ -51,6 +51,10 @@ def decisions_listed(monkeypatch):
 
 
 def _hearing_with_decision(engine, status: str, *, issued_version: bool = False, **columns) -> UUID:
+    if columns.get("ready_workspace_revision") is not None:
+        # A mark this release made records the ready_hash it was made for (0037).
+        columns.setdefault("ready_hash", "marked")
+        columns.setdefault("ready_workspace_hash", columns["ready_hash"])
     with Session(engine) as session:
         if session.get(User, USER) is None:
             session.add(User(id=USER, email="judge@example.test", azure_user_id="oid-judge-542"))
