@@ -542,6 +542,26 @@ def test_a_restore_gives_a_dictated_box_the_versions_words_and_leaves_the_notes(
     assert workspace_of(jurisdiction_db, complete_hearing)[1] == transcript_before
 
 
+def test_a_restored_box_is_measured_against_the_dictation_now_not_the_edit_it_replaces(
+    judge, template, jurisdiction_db, complete_hearing, clock
+):
+    """Copilot review: the box's edit before the restore was made from older dictation; the words the restore puts back
+    are not that edit, so they take no "dictation changed" warning from it: none until the dictation changes again."""
+    tag = dictated_tag(template)
+    second = edit(judge, complete_hearing, tag, ["Mine."], 1)
+    assert second.status_code == 200, second.text
+    clock.advance(120)
+    set_workspace(jurisdiction_db, complete_hearing, said="Something said later.")
+    now = get(judge, complete_hearing).json()
+    assert now["blocks"][tag]["source_changed"] is True  # the edit was made before that was said
+
+    response = restore(judge, complete_hearing, 1, now["version"])
+
+    assert response.status_code == 200, response.text
+    assert texts(response.json(), tag) == texts(view(judge, complete_hearing, 1).json(), tag)
+    assert response.json()["blocks"][tag]["source_changed"] is False
+
+
 def test_a_question_the_version_did_not_have_keeps_its_answer(judge, jurisdiction_db, history):
     """An answer to a question the template asks since the version was made is left as Details has it."""
     hearing_id, _ = history
@@ -1496,6 +1516,53 @@ def test_create_version_keeps_a_version_when_only_what_was_dictated_under_an_edi
     assert made.status_code == 200, made.text
     assert (made.json()["version_number"], made.json()["created"]) == (3, True)
     assert versions(jurisdiction_db)[-1].kind == "saved"
+
+
+def test_create_version_is_activity_in_the_hearing(judge, template, jurisdiction_db, complete_hearing, clock):
+    """Copilot review: keeping a version is a write in the hearing, so it moves its last activity, as every write does."""
+    assert edit(judge, complete_hearing, dictated_tag(template), ["Mine."], 1).status_code == 200
+    clock.advance(120)
+    with Session(jurisdiction_db) as session:  # last active a day before this test's clock
+        hearing = session.get(Hearing, complete_hearing)
+        hearing.last_activity_at = clock() - timedelta(days=1)
+        session.add(hearing)
+        session.commit()
+
+    assert create(judge, complete_hearing).json()["created"] is True
+
+    with Session(jurisdiction_db) as session:
+        hearing = session.get(Hearing, complete_hearing)
+        assert hearing.last_activity_at is not None
+        assert hearing.last_activity_at.replace(tzinfo=None) == clock().replace(tzinfo=None)
+
+
+def test_create_version_of_a_ready_decision_that_has_changed_since_puts_it_back_to_draft(
+    judge, jurisdiction_db, complete_hearing
+):
+    """Copilot review: as on every other write, a ready decision whose document is no longer the one marked ready (Details
+    changed since) is a draft again when a version of it is kept, so the list and the decision agree."""
+    ready = status(judge, complete_hearing, "ready", 1)
+    assert ready.status_code == 200, ready.text
+    set_workspace(jurisdiction_db, complete_hearing, values={**VALUES, "Party1": "B Jones"})
+
+    made = create(judge, complete_hearing)
+
+    assert made.status_code == 200, made.text
+    assert made.json()["state"] == "draft"
+    row = stored_row(jurisdiction_db, complete_hearing)
+    assert (row.status, row.ready_hash) == ("draft", None)
+
+
+def test_create_version_of_a_ready_decision_that_has_not_changed_keeps_it_ready(
+    judge, jurisdiction_db, complete_hearing
+):
+    ready = status(judge, complete_hearing, "ready", 1)
+    assert ready.status_code == 200, ready.text
+
+    made = create(judge, complete_hearing)
+
+    assert made.status_code == 200, made.text
+    assert stored_row(jurisdiction_db, complete_hearing).status == "ready"
 
 
 def test_create_version_puts_the_decisions_gap_count_right(judge, template, jurisdiction_db, complete_hearing):

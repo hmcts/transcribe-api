@@ -2127,10 +2127,13 @@ def create_version(
         raise _changed(session, record, user, jurisdiction)
     document = _with_state(session, built, row)
     snapshot = _snapshot(built, row.edits or {}, row.quotes or [])
-    # The list reads the decision's gaps from the row: Details may have filled or cleared one since its last save.
-    session.execute(
-        sa_update(HearingDecision).where(col(HearingDecision.id) == row.id).values(gap_count=len(built.document.gaps))
-    )
+    # The list reads the decision's gaps from the row: Details may have filled or cleared one since its last save. A
+    # ready decision whose document is no longer the one marked ready goes back to draft, as on any other write (the page
+    # reads it as draft already, so ``revision`` still need not be raised).
+    values: dict[str, Any] = {"gap_count": len(built.document.gaps)}
+    if row.status == READY and built.hash != row.ready_hash:
+        values.update(status=DRAFT, ready_hash=None)
+    session.execute(sa_update(HearingDecision).where(col(HearingDecision.id) == row.id).values(**values))
     working = _working(session, row)
     if working is not None:
         # What Details and Notes changed since its last save (the words, an answer, what was dictated under a box) is
@@ -2164,6 +2167,7 @@ def create_version(
                 content_hash=built.hash,
             )
         )
+    hearings.touch_activity(session, record.id, now)  # a version kept is activity in the hearing, as every write is
     try:
         session.commit()
     except IntegrityError:  # pragma: no cover - the row is locked, so no other write can take the number
@@ -2535,7 +2539,9 @@ def restore_version(
             as_fallback = _without_trailing(words, _quotes_printed_under(snapshot_before, old_blocks, tag, tag))
             if _edit_for(made, tag, as_fallback, None, moment, inline=False) is None:
                 own_words = as_fallback
-        edit = _edit_for(made, tag, own_words, kept.get(tag) or (row.edits or {}).get(tag), moment, inline=False)
+        # Made from the dictation as it is now (no warning until it changes): the box's edit before the restore, which
+        # this replaces, is not where these words came from, so its ``base_hash`` is not kept.
+        edit = _edit_for(made, tag, own_words, None, moment, inline=False)
         if edit is None:
             kept.pop(tag, None)
         else:
