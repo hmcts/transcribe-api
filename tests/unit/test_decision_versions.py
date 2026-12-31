@@ -718,6 +718,36 @@ def test_a_quote_under_a_box_stays_a_quote_when_the_box_gets_the_versions_words(
     assert "quotes_inline" not in stored_row(jurisdiction_db, complete_hearing).edits[tag]
 
 
+def test_a_box_whose_edit_comes_back_from_the_version_keeps_its_reworded_quote(
+    judge, template, jurisdiction_db, complete_hearing, clock
+):
+    """Copilot review: the version's own edit of a box (a quote reworded in it, ``quotes_inline``) comes back as it was;
+    it is not made again, so the quote is not printed a second time under the reworded words."""
+    tag = dictated_tag(template)
+    set_quotes(jurisdiction_db, complete_hearing, [quote(1, tag=tag)])
+    current = get(judge, complete_hearing).json()
+    words = [p["text"] for p in current["blocks"][tag]["paragraphs"]]
+    reworded = [*words[:-1], "The appellant agreed (reworded)."]
+    two = edit(judge, complete_hearing, tag, reworded, current["version"])
+    assert two.status_code == 200, two.text
+    assert stored_row(jurisdiction_db, complete_hearing).edits[tag].get("quotes_inline") == ["q1"]
+    # A second quote that the version also holds, placed under this box (moved here from a box the template lost).
+    edit_snapshot(jurisdiction_db, 2, lambda snapshot: snapshot["quotes"].append(quote(2, tag=tag)))
+    clock.advance(120)
+    three = edit(judge, complete_hearing, tag, ["Something else."], two.json()["version"])
+    assert three.status_code == 200, three.text
+    clock.advance(120)
+
+    response = restore(judge, complete_hearing, 2, three.json()["version"])
+
+    assert response.status_code == 200, response.text
+    printed = texts(response.json(), tag)
+    assert printed[: len(reworded)] == reworded
+    assert sum("Quoted words 1" in text for text in printed) == 0  # reworded, not printed again
+    assert sum("Quoted words 2" in text for text in printed) == 1  # the moved one, under the box
+    assert stored_row(jurisdiction_db, complete_hearing).edits[tag].get("quotes_inline") == ["q1"]
+
+
 def test_a_box_the_version_could_edit_that_the_template_no_longer_has_is_named(judge, jurisdiction_db, history):
     """Copilot review: a box with no edit of its own is not dropped without a line either."""
     hearing_id, _ = history
@@ -1194,6 +1224,15 @@ def test_nothing_the_judge_wrote_is_in_the_logs_the_audit_rows_or_the_lines_of_a
 
 
 # --- the pure helpers ----------------------------------------------------------------------------------------------------------
+
+
+def test_without_trailing_takes_off_only_the_quotes_printed_at_the_end():
+    """Copilot review: a paragraph of the box's own that reads as a quote does stays (and so does its count)."""
+    quoted = "Appellant said: “Yes.”"
+    assert decisions._without_trailing(["Mine.", quoted], [quoted]) == ["Mine."]
+    assert decisions._without_trailing([quoted, "Mine.", quoted], [quoted]) == [quoted, "Mine."]
+    assert decisions._without_trailing(["Mine."], [quoted]) == ["Mine."]
+    assert decisions._without_trailing(["A", "q1", "q2"], ["q1", "q2"]) == ["A"]
 
 
 def test_quote_line_is_made_only_when_the_quoted_passages_change():

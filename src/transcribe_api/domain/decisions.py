@@ -2013,6 +2013,16 @@ class RestoreChange:
     answers: dict[str, Any] = field(default_factory=dict)
 
 
+def _without_trailing(words: list[str], quoted: list[str]) -> list[str]:
+    """``words`` without the quote paragraphs printed at their end: each of ``quoted`` (in the order printed) that the last
+    paragraphs are, matched from the end, one paragraph each. A paragraph of the box's own with a quote's words stays."""
+    end = len(words)
+    for text in reversed(quoted):
+        if end > 0 and words[end - 1] == text:
+            end -= 1
+    return words[:end]
+
+
 def _edit_words(edit: Any) -> list[str] | None:
     paragraphs = edit.get("paragraphs") if isinstance(edit, dict) else None
     if not isinstance(paragraphs, list):
@@ -2136,6 +2146,7 @@ def restore_version(
         elif _edit_words(edit) is not None:
             kept[tag] = copy.deepcopy(edit)
     quotes = copy.deepcopy(snapshot_before.get("quotes") or [])
+    snapshot_edits = set(kept)
 
     # The text: every box the version had that prints other words now is given the version's words.
     made = _build(session, record, user, jurisdiction, row, edits=kept, quotes=quotes)
@@ -2175,10 +2186,14 @@ def restore_version(
         words = [p.get("text", "") if isinstance(p, dict) else "" for p in paragraphs]
         if words == [p.text for p in _current_paragraphs(block)]:
             continue
-        # The quotes the box prints under it now stay quotes (a quote moved here from a box the template lost, too):
-        # the version's words without them are the box's own.
-        under = {decision_preview.quote_text(q) for q in made.document.quotes if q.id in made.quoted.get(tag, [])}
-        own_words = [w for w in words if w not in under]
+        if tag in snapshot_edits:
+            # The version's own edit of this box is back already (with any quotes reworded in it): it prints what the
+            # version printed; a quote moved under it since prints under it, as a quote.
+            continue
+        # The quotes the box prints under it stay quotes (a quote moved here from a box the template lost, too): the
+        # version printed its quotes after its own words, so only those last paragraphs are taken off.
+        under = [decision_preview.quote_text(q) for q in made.document.quotes if q.id in made.quoted.get(tag, [])]
+        own_words = _without_trailing(words, under)
         edit = _edit_for(made, tag, own_words, kept.get(tag) or (row.edits or {}).get(tag), moment, inline=False)
         if edit is None:
             kept.pop(tag, None)
