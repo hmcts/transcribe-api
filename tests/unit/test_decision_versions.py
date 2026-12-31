@@ -1532,6 +1532,23 @@ def test_create_version_read_with_the_hearings_old_template_never_moves_the_deci
     assert versions(jurisdiction_db)[-1].kind == "saved"
 
 
+def test_a_first_details_save_that_lands_while_create_version_starts_the_decision_is_409_and_nothing_is_kept(
+    judge, template, jurisdiction_db, et, monkeypatch
+):
+    """Copilot review: with no decision and no workspace, a first Details save can commit after the first check for one.
+    The check is made again once the decision is inserted and the hearing row held: version 1 is not kept with the
+    answers as they were before that save; the answer is 409 and nothing is written."""
+    hearing_id = store.make_hearing(jurisdiction_db, et, template, workspace=False)
+    checks = iter([False, True])  # none at the first check; the first Details save has landed by the second
+    monkeypatch.setattr(hearings, "workspace_exists", lambda *_args: next(checks))
+
+    made = create(judge, hearing_id)
+
+    assert made.status_code == 409, made.text
+    assert made.json()["detail"]["code"] == "decision_changed"
+    assert rows(jurisdiction_db) == (0, 0)
+
+
 def test_create_version_holds_the_hearing_only_once_a_decision_is_there(
     judge, template, jurisdiction_db, et, monkeypatch
 ):
@@ -1552,7 +1569,8 @@ def test_create_version_holds_the_hearing_only_once_a_decision_is_there(
     assert edit(judge, hearing_id, dictated_tag(template), ["Mine."], 1).status_code == 200
     assert create(judge, hearing_id).json()["created"] is True
 
-    assert calls == [False, True]
+    # Starting it: read unheld, then held once the decision is inserted; with a decision: held after its row.
+    assert calls == [False, True, True]
 
 
 def test_a_restore_read_with_the_hearings_old_template_follows_the_one_it_has_now(

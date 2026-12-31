@@ -2106,6 +2106,16 @@ def create_version(
             session.flush()  # the unique hearing_id is checked here
             session.add(first)
             _make_durable(session, record.id, started_at)
+            # The hearing row is held now (after the insert, as every first decision write takes it), so the workspace
+            # and the pin are checked again under it: a first Details or Notes save takes this row before it inserts the
+            # workspace, so one that got in since the check above is seen here, and a later one waits for this commit.
+            held = hearings.lock_template_pin(session, record)
+            if (not had_workspace and hearings.workspace_exists(session, record.id)) or (
+                held.template_id,
+                held.template_revision,
+            ) != (record.template_id, record.template_revision):
+                session.rollback()
+                raise _changed(session, record, user, jurisdiction)
             session.commit()
         except IntegrityError:
             session.rollback()
