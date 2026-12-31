@@ -1549,6 +1549,48 @@ def test_a_first_details_save_that_lands_while_create_version_starts_the_decisio
     assert rows(jurisdiction_db) == (0, 0)
 
 
+def test_a_first_create_version_answers_with_the_decision_as_it_held_it_not_a_save_made_after(
+    judge, template, jurisdiction_db, et
+):
+    """Copilot review: the answer is made before the commit lets the rows go, so a save another tab makes right after it
+    is not read into it: the page never gets that save's token with this text, and cannot overwrite it."""
+    from sqlalchemy import update as sa_update
+    from sqlmodel import Session as ModelSession
+
+    hearing_id = store.make_hearing(jurisdiction_db, et, template)
+    saved_since = []
+
+    def another_tab_saves(session):
+        if saved_since or stored_row_or_none(jurisdiction_db, hearing_id) is None:
+            return
+        saved_since.append(True)
+        with Session(jurisdiction_db) as other:
+            other.execute(
+                sa_update(HearingDecision)
+                .where(HearingDecision.hearing_id == hearing_id)
+                .values(revision=HearingDecision.revision + 1)
+            )
+            other.commit()
+
+    event.listen(ModelSession, "after_commit", another_tab_saves)
+    try:
+        made = create(judge, hearing_id)
+    finally:
+        event.remove(ModelSession, "after_commit", another_tab_saves)
+
+    assert made.status_code == 200, made.text
+    assert (made.json()["version_number"], made.json()["created"]) == (1, True)
+    assert made.json()["version"] == 1  # the decision as this request held it
+    assert (
+        stored_row(jurisdiction_db, hearing_id).revision == 2
+    )  # the other tab's save, which a save on 1 is refused by
+
+
+def stored_row_or_none(engine, hearing_id):
+    with Session(engine) as session:
+        return session.exec(select(HearingDecision).where(HearingDecision.hearing_id == hearing_id)).first()
+
+
 def test_create_version_holds_the_hearing_only_once_a_decision_is_there(
     judge, template, jurisdiction_db, et, monkeypatch
 ):

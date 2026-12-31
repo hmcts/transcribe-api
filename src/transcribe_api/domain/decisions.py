@@ -2128,6 +2128,9 @@ def create_version(
             ) != (record.template_id, record.template_revision):
                 session.rollback()
                 raise _changed(session, record, user, jurisdiction)
+            # The answer is made while the rows are still held: read after the commit, it could pair this text with the
+            # token of a save another tab made since, and the page would then overwrite that save.
+            document = _with_state(session, built, row)
             session.commit()
         except IntegrityError:
             session.rollback()
@@ -2135,8 +2138,7 @@ def create_version(
                 raise Refused(404, "hearing_not_found", "Hearing not found") from None
             # Another request started it meanwhile (a first save, say, into a working version): kept as any other.
             return create_version(session, record, user, jurisdiction)
-        session.refresh(row)
-        return CreatedVersion(_with_state(session, built, row), 1, True)
+        return CreatedVersion(document, 1, True)
     if row.status == ISSUED:
         number = row.version
         document = _issued_document(session, row)
