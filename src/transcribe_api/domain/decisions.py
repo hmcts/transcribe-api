@@ -1378,6 +1378,16 @@ def _write_version(
     ``revision``, so a tab that read before it is refused; a lost race is 409 ``decision_changed``."""
     expected = row.version
     token = row.revision
+    if (
+        values.get("status", row.status) == READY
+        and "ready_workspace_mark" not in values
+        and row.ready_workspace_mark is not None
+        and row.ready_workspace_mark == token
+    ):
+        # Still ready after this write (a reset that prints the same words, a template move): the workspace revision the
+        # ready mark checked still stands, so the mark moves on with the decision's revision, or the list would stop
+        # trusting it (``decision_summaries``) and fall back to times that miss a Details save made before this write.
+        values = {**values, "ready_workspace_mark": token + 1}
     updated = session.execute(
         sa_update(HearingDecision)
         .where(col(HearingDecision.id) == row.id, col(HearingDecision.revision) == token)

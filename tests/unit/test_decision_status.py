@@ -200,6 +200,31 @@ def test_marking_ready_again_records_the_mark_again_after_an_older_pods_write(ju
     assert _listed(jurisdiction_db, complete_hearing) == "ready"
 
 
+def test_a_write_that_keeps_the_decision_ready_carries_the_ready_mark_forward(
+    judge, complete_hearing, template, jurisdiction_db, as_admin
+):
+    """Copilot review (DIAAT-542): a write that leaves the decision ready (here the template pin moving, at an edit) raises
+    ``revision``; the mark moves with it, so the list still trusts the workspace revision the ready mark checked, and a
+    Details save made before that write still reads drafting (by the times alone it would read ready)."""
+    status(judge, complete_hearing, "ready", 1)
+    with Session(jurisdiction_db) as session:
+        _save_workspace_again(session, complete_hearing, datetime.now(UTC) - timedelta(hours=1))
+        session.commit()
+    assert _listed(jurisdiction_db, complete_hearing) == "draft"
+    _hearing_on_a_new_template_version(judge, template, jurisdiction_db, as_admin, complete_hearing)
+
+    moved = judge.put(
+        f"/api/decisions/{complete_hearing}/blocks/{dictated_tag(template)}",
+        content=json.dumps({"paragraphs": ["Mine."], "version": 2}),
+        headers=store.OCTET,
+    )
+
+    assert moved.status_code == 409, moved.text  # the pin moved first, the decision still ready
+    row = stored_row(jurisdiction_db, complete_hearing)
+    assert (row.status, row.revision, row.ready_workspace_mark) == ("ready", 3, 3)
+    assert _listed(jurisdiction_db, complete_hearing) == "draft"
+
+
 def test_a_workspace_cleared_after_the_ready_mark_reads_drafting(judge, complete_hearing, jurisdiction_db):
     """Copilot review (DIAAT-542): clearing the workspace removes the answers the mark checked, so the list says
     drafting; and the decision can't be marked ready again until they are filled in."""
