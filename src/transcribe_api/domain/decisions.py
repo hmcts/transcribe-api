@@ -2141,9 +2141,21 @@ def restore_version(
             continue
         if old.get("state") is None or not isinstance(paragraphs, list):
             continue
-        words = [p.get("text", "") if isinstance(p, dict) else "" for p in paragraphs]
         if old.get("state") in ("gap", "empty_dictated"):
-            words = words[1:]  # the placeholder is not words: the version printed nothing of its own here
+            # The version printed nothing of its own here (a placeholder, and any quotes under it, which come back as
+            # quotes). The box's own words go back to none: an edit with no words, which leaves the box empty and its
+            # gap in place (the decision stays incomplete, as it was), never the quotes taken as words.
+            current = _current_paragraphs(block)
+            own = current[: len(current) - len(made.extras.get(tag, []))]
+            if block.state in ("gap", "empty_dictated") or not any(p.text.strip() for p in own):
+                continue
+            kept[tag] = {
+                "paragraphs": [],
+                "edited_at": _iso(moment),
+                "base_hash": derived_hash([p.text for p in made.derived.get(tag, [])]),
+            }
+            continue
+        words = [p.get("text", "") if isinstance(p, dict) else "" for p in paragraphs]
         if words == [p.text for p in _current_paragraphs(block)]:
             continue
         edit = _edit_for(made, tag, words, kept.get(tag) or (row.edits or {}).get(tag), moment)

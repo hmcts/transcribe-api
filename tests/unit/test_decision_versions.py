@@ -653,6 +653,39 @@ def test_a_box_the_version_had_nothing_in_prints_nothing_after_the_restore(judge
     assert workspace_of(jurisdiction_db, hearing_id)[1] == transcript_before
 
 
+def test_a_box_the_version_had_empty_under_a_quote_stays_a_gap_with_its_quote(
+    judge, template, jurisdiction_db, complete_hearing, clock
+):
+    """Copilot review: the quote under an empty box comes back as a quote, never as the box's words, so the box is still
+    empty and the decision still incomplete (it can't be marked ready by a restore)."""
+    tag = dictated_tag(template)
+    first = quote(1, tag=tag)
+    set_quotes(jurisdiction_db, complete_hearing, [first])
+    two = edit(judge, complete_hearing, "Jurisdiction", ["ET (Employment Tribunals)"], 1)
+    assert two.status_code == 200, two.text
+
+    def nothing_dictated_then(snapshot):
+        block = snapshot["document"]["blocks"][tag]
+        block["state"] = "empty_dictated"
+        block["paragraphs"] = [
+            {"text": "[Judgment text: nothing dictated yet]"},
+            {"text": "Appellant said: “Quoted words 1”"},
+        ]
+
+    edit_snapshot(jurisdiction_db, 2, nothing_dictated_then)
+    clock.advance(120)
+
+    response = restore(judge, complete_hearing, 2, two.json()["version"])
+
+    assert response.status_code == 200, response.text
+    document = response.json()
+    assert document["blocks"][tag]["state"] == "empty_dictated"
+    assert any(gap["tag"] == tag for gap in document["gaps"])
+    assert [q["id"] for q in document["quotes"]] == ["q1"]
+    stored_edit = stored_row(jurisdiction_db, complete_hearing).edits[tag]
+    assert stored_edit["paragraphs"] == [] and "quotes_inline" not in stored_edit
+
+
 def test_a_box_the_version_could_edit_that_the_template_no_longer_has_is_named(judge, jurisdiction_db, history):
     """Copilot review: a box with no edit of its own is not dropped without a line either."""
     hearing_id, _ = history
