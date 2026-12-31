@@ -15,6 +15,7 @@ the audit rows or the lines. The flag and production guards are the parametrised
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import logging
 from datetime import UTC, datetime, timedelta
@@ -1500,6 +1501,35 @@ def test_create_version_after_the_hearings_template_moved_moves_the_pin_first_an
     assert detail["code"] == "decision_changed"
     assert detail["document"]["template"]["revision"] == new  # the judge reads it under the new one first
     assert "saved" not in [v.kind for v in versions(jurisdiction_db)]
+
+
+def test_create_version_read_with_the_hearings_old_template_never_moves_the_decision_back_to_it(
+    judge, template, jurisdiction_db, complete_hearing, as_admin, monkeypatch
+):
+    """Copilot review: the route reads the hearing before the locks are taken, so it may hold the template the hearing had
+    before another request moved it and the decision's pin. The pin is read again under the locks: the decision is not
+    moved back to the old template, and the version is kept under the new one."""
+    tag = dictated_tag(template)
+    assert edit(judge, complete_hearing, tag, ["Mine."], 1).status_code == 200
+    original, new = status_tests._hearing_on_a_new_template_version(
+        judge, template, jurisdiction_db, as_admin, complete_hearing
+    )
+    moved = create(judge, complete_hearing)  # moves the decision's pin to the new template (409, to read it first)
+    assert moved.status_code == 409, moved.text
+    assert stored_row(jurisdiction_db, complete_hearing).template_revision == new
+    real = decisions.create_version
+
+    def with_the_hearing_as_read_before(session, record, user, jurisdiction):
+        return real(session, dataclasses.replace(record, template_revision=original), user, jurisdiction)
+
+    monkeypatch.setattr(decisions, "create_version", with_the_hearing_as_read_before)
+
+    made = create(judge, complete_hearing)
+
+    assert made.status_code == 200, made.text
+    assert made.json()["template"]["revision"] == new
+    assert stored_row(jurisdiction_db, complete_hearing).template_revision == new
+    assert versions(jurisdiction_db)[-1].kind == "saved"
 
 
 def test_create_version_keeps_a_version_when_only_what_was_dictated_under_an_edited_box_changed(

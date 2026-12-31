@@ -2088,6 +2088,9 @@ def create_version(
     the page shows does not change, so a save the page has in flight is not refused."""
     had_workspace = hearings.lock_workspace(session, record.id, jurisdiction.id) is not None
     row = decision_row(session, record.id, lock=True)
+    # The hearing's template pin as it is now, held still: the one the route read may be older, and this request has no
+    # ``version`` to be refused on, so following that one could move the decision back to a template the hearing has left.
+    record = hearings.lock_template_pin(session, record)
     if row is None:
         # Started now, under the locks already held (a Details or Notes save waits for them): version 1, kept.
         built = _build(session, record, user, jurisdiction, None)
