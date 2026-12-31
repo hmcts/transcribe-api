@@ -1245,15 +1245,61 @@ def _working(session: Session, row: HearingDecision) -> HearingDecisionVersion |
     return newest
 
 
-def _joined_lines(working: HearingDecisionVersion, lines: list[str]) -> list[str]:
-    """The lines of the working version once a save is written into it: the ones it has, then this save's (made against
-    its snapshot, with each event's own wording: a reset, a quote, a status), each once. The working version's lines are
-    the record of what was done in it, in order."""
+_EDITED_PREFIX, _RESET_PREFIX = "Edited “", "Reset “"
+_RESET_TO_SOURCE_SUFFIX = "” to the filled-in text"
+# A working version's snapshot key: the boxes whose "Edited" line an event left out (a quote taken out of a box's text
+# changes its edit, and the event's own line says what happened), so the comparison made again leaves it out too.
+QUIET_EDITS = "quiet_edits"
+
+
+def _label_of(line: str, prefix: str) -> str:
+    return line[len(prefix) : -1]
+
+
+def _joined_lines(
+    session: Session,
+    row: HearingDecision,
+    working: HearingDecisionVersion,
+    lines: list[str],
+    snapshot: dict[str, Any],
+) -> list[str]:
+    """The lines of the working version once a save is written into it: the event lines it has and this save's (a quote,
+    a status, a restore, a reset to the filled-in text: what no comparison makes), then what changed since the version
+    before it, made again from the two snapshots (so a box dictated twice says its last count once). ``lines`` were made
+    against the working version's snapshot. The rules the events apply to the comparison are kept: an "Edited" line an
+    event left out stays out (``QUIET_EDITS``, written into ``snapshot``), and "Reset “L”" is not said again after
+    "Reset “L” to the filled-in text"."""
+    before = _version_row(session, row.id, working.number - 1)
+    base = before.snapshot if before is not None else None
+    step = decision_changes.summary_lines(working.snapshot, snapshot)
+    old_content = set(decision_changes.summary_lines(base, working.snapshot))
+    events = [str(line) for line in (working.summary or []) if str(line) not in old_content]
+    events += [line for line in lines if line not in step]
+    quiet = set((working.snapshot or {}).get(QUIET_EDITS) or [])
+    quiet |= {_label_of(line, _EDITED_PREFIX) for line in step if line.startswith(_EDITED_PREFIX) and line not in lines}
+    quiet -= {_label_of(line, _EDITED_PREFIX) for line in lines if line.startswith(_EDITED_PREFIX)}
+    snapshot[QUIET_EDITS] = sorted(quiet)
+    reset_to_source = {
+        line[len(_RESET_PREFIX) : -len(_RESET_TO_SOURCE_SUFFIX)]
+        for line in events
+        if line.startswith(_RESET_PREFIX) and line.endswith(_RESET_TO_SOURCE_SUFFIX)
+    }
+    content = [
+        line
+        for line in decision_changes.summary_lines(base, snapshot)
+        if not (line.startswith(_EDITED_PREFIX) and _label_of(line, _EDITED_PREFIX) in quiet)
+        and not (
+            line.startswith(_RESET_PREFIX) and line.endswith("”") and _label_of(line, _RESET_PREFIX) in reset_to_source
+        )
+    ]
+    if any(line.startswith(LINE_TEMPLATE_CHANGED) for line in content):
+        events = [line for line in events if line != LINE_TEMPLATE_CHANGED]  # the comparison names the change itself
     joined: list[str] = []
-    for line in [*(str(line) for line in (working.summary or [])), *lines]:
+    for line in [*events, *content]:
         if line not in joined:
             joined.append(line)
-    return joined
+    # Nothing left to say (the box's words were put back as they were): this save's own line says what it did.
+    return joined or list(lines)
 
 
 # The document's own record of when and by which save it was read: not what it says.
@@ -1262,7 +1308,7 @@ _READ_FIELDS = ("version", "saved_at", "issued_at", "state", "has_issued_version
 
 def _what_it_holds(snapshot: dict[str, Any] | None) -> dict[str, Any]:
     """A snapshot without the document's read fields, to compare what two snapshots hold."""
-    held = dict(snapshot or {})
+    held = {k: v for k, v in (snapshot or {}).items() if k != QUIET_EDITS}
     held["document"] = {k: v for k, v in (held.get("document") or {}).items() if k not in _READ_FIELDS}
     return held
 
@@ -1311,12 +1357,21 @@ def _write_version(
     try:
         working = None if new_version else _working(session, row)
         if working is not None:
-            working.summary = _joined_lines(working, lines)
+            working.summary = _joined_lines(session, row, working, lines, snapshot)
             working.snapshot, working.content_hash, working.created_datetime = snapshot, content_hash_, now
             session.add(working)
         else:
             newest = _version_row(session, row.id, expected)
             if not (only_if_changed and _same_content(newest, snapshot, content_hash_)):
+                # A new working version: the "Edited" lines this save's event left out stay out of it (``_joined_lines``).
+                step = decision_changes.summary_lines(newest.snapshot if newest is not None else None, snapshot)
+                quiet = {
+                    _label_of(line, _EDITED_PREFIX)
+                    for line in step
+                    if line.startswith(_EDITED_PREFIX) and line not in lines
+                }
+                if quiet:
+                    snapshot = {**snapshot, QUIET_EDITS: sorted(quiet)}
                 session.execute(
                     sa_update(HearingDecision).where(col(HearingDecision.id) == row.id).values(version=expected + 1)
                 )
@@ -2025,7 +2080,8 @@ def create_version(
         # What Details and Notes changed since its last save (the words, an answer, what was dictated under a box) is
         # written in before it is kept.
         if _what_it_holds(working.snapshot) != _what_it_holds(snapshot):
-            working.summary = _joined_lines(working, decision_changes.summary_lines(working.snapshot, snapshot))
+            lines = decision_changes.summary_lines(working.snapshot, snapshot)
+            working.summary = _joined_lines(session, row, working, lines, snapshot)
             working.snapshot, working.content_hash = snapshot, built.hash
         working.kind, working.created_datetime = KIND_SAVED, now
         number = working.number

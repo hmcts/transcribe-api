@@ -1277,7 +1277,7 @@ def test_saves_join_the_working_version_and_its_lines_describe_them(
     assert [(v.number, v.kind) for v in versions(jurisdiction_db)] == [(1, "started"), (2, "edit")]
     labels = {t: other_box.json()["blocks"][t]["label"] for t in (tag, "Jurisdiction")}
     working = versions(jurisdiction_db)[-1]
-    assert working.summary == [f"Edited “{labels[tag]}”", f"Edited “{labels['Jurisdiction']}”"]
+    assert working.summary == [f"Edited “{labels['Jurisdiction']}”", f"Edited “{labels[tag]}”"]
     assert [p["text"] for p in working.snapshot["edits"][tag]["paragraphs"]] == ["First, then more and more."]
     assert working.created_datetime.replace(tzinfo=UTC) == clock.now  # the time of the last save written into it
     row = stored_row(jurisdiction_db, complete_hearing)
@@ -1399,6 +1399,22 @@ def test_a_working_version_after_a_kept_one_keeps_each_events_own_line_and_says_
     other = later.json()["blocks"]["Jurisdiction"]["label"]
     assert [(v.number, v.kind) for v in versions(jurisdiction_db)][-1] == (3, "reset")
     assert versions(jurisdiction_db)[-1].summary == [f"Reset “{label}” to the filled-in text", f"Edited “{other}”"]
+
+
+def test_a_box_dictated_twice_in_the_working_version_says_its_last_count_once(
+    judge, template, jurisdiction_db, complete_hearing
+):
+    tag = dictated_tag(template)
+    token = edit(judge, complete_hearing, "Jurisdiction", ["ET (Employment Tribunals)"], 1).json()["version"]
+    for said in ("one two three", "one two three four"):
+        set_workspace(jurisdiction_db, complete_hearing, said=said)
+        saved = edit(judge, complete_hearing, "Jurisdiction", [f"ET {said}"], token)
+        assert saved.status_code == 200, saved.text
+        token = saved.json()["version"]
+
+    dictated = [line for line in versions(jurisdiction_db)[-1].summary if line.startswith("Dictated")]
+    label = get(judge, complete_hearing).json()["blocks"][tag]["label"]
+    assert dictated == [f"Dictated “{label}” (4 words)"]
 
 
 def test_the_same_hash_under_another_template_is_not_the_same_content():
@@ -1555,14 +1571,14 @@ def test_marking_ready_and_back_to_draft_with_a_working_version_join_its_lines(
     assert ready.status_code == 200, ready.text
     assert [(v.number, v.kind) for v in versions(jurisdiction_db)] == [(1, "started"), (2, "edit")]
     working = versions(jurisdiction_db)[-1]
-    assert working.summary == [f"Edited “{label}”", "Marked as ready"]
+    assert working.summary == ["Marked as ready", f"Edited “{label}”"]
     assert working.content_hash == stored_row(jurisdiction_db, complete_hearing).ready_hash
 
     back = status(judge, complete_hearing, "draft", ready.json()["version"])
 
     assert back.status_code == 200, back.text
     assert len(versions(jurisdiction_db)) == 2
-    assert versions(jurisdiction_db)[-1].summary == [f"Edited “{label}”", "Marked as ready", "Back to draft"]
+    assert versions(jurisdiction_db)[-1].summary == ["Marked as ready", "Back to draft", f"Edited “{label}”"]
 
 
 # --- the pure helpers ----------------------------------------------------------------------------------------------------------

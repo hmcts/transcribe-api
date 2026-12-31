@@ -778,6 +778,12 @@ def test_saving_the_box_with_its_quote_in_the_text_keeps_one_copy_and_removing_t
     assert [p["text"] for p in row.edits[tag]["paragraphs"]] == ["The claim succeeds in part."]
     assert versions(jurisdiction_db)[-1].summary == ["Removed the quote at 13:49"]  # no "Edited" line besides it
 
+    # A later save into the same working version makes the comparison again: the line stays out.
+    other = edit(judge, hearing_id, "Jurisdiction", ["ET (Employment Tribunals)"], removed.json()["version"])
+    assert other.status_code == 200, other.text
+    label = other.json()["blocks"]["Jurisdiction"]["label"]
+    assert versions(jurisdiction_db)[-1].summary == ["Removed the quote at 13:49", f"Edited “{label}”"]
+
 
 def test_a_quote_paragraph_the_judge_has_changed_is_theirs_and_stays_when_the_quote_is_taken_out(
     judge, template, jurisdiction_db, hearing

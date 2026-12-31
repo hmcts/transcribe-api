@@ -677,8 +677,7 @@ def test_edits_to_two_boxes_join_one_working_version_with_a_line_for_each(
     assert second.json()["version"] == 3
     assert [v.number for v in versions(jurisdiction_db)] == [1, 2]
     labels = {t: second.json()["blocks"][t]["label"] for t in (tag, "Jurisdiction")}
-    # The working version's lines are what was done in it, in order.
-    assert versions(jurisdiction_db)[1].summary == [f"Edited “{labels[tag]}”", f"Edited “{labels['Jurisdiction']}”"]
+    assert versions(jurisdiction_db)[1].summary == [f"Edited “{labels['Jurisdiction']}”", f"Edited “{labels[tag]}”"]
 
 
 @pytest.mark.parametrize("event", ["reset", "ready", "draft"])
@@ -758,7 +757,8 @@ def test_words_that_are_the_sources_own_end_the_edit_instead_of_keeping_an_edit_
     block = back.json()["blocks"][tag]
     assert (block["edited"], block["source_changed"]) == (False, False)
     assert stored_row(jurisdiction_db, complete_hearing).edits == {}
-    assert versions(jurisdiction_db)[-1].summary == [f"Edited “{block['label']}”", f"Reset “{block['label']}”"]
+    # The words put back as they were: nothing changed since the version before, and this save says what it did.
+    assert versions(jurisdiction_db)[-1].summary == [f"Reset “{block['label']}”"]
     assert versions(jurisdiction_db)[-1].snapshot["edits"] == {}
 
 
@@ -800,7 +800,7 @@ def test_a_reset_is_written_into_the_working_version_of_the_edit_before_it(
     assert [v.kind for v in versions(jurisdiction_db)] == ["started", "edit"]
     assert versions(jurisdiction_db)[-1].snapshot["edits"] == {}
     label = response.json()["blocks"][tag]["label"]
-    assert versions(jurisdiction_db)[-1].summary == [f"Edited “{label}”", f"Reset “{label}” to the filled-in text"]
+    assert versions(jurisdiction_db)[-1].summary == [f"Reset “{label}” to the filled-in text"]
     assert stored_row(jurisdiction_db, complete_hearing).edits == {}
 
 
