@@ -781,6 +781,27 @@ def test_a_question_the_template_no_longer_asks_is_named_in_a_line(judge, jurisd
     assert "Not restored: “Old question” is not in this template" in versions(jurisdiction_db)[-1].summary
 
 
+def test_a_ready_decision_restored_to_the_same_words_records_the_workspace_it_checked(judge, jurisdiction_db, history):
+    """Copilot review: a text-only restore that leaves the decision ready records the Details revision it checked, so
+    the list does not say drafting for a workspace saved before the restore."""
+    hearing_id, _ = history
+    ready = status(judge, hearing_id, "ready", get(judge, hearing_id).json()["version"])
+    assert ready.status_code == 200, ready.text
+    with Session(jurisdiction_db) as session:  # a Details save that changed nothing, after the ready mark
+        workspace = session.get(HearingWorkspace, hearing_id)
+        workspace.revision += 1
+        session.add(workspace)
+        session.commit()
+        assert decisions.decision_summaries(session, [hearing_id])[hearing_id].state == "draft"
+
+    response = restore(judge, hearing_id, 3, ready.json()["version"])
+
+    assert response.status_code == 200, response.text
+    assert response.json()["state"] == "ready" and response.json()["restored_answers"] == {}
+    with Session(jurisdiction_db) as session:
+        assert decisions.decision_summaries(session, [hearing_id])[hearing_id].state == "ready"
+
+
 def test_restoring_the_current_answers_writes_nothing_to_details(judge, jurisdiction_db, history):
     hearing_id, _ = history
     token = get(judge, hearing_id).json()["version"]

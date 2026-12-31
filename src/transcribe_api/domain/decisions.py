@@ -2184,9 +2184,12 @@ def restore_version(
     values: dict[str, Any] = {"edits": kept, "quotes": quotes, "gap_count": len(after.document.gaps)}
     if row.status == READY and after.hash != row.ready_hash:
         values.update(status=DRAFT, ready_hash=None)
-    elif row.status == READY and workspace_revision is not None:
-        # Still ready, and the restore saved Details: the list compares against this revision (DIAAT-542).
-        values["ready_workspace_revision"] = workspace_revision
+    elif row.status == READY:
+        # Still ready: the restore checked the whole decision against Details as they now are (held still since it
+        # began), so the list compares against this revision (DIAAT-542), the one it saved if it saved one.
+        values["ready_workspace_revision"] = (
+            workspace_revision if workspace_revision is not None else _workspace_revision(session, record.id)
+        )
     _write_version(
         session,
         record,
