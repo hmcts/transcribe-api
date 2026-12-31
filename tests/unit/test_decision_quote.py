@@ -127,6 +127,13 @@ def edit(client, hearing_id, tag: str, paragraphs: list[str], version: int | Non
     return client.put(f"/api/decisions/{hearing_id}/blocks/{tag}", content=body, headers=OCTET)
 
 
+def create(client, hearing_id) -> dict:
+    """ "Create version": the working version is kept, and the next save starts a new one (DIAAT-543)."""
+    response = client.post(f"/api/decisions/{hearing_id}/versions")
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
 def texts(document: dict, tag: str) -> list[str]:
     return [p["text"] for p in document["blocks"][tag]["paragraphs"]]
 
@@ -690,7 +697,9 @@ def test_an_issued_decision_refuses_to_add_or_remove_a_quote_and_repeats_are_ref
 # --- taking a quote out ------------------------------------------------------------------------------------------------------
 
 
-def test_taking_a_quote_out_removes_its_paragraph_and_writes_a_version(judge, template, jurisdiction_db, hearing):
+def test_taking_a_quote_out_removes_its_paragraph_and_is_written_into_the_working_version(
+    judge, template, jurisdiction_db, hearing
+):
     hearing_id, job = hearing
     tag = dictated_tag(template)
     first = quote(judge, hearing_id, job.id, "seg-1").json()
@@ -704,8 +713,13 @@ def test_taking_a_quote_out_removes_its_paragraph_and_writes_a_version(judge, te
     assert [q["segment_id"] for q in document["quotes"]] == ["seg-2"]
     assert texts(document, tag) == [*BASE, "Judge said: “I left at six.”"]
     assert document["version"] == both["version"] + 1
-    last = versions(jurisdiction_db)[-1]
-    assert (last.kind, last.summary) == ("quote", ["Removed the quote at 13:49"])
+    # the quotes and their removal are one working version (the first quote started the decision), its lines in order
+    assert [(v.number, v.kind) for v in versions(jurisdiction_db)] == [(1, "started"), (2, "quote")]
+    assert versions(jurisdiction_db)[-1].summary == [
+        "Quoted Witness at 13:49 under “Judgment text”",
+        "Quoted Judge at 15:00 under “Judgment text”",
+        "Removed the quote at 13:49",
+    ]
     assert [q["id"] for q in stored_row(jurisdiction_db, hearing_id).quotes] == [both["quotes"][1]["id"]]
     assert first["quotes"][0]["id"] == gone
 
@@ -755,6 +769,7 @@ def test_saving_the_box_with_its_quote_in_the_text_keeps_one_copy_and_removing_t
     assert stored_row(jurisdiction_db, hearing_id).edits[tag]["quotes_inline"] == [quoted["quotes"][0]["id"]]
     assert get(judge, hearing_id).json() == document
 
+    create(judge, hearing_id)  # the removal is then a version of its own, so its lines are its alone
     removed = unquote(judge, hearing_id, quoted["quotes"][0]["id"])
 
     assert texts(removed.json(), tag) == ["The claim succeeds in part."]
@@ -762,6 +777,12 @@ def test_saving_the_box_with_its_quote_in_the_text_keeps_one_copy_and_removing_t
     assert "quotes_inline" not in row.edits[tag]
     assert [p["text"] for p in row.edits[tag]["paragraphs"]] == ["The claim succeeds in part."]
     assert versions(jurisdiction_db)[-1].summary == ["Removed the quote at 13:49"]  # no "Edited" line besides it
+
+    # A later save into the same working version makes the comparison again: the line stays out.
+    other = edit(judge, hearing_id, "Jurisdiction", ["ET (Employment Tribunals)"], removed.json()["version"])
+    assert other.status_code == 200, other.text
+    label = other.json()["blocks"]["Jurisdiction"]["label"]
+    assert versions(jurisdiction_db)[-1].summary == ["Removed the quote at 13:49", f"Edited “{label}”"]
 
 
 def test_a_quote_paragraph_the_judge_has_changed_is_theirs_and_stays_when_the_quote_is_taken_out(
@@ -976,8 +997,10 @@ def test_restoring_a_version_puts_its_quotes_and_the_edit_that_holds_them_back_t
     hearing_id, job = hearing
     tag = dictated_tag(template)
     first = quote(judge, hearing_id, job.id, "seg-1").json()  # version 2
+    create(judge, hearing_id)
     paragraph = f"Witness said: “{SPEAKER_WORDS}”"
     edited = edit(judge, hearing_id, tag, ["Mine.", paragraph], first["version"]).json()  # version 3
+    create(judge, hearing_id)
     gone = unquote(judge, hearing_id, first["quotes"][0]["id"]).json()  # version 4
     assert (gone["quotes"], texts(gone, tag)) == ([], ["Mine."])
 
@@ -1055,7 +1078,9 @@ def test_nothing_a_speaker_said_is_in_the_logs_or_the_audit_rows(judge, jurisdic
     assert any(line.startswith("Quoted Witness at 13:49 under") for line in lines)
 
 
-def test_the_quote_version_is_never_joined_to_an_edit_save(judge, template, jurisdiction_db, hearing):
+def test_a_quote_and_the_edits_around_it_are_written_into_one_working_version(
+    judge, template, jurisdiction_db, hearing
+):
     hearing_id, job = hearing
     tag = dictated_tag(template)
     first = edit(judge, hearing_id, tag, ["Mine."], None).json()
@@ -1064,7 +1089,8 @@ def test_the_quote_version_is_never_joined_to_an_edit_save(judge, template, juri
 
     kinds = [v.kind for v in versions(jurisdiction_db)]
 
-    assert kinds == ["started", "edit", "quote", "edit"]
+    assert kinds == ["started", "edit"]
     assert (first["version"], quoted["version"], after["version"]) == (2, 3, 4)
-    version: HearingDecisionVersion = versions(jurisdiction_db)[2]
-    assert version.summary[0].startswith("Quoted Witness")
+    version: HearingDecisionVersion = versions(jurisdiction_db)[1]
+    assert any(line.startswith("Quoted Witness") for line in version.summary)
+    assert version.snapshot["edits"][tag]["paragraphs"][0]["text"] == "Mine, again."

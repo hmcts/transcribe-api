@@ -351,6 +351,9 @@
   "POST /api/decisions/{hearing_id}/status": [
     "hearing.own"
   ],
+  "POST /api/decisions/{hearing_id}/versions": [
+    "hearing.own"
+  ],
   "POST /api/decisions/{hearing_id}/versions/{number}/restore": [
     "hearing.own"
   ],

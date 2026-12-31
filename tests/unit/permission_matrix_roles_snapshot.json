@@ -325,6 +325,9 @@
   "POST /api/decisions/{hearing_id}/status": [
     "Judge"
   ],
+  "POST /api/decisions/{hearing_id}/versions": [
+    "Judge"
+  ],
   "POST /api/decisions/{hearing_id}/versions/{number}/restore": [
     "Judge"
   ],
