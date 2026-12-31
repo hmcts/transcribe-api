@@ -1439,24 +1439,53 @@ def test_the_quotes_a_version_printed_under_a_box_are_its_own_placement_not_toda
     assert decisions._quotes_printed_under(snapshot, blocks, "Evidence", None) == ["Witness said: “Words 1.”"]
 
 
-def test_create_version_keeps_the_working_version_when_another_request_starts_the_decision_first(
+def test_create_version_goes_on_with_the_decision_another_request_started_meanwhile(
     judge, template, jurisdiction_db, et, monkeypatch
 ):
     hearing_id = store.make_hearing(jurisdiction_db, et, template)
-    tag = dictated_tag(template)
-    original = decisions.start_decision
+    original = decisions._started
 
-    def a_first_save_lands_first(*args, **kwargs):
-        # The judge's first save starts the decision (version 1, and the save as working version 2) just before.
-        assert edit(judge, hearing_id, tag, ["Mine."], None).status_code == 200
-        return original(*args, **kwargs)
+    def another_request_starts_it_first(built, record, user, jurisdiction, now):
+        with Session(jurisdiction_db) as other:
+            theirs, first = original(built, record, user, jurisdiction, now)
+            other.add(theirs)
+            other.flush()
+            other.add(first)
+            other.commit()
+        return original(built, record, user, jurisdiction, now)
 
-    monkeypatch.setattr(decisions, "start_decision", a_first_save_lands_first)
+    monkeypatch.setattr(decisions, "_started", another_request_starts_it_first)
     made = create(judge, hearing_id)
 
+    # The one started meanwhile is the decision: nothing changed since its version 1, which is kept already.
     assert made.status_code == 200, made.text
-    assert (made.json()["version_number"], made.json()["created"]) == (2, True)
-    assert [(v.number, v.kind) for v in versions(jurisdiction_db)] == [(1, "started"), (2, "saved")]
+    assert (made.json()["version_number"], made.json()["created"]) == (1, False)
+    assert rows(jurisdiction_db) == (1, 1)
+
+
+def test_create_version_starts_nothing_when_a_first_workspace_save_lands_while_it_builds(
+    judge, template, jurisdiction_db, et, monkeypatch
+):
+    hearing_id = store.make_hearing(jurisdiction_db, et, template)
+    with Session(jurisdiction_db) as session:
+        held = session.get(HearingWorkspace, hearing_id)
+        copied = {c.name: getattr(held, c.name) for c in HearingWorkspace.__table__.columns}
+        session.delete(held)
+        session.commit()
+    original = decisions._build
+
+    def build_while_a_first_save_lands(*args, **kwargs):
+        with Session(jurisdiction_db) as other:
+            if other.get(HearingWorkspace, hearing_id) is None:
+                other.add(HearingWorkspace(**copied))
+                other.commit()
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(decisions, "_build", build_while_a_first_save_lands)
+    made = create(judge, hearing_id)
+
+    assert made.status_code == 409, made.text
+    assert rows(jurisdiction_db) == (0, 0)  # no decision started from what it read before the save
 
 
 def test_create_version_keeps_nothing_when_the_document_cannot_be_built(

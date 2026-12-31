@@ -2057,12 +2057,27 @@ def create_version(
     had_workspace = hearings.lock_workspace(session, record.id, jurisdiction.id) is not None
     row = decision_row(session, record.id, lock=True)
     if row is None:
-        session.rollback()
-        document, made = start_decision(session, record, user, jurisdiction)
-        if made:
-            return CreatedVersion(document, 1, True)  # started now: its version 1 is the one kept
-        # Another request started it meanwhile (a first save, say, into a working version): kept as any other.
-        return create_version(session, record, user, jurisdiction)
+        # Started now, under the locks already held (a Details or Notes save waits for them): version 1, kept.
+        built = _build(session, record, user, jurisdiction, None)
+        if not had_workspace and hearings.workspace_exists(session, record.id):
+            session.rollback()
+            raise _changed(session, record, user, jurisdiction)
+        started_at = _now()
+        row, first = _started(built, record, user, jurisdiction, started_at)
+        try:
+            session.add(row)
+            session.flush()  # the unique hearing_id is checked here
+            session.add(first)
+            _make_durable(session, record.id, started_at)
+            session.commit()
+        except IntegrityError:
+            session.rollback()
+            if decision_row(session, record.id) is None:
+                raise Refused(404, "hearing_not_found", "Hearing not found") from None
+            # Another request started it meanwhile (a first save, say, into a working version): kept as any other.
+            return create_version(session, record, user, jurisdiction)
+        session.refresh(row)
+        return CreatedVersion(_with_state(session, built, row), 1, True)
     if row.status == ISSUED:
         number = row.version
         document = _issued_document(session, row)
