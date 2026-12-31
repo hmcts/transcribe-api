@@ -761,6 +761,40 @@ def test_with_the_versions_template_unreadable_a_box_of_dictation_and_an_orphan_
     assert any("Dictated after the restore." in t for t in texts(get(judge, complete_hearing).json(), tag))
 
 
+def test_a_box_whose_quote_prints_elsewhere_since_a_template_change_is_not_made_an_edit(
+    judge, template, jurisdiction_db, complete_hearing, clock, monkeypatch
+):
+    """Copilot review: the version printed a quote under this box (its template's fallback box); today's template
+    places it elsewhere. The box's own words are its dictation as it prints now: it is not made an edit (which would
+    stop dictation coming into it), and the quote stays a quote."""
+    tag = dictated_tag(template)
+    monkeypatch.setattr(decisions, "_fallback_box_of", lambda *_args: tag)
+    # Today's template places that quote under no box (another box this template has, say).
+    monkeypatch.setattr(decisions.decision_preview, "quote_target", lambda _fields: None)
+    orphan = quote(1, tag="Gone")
+    printed = decisions.decision_preview.quote_text(decisions.Quote.model_validate(orphan))
+    dictated = texts(get(judge, complete_hearing).json(), tag)
+
+    def dictation_and_a_quote_under_it(snapshot):
+        snapshot["quotes"] = [orphan]
+        snapshot["document"]["blocks"][tag]["paragraphs"] = [{"text": t} for t in [*dictated, printed]]
+        snapshot["edits"].pop(tag, None)
+
+    edit_snapshot(jurisdiction_db, 1, dictation_and_a_quote_under_it)
+    clock.advance(120)
+    two = edit(judge, complete_hearing, tag, ["Words since."], 1)
+    assert two.status_code == 200, two.text
+    clock.advance(120)
+
+    response = restore(judge, complete_hearing, 1, two.json()["version"])
+
+    assert response.status_code == 200, response.text
+    assert tag not in (stored_row(jurisdiction_db, complete_hearing).edits or {})
+    assert [q["id"] for q in response.json()["quotes"]] == ["q1"]
+    set_workspace(jurisdiction_db, complete_hearing, said="Dictated after the restore.")
+    assert any("Dictated after the restore." in t for t in texts(get(judge, complete_hearing).json(), tag))
+
+
 def test_with_the_versions_fallback_box_unknown_a_box_of_the_judges_words_keeps_them_all(
     judge, template, jurisdiction_db, complete_hearing, clock, monkeypatch
 ):

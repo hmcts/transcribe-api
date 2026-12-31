@@ -1238,7 +1238,9 @@ def _edit_for(
     quoted = built.quoted.get(tag, [])
     quote_texts = [decision_preview.quote_text(q) for q in built.document.quotes if q.id in quoted]
     if not inline:
-        if tag in built.derived and clean == derived_texts:
+        # A box with no edit prints its sources' words as its own: those words back are no edit either (a quote placed
+        # elsewhere since a template change leaves the box's printed text different, but not its own words).
+        if clean == derived_texts:
             return None
         base = earlier.get("base_hash") if isinstance(earlier, dict) and earlier.get("base_hash") else None
         return {
@@ -2525,15 +2527,14 @@ def restore_version(
         # those last paragraphs are taken off. Which ones is the version's placement, not today's (a template change
         # may have moved a quote since): its own box's, and any whose box the version's template did not have.
         own_words = _without_trailing(words, _quotes_printed_under(snapshot_before, old_blocks, tag, fallback))
-        if fallback is None and tag not in kept:
+        if fallback is None:
             # The version's fallback box is not known. A box that printed its sources' words and then quotes that would
-            # have printed under it as the fallback held those quotes, not words of the judge's (what is left is the
-            # words the box prints now from its sources, so nothing of the judge's is taken off): it is not made an
-            # edit, and goes on following dictation.
-            printed_now = _current_paragraphs(block)
-            sources = [p.text for p in printed_now[: len(printed_now) - len(made.extras.get(tag, []))]]
-            if _without_trailing(words, _quotes_printed_under(snapshot_before, old_blocks, tag, tag)) == sources:
-                continue
+            # have printed under it as the fallback held those quotes, not words of the judge's: taken off only when
+            # what is left is the box's sources' words, so nothing of the judge's is lost; ``_edit_for`` then makes no
+            # edit, and the box goes on following dictation.
+            as_fallback = _without_trailing(words, _quotes_printed_under(snapshot_before, old_blocks, tag, tag))
+            if _edit_for(made, tag, as_fallback, None, moment, inline=False) is None:
+                own_words = as_fallback
         edit = _edit_for(made, tag, own_words, kept.get(tag) or (row.edits or {}).get(tag), moment, inline=False)
         if edit is None:
             kept.pop(tag, None)
