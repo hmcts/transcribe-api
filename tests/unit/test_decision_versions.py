@@ -650,6 +650,7 @@ def test_a_box_the_version_had_nothing_in_prints_nothing_after_the_restore(judge
     block = response.json()["blocks"][tag]
     assert [p["text"] for p in block["paragraphs"] if not p["text"].startswith("[")] == []
     assert block["edited"] is True
+    assert block["source_changed"] is False  # made from the dictation as it is now: no warning until it changes
     assert workspace_of(jurisdiction_db, hearing_id)[1] == transcript_before
 
 
@@ -684,6 +685,7 @@ def test_a_box_the_version_had_empty_under_a_quote_stays_a_gap_with_its_quote(
     assert [q["id"] for q in document["quotes"]] == ["q1"]
     stored_edit = stored_row(jurisdiction_db, complete_hearing).edits[tag]
     assert stored_edit["paragraphs"] == [] and "quotes_inline" not in stored_edit
+    assert document["blocks"][tag]["source_changed"] is False
 
 
 def test_a_box_the_version_could_edit_that_the_template_no_longer_has_is_named(judge, jurisdiction_db, history):

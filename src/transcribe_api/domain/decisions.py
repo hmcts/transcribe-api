@@ -2152,7 +2152,10 @@ def restore_version(
             kept[tag] = {
                 "paragraphs": [],
                 "edited_at": _iso(moment),
-                "base_hash": derived_hash([p.text for p in made.derived.get(tag, [])]),
+                # As a save makes it (``_edit_for``): the words the box's sources give, or its own words now.
+                "base_hash": derived_hash(
+                    [p.text for p in made.derived[tag]] if tag in made.derived else [p.text for p in own]
+                ),
             }
             continue
         words = [p.get("text", "") if isinstance(p, dict) else "" for p in paragraphs]
