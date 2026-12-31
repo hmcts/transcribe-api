@@ -936,6 +936,24 @@ def test_put_answers_refuses_when_a_workspace_appeared_since_the_caller_looked(j
         assert session.get(HearingWorkspace, hearing_id).form_data["template"]["values"]["Party1"] == "B Jones"
 
 
+def test_put_answers_refuses_a_workspace_that_appeared_before_locking_it(judge, jurisdiction_db, history, monkeypatch):
+    """Copilot review: the restore holds the hearing row by then, and a clear of the new workspace holds that workspace
+    while it waits for the hearing row: the workspace is refused before its row is locked, so the two never deadlock."""
+    hearing_id, _ = history
+
+    def never(*_args, **_kwargs):
+        raise AssertionError("the workspace that appeared was locked")
+
+    monkeypatch.setattr(hearings, "lock_workspace", never)
+    with Session(jurisdiction_db) as session:
+        record = hearings.find_hearing(session, hearing_id)
+        with pytest.raises(hearings.WorkspaceRaced):
+            hearings.put_answers(
+                session, record, record.user_id, record.jurisdiction_id, {"Party1": "C Brown"}, had_workspace=False
+            )
+        session.rollback()
+
+
 def test_a_first_details_save_made_during_a_restore_of_a_hearing_with_none_is_409(
     judge, template, jurisdiction_db, history, monkeypatch
 ):

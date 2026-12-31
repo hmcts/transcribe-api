@@ -18,6 +18,7 @@ from typing import Any
 from uuid import UUID
 
 import pytest
+from sqlalchemy import event
 from sqlmodel import Session, select
 
 from tests.unit import test_decision_store as store
@@ -44,6 +45,8 @@ judge_app = store.judge_app
 stored = store.stored
 
 ROUNDS = 5
+LOCK_TIMEOUT = "10s"
+STATEMENT_TIMEOUT = "30s"
 
 
 @pytest.fixture
@@ -55,6 +58,15 @@ def jurisdiction_db(fresh_postgres, monkeypatch):
     from transcribe_api.runtime import db_connection
 
     engine = fresh_postgres
+
+    @event.listens_for(engine, "connect")
+    def bounded(connection, _record):
+        # A request left waiting on a lock (a deadlock PostgreSQL did not see, say) fails within seconds, so the threads
+        # of ``at_once`` always end and a test reports the error instead of hanging.
+        with connection.cursor() as cursor:
+            cursor.execute(f"SET lock_timeout = '{LOCK_TIMEOUT}'; SET statement_timeout = '{STATEMENT_TIMEOUT}'")
+
+    engine.dispose()  # every connection from here on is opened with them
     monkeypatch.setattr(jurisdictions, "get_engine", lambda: engine)
     monkeypatch.setattr(db_connection, "get_engine", lambda: engine)
     monkeypatch.setattr(interface_dictation, "engine", engine)
@@ -64,6 +76,7 @@ def jurisdiction_db(fresh_postgres, monkeypatch):
     jurisdictions._jurisdiction_ids.clear()
     jurisdictions._jurisdiction_codes.clear()
     yield engine
+    event.remove(engine, "connect", bounded)
     content_loader.clear_cache()
     jurisdictions._jurisdiction_ids.clear()
     jurisdictions._jurisdiction_codes.clear()
@@ -71,7 +84,8 @@ def jurisdiction_db(fresh_postgres, monkeypatch):
 
 def at_once(*calls: Callable[[], Any]) -> list[Any]:
     """Run the calls together, each on its own thread (and so its own connection), released at the same moment. An
-    error in any (a deadlock is one) is raised here."""
+    error in any (a deadlock is one) is raised here. A call blocked on a lock ends with the connections' lock and
+    statement timeouts (``jurisdiction_db``), well before the wait here, so the pool always shuts down."""
     barrier = threading.Barrier(len(calls))
 
     def run(call: Callable[[], Any]) -> Any:
@@ -227,3 +241,12 @@ def test_deleting_the_hearing_racing_a_decision_save_both_finish(judge, template
         with Session(jurisdiction_db) as session:
             assert session.get(Hearing, hearing_id) is None
             assert session.exec(select(HearingDecision).where(HearingDecision.hearing_id == hearing_id)).first() is None
+
+
+def test_the_race_connections_give_up_on_a_lock_within_seconds(jurisdiction_db):
+    """Copilot review: so a blocked request ends and ``at_once`` never waits for ever on its threads."""
+    from sqlalchemy import text
+
+    with jurisdiction_db.connect() as connection:
+        assert connection.execute(text("SHOW lock_timeout")).scalar() == LOCK_TIMEOUT
+        assert connection.execute(text("SHOW statement_timeout")).scalar() == STATEMENT_TIMEOUT

@@ -1098,6 +1098,11 @@ def put_answers(
     (or gone) since is ``WorkspaceRaced`` too, as the caller compared answers it no longer holds. Returns the new revision;
     ``None`` when nothing changed."""
     moment = now or _now()
+    if had_workspace is False and workspace_exists(session, record.id):
+        # One appeared since the caller looked: refused before its row is locked. The caller holds the hearing row by
+        # now (a restore), and a clear of that new workspace holds it while it waits for the hearing row: locking it here
+        # would wait on that clear while it waits on the caller, a deadlock.
+        raise WorkspaceRaced
     workspace = lock_workspace(session, record.id, jurisdiction_id)
     if had_workspace is not None and (workspace is not None) != had_workspace:
         raise WorkspaceRaced
