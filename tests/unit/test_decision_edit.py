@@ -4,8 +4,8 @@ and ``reset_edit``) and the plain-words lines of a version (``domain/decision_ch
 
 On SQLite through the real application with a real uploaded template: unchanged paragraphs keep their runs, label and indent
 byte for byte and a changed one is plain text that keeps its label and indent; the first edit makes the stored decision;
-questions, issued decisions and bad text are refused and write nothing; two quick saves are one version and a save after
-61 seconds is two; a stale ``version`` is 409 with the current document; a reset follows the sources again; ``source_changed``
+questions, issued decisions and bad text are refused and write nothing; saves are written into the working version until
+the judge creates one (saving never makes a version by itself); a stale ``version`` is 409 with the current document; a reset follows the sources again; ``source_changed``
 follows the sources; nothing the judge wrote is in the logs, the audit rows or the version lines.
 """
 
@@ -21,6 +21,7 @@ from sqlmodel import Session, select
 
 from tests.unit import test_decision_status as status_tests
 from tests.unit import test_decision_store as store
+from tests.unit.test_decision_status import _version_dump
 from tests.unit.test_decision_store import (
     OCTET,
     SAID,
@@ -37,10 +38,10 @@ from tests.unit.test_decision_store import (
 from tests.unit.test_jurisdiction_templates_api import VALUES
 from transcribe_api.documents import decision_preview
 from transcribe_api.documents.content_lists import ContentList, Item
-from transcribe_api.documents.decision_model import Paragraph, ParagraphRun
+from transcribe_api.documents.decision_model import DecisionDocument, Paragraph, ParagraphRun
 from transcribe_api.documents.uploaded_templates import TemplateField
 from transcribe_api.domain import decision_changes, decisions, feature_flags
-from transcribe_api.domain.models_recording import HearingDecisionVersion, HearingWorkspace
+from transcribe_api.domain.models_recording import HearingDecision, HearingDecisionVersion, HearingWorkspace
 from transcribe_api.runtime import settings_dictation
 
 pytestmark = pytest.mark.real_jurisdictions
@@ -65,6 +66,13 @@ decision_audit = status_tests.decision_audit
 def edit(client, hearing_id, tag: str, paragraphs: list[str], version: int | None):
     body = json.dumps({"paragraphs": paragraphs, "version": version})
     return client.put(f"/api/decisions/{hearing_id}/blocks/{tag}", content=body, headers=OCTET)
+
+
+def create(client, hearing_id):
+    """ "Create version" (``POST /{h}/versions``): the working version is kept, and the next save starts a new one."""
+    response = client.post(f"/api/decisions/{hearing_id}/versions")
+    assert response.status_code == 200, response.text
+    return response
 
 
 def reset(client, hearing_id, tag: str, version: int | None = None):
@@ -495,17 +503,20 @@ def test_a_save_that_loses_the_compare_and_set_is_409_and_writes_nothing(
 ):
     """Another request wrote between this one's read and its write: the update matches no row."""
     tag = dictated_tag(template)
-    real = decisions._batchable
+    real = decisions._version_row
+    done: list[bool] = []
 
-    def another_write_got_in(session, row, user, now):
-        with Session(jurisdiction_db) as other:
-            current = other.get(type(row), row.id)
-            current.version, current.revision = row.version + 1, row.revision + 1
-            other.add(current)
-            other.commit()
-        return real(session, row, user, now)
+    def another_write_got_in(session, decision_id, number):
+        if not done:  # once, after the read and before the compare-and-set
+            done.append(True)
+            with Session(jurisdiction_db) as other:
+                current = other.get(HearingDecision, decision_id)
+                current.revision += 1
+                other.add(current)
+                other.commit()
+        return real(session, decision_id, number)
 
-    monkeypatch.setattr(decisions, "_batchable", another_write_got_in)
+    monkeypatch.setattr(decisions, "_version_row", another_write_got_in)
 
     response = edit(judge, complete_hearing, tag, ["Mine."], 1)
 
@@ -514,17 +525,17 @@ def test_a_save_that_loses_the_compare_and_set_is_409_and_writes_nothing(
     assert [v.number for v in versions(jurisdiction_db)] == [1]
 
 
-def test_a_tab_that_read_before_a_batched_save_is_refused_and_does_not_overwrite_it(
+def test_a_tab_that_read_before_a_save_into_the_working_version_is_refused_and_does_not_overwrite_it(
     judge, template, jurisdiction_db, complete_hearing, clock
 ):
-    """DIAAT-562: two tabs, the second save with a stale token is rejected, never silently overwritten, also in the 60
-    seconds after a save that was joined to the newest version (which adds no version row)."""
+    """DIAAT-562: two tabs, the second save with a stale token is rejected, never silently overwritten, also after a save
+    that was written into the working version (which adds no version row, DIAAT-543)."""
     tag = dictated_tag(template)
     first = edit(judge, complete_hearing, tag, ["From tab A."], 1).json()["version"]
     tab_b = get(judge, complete_hearing).json()["version"]  # tab B reads here
     assert tab_b == first
     clock.advance(2)
-    joined = edit(judge, complete_hearing, tag, ["From tab A, going on."], first)  # tab A's autosave, joined
+    joined = edit(judge, complete_hearing, tag, ["From tab A, going on."], first)  # tab A's autosave, into version 2
     assert [v.number for v in versions(jurisdiction_db)] == [1, 2]
     assert joined.json()["version"] != tab_b
     clock.advance(2)
@@ -543,7 +554,7 @@ def test_a_tab_that_read_before_a_batched_save_is_refused_and_does_not_overwrite
     assert (kept.status_code, texts(kept.json(), tag)) == (200, ["From tab B."])
 
 
-def test_a_reset_with_the_token_read_before_a_batched_save_is_refused(
+def test_a_reset_with_the_token_read_before_a_save_into_the_working_version_is_refused(
     judge, template, jurisdiction_db, complete_hearing, clock
 ):
     tag = dictated_tag(template)
@@ -596,10 +607,10 @@ def test_a_save_whose_version_number_was_taken_meanwhile_is_409_and_rolls_back_w
     assert (after.version, after.edits) == (1, {})
 
 
-# --- version batching (DA-12) ---------------------------------------------------------------------------------------------------------
+# --- the working version (DIAAT-543: saving never makes a version; the judge makes one) -----------------------------------------
 
 
-def test_two_quick_saves_are_one_version_and_a_save_after_61_seconds_is_two(
+def test_saves_are_written_into_the_working_version_until_the_judge_creates_one(
     judge, template, jurisdiction_db, complete_hearing, clock
 ):
     tag = dictated_tag(template)
@@ -607,31 +618,42 @@ def test_two_quick_saves_are_one_version_and_a_save_after_61_seconds_is_two(
     first = edit(judge, complete_hearing, tag, ["One."], 1)
     clock.advance(30)
     second = edit(judge, complete_hearing, tag, ["One. Two."], first.json()["version"])
-    after_one = [(v.number, v.kind, v.summary) for v in versions(jurisdiction_db)]
-    clock.advance(61)
+    clock.advance(3600)  # however long after: time alone never makes a version
     third = edit(judge, complete_hearing, tag, ["One. Two. Three."], second.json()["version"])
 
-    # the token goes up at every write, the batched one too; the number of the newest version only when one is added
+    # the token goes up at every write; the number of the newest version only when one is added
     assert (first.json()["version"], second.json()["version"], third.json()["version"]) == (2, 3, 4)
     label = first.json()["blocks"][tag]["label"]
-    assert after_one == [
-        (1, "started", [f"Draft started from “{template['name']}”"]),
-        (2, "edit", [f"Edited “{label}”"]),
-    ]
-    all_versions = versions(jurisdiction_db)
-    assert [(v.number, v.kind) for v in all_versions] == [(1, "started"), (2, "edit"), (3, "edit")]
-    # the batched version holds the latest words; the later one its own
-    assert [p["text"] for p in all_versions[1].snapshot["edits"][tag]["paragraphs"]] == ["One. Two."]
-    assert [p["text"] for p in all_versions[2].snapshot["edits"][tag]["paragraphs"]] == ["One. Two. Three."]
-    assert texts(all_versions[1].snapshot["document"], tag) == ["One. Two."]
-    assert all_versions[1].content_hash != all_versions[2].content_hash
+    started, working = versions(jurisdiction_db)
+    assert (started.number, started.kind, started.summary) == (
+        1,
+        "started",
+        [f"Draft started from “{template['name']}”"],
+    )
+    assert (working.number, working.kind, working.summary) == (2, "edit", [f"Edited “{label}”"])
+    # the working version holds the latest words, hash and time
+    assert [p["text"] for p in working.snapshot["edits"][tag]["paragraphs"]] == ["One. Two. Three."]
+    assert texts(working.snapshot["document"], tag) == ["One. Two. Three."]
+    assert working.content_hash == decisions.content_hash(DecisionDocument.model_validate(working.snapshot["document"]))
+    assert working.created_datetime.replace(tzinfo=UTC) == clock.now
     row = stored_row(jurisdiction_db, complete_hearing)
-    assert (row.version, row.revision) == (3, 4)
+    assert (row.version, row.revision) == (2, 4)
+
+    create(judge, complete_hearing)
+    clock.advance(1)
+    fourth = edit(judge, complete_hearing, tag, ["One. Two. Three. Four."], third.json()["version"])
+
+    assert fourth.status_code == 200, fourth.text
+    assert [(v.number, v.kind) for v in versions(jurisdiction_db)] == [(1, "started"), (2, "saved"), (3, "edit")]
+    kept, newest = versions(jurisdiction_db)[1:]
+    assert [p["text"] for p in kept.snapshot["edits"][tag]["paragraphs"]] == ["One. Two. Three."]  # kept as it was
+    assert [p["text"] for p in newest.snapshot["edits"][tag]["paragraphs"]] == ["One. Two. Three. Four."]
+    assert kept.content_hash != newest.content_hash
+    # "Create version" writes only the version's kind, not the decision row: the token the judge holds still holds
+    assert (stored_row(jurisdiction_db, complete_hearing).version, fourth.json()["version"]) == (3, 5)
 
 
-def test_the_window_is_60_seconds_from_the_last_save_so_steady_typing_is_one_version(
-    judge, template, jurisdiction_db, complete_hearing, clock
-):
+def test_steady_typing_is_one_working_version(judge, template, jurisdiction_db, complete_hearing, clock):
     tag = dictated_tag(template)
     version = 1
     for words in ("a", "a b", "a b c", "a b c d", "a b c d e"):
@@ -643,17 +665,7 @@ def test_the_window_is_60_seconds_from_the_last_save_so_steady_typing_is_one_ver
     assert stored_row(jurisdiction_db, complete_hearing).version == 2
 
 
-def test_exactly_60_seconds_still_joins_the_version(judge, template, jurisdiction_db, complete_hearing, clock):
-    tag = dictated_tag(template)
-    edit(judge, complete_hearing, tag, ["a"], 1)
-    clock.advance(60)
-
-    assert edit(judge, complete_hearing, tag, ["a b"], 2).status_code == 200
-
-    assert [v.number for v in versions(jurisdiction_db)] == [1, 2]
-
-
-def test_edits_to_two_boxes_in_the_window_are_one_version_with_a_line_for_each(
+def test_edits_to_two_boxes_join_one_working_version_with_a_line_for_each(
     judge, template, jurisdiction_db, complete_hearing, clock
 ):
     tag = dictated_tag(template)
@@ -669,7 +681,7 @@ def test_edits_to_two_boxes_in_the_window_are_one_version_with_a_line_for_each(
 
 
 @pytest.mark.parametrize("event", ["reset", "ready", "draft"])
-def test_any_other_event_always_adds_a_version_and_the_next_save_does_not_join_it(
+def test_a_reset_ready_or_back_to_draft_is_written_into_the_working_version_and_so_is_the_next_save(
     judge, template, jurisdiction_db, complete_hearing, clock, event
 ):
     tag = dictated_tag(template)
@@ -686,13 +698,17 @@ def test_any_other_event_always_adds_a_version_and_the_next_save_does_not_join_i
     saved = edit(judge, complete_hearing, tag, ["Two."], version)
 
     assert saved.json()["version"] == version + 1
-    assert [v.kind for v in versions(jurisdiction_db)][-2] in {"reset", "ready", "draft"}
-    assert versions(jurisdiction_db)[-1].kind == "edit"
+    assert [(v.number, v.kind) for v in versions(jurisdiction_db)] == [(1, "started"), (2, "edit")]
+    assert stored_row(jurisdiction_db, complete_hearing).version == 2
+    working = versions(jurisdiction_db)[-1]
+    assert [p["text"] for p in working.snapshot["edits"][tag]["paragraphs"]] == ["Two."]
+    if event != "reset":
+        assert "Marked as ready" in working.summary
+    if event == "draft":
+        assert "Back to draft" in working.summary
 
 
-def test_a_save_by_another_person_is_never_joined_to_this_ones_version(
-    judge, template, jurisdiction_db, complete_hearing, clock
-):
+def test_a_save_joins_the_working_version_whoever_made_it(judge, template, jurisdiction_db, complete_hearing, clock):
     tag = dictated_tag(template)
     edit(judge, complete_hearing, tag, ["One."], 1)
     with Session(jurisdiction_db) as session:
@@ -705,10 +721,14 @@ def test_a_save_by_another_person_is_never_joined_to_this_ones_version(
     saved = edit(judge, complete_hearing, tag, ["Two."], 2)
 
     assert saved.json()["version"] == 3
+    assert [v.number for v in versions(jurisdiction_db)] == [1, 2]
 
 
-def test_a_locked_version_is_never_joined(judge, template, jurisdiction_db, complete_hearing, clock):
+def test_an_edit_after_a_reopen_joins_the_reopened_version_and_the_issued_one_is_untouched(
+    judge, template, jurisdiction_db, complete_hearing, clock
+):
     status_tests.issue(judge, complete_hearing)
+    issued_before = _version_dump(jurisdiction_db, 2)
     reopened = status(judge, complete_hearing, "draft", 3)
     clock.advance(1)
 
@@ -716,8 +736,12 @@ def test_a_locked_version_is_never_joined(judge, template, jurisdiction_db, comp
 
     assert saved.status_code == 200
     assert saved.json()["version"] == 5
-    locked = [v for v in versions(jurisdiction_db) if v.locked]
-    assert [v.number for v in locked] == [3]
+    assert [(v.number, v.kind, v.locked) for v in versions(jurisdiction_db)] == [
+        (1, "started", False),
+        (2, "issued", True),
+        (3, "reopened", False),
+    ]
+    assert _version_dump(jurisdiction_db, 2) == issued_before
 
 
 def test_words_that_are_the_sources_own_end_the_edit_instead_of_keeping_an_edit_with_nothing_different(
@@ -740,11 +764,12 @@ def test_words_that_are_the_sources_own_end_the_edit_instead_of_keeping_an_edit_
 # --- reset ----------------------------------------------------------------------------------------------------------------------------
 
 
-def test_a_reset_removes_the_edit_and_makes_a_version_of_its_own(
+def test_a_reset_after_a_created_version_removes_the_edit_and_starts_a_new_working_version(
     judge, template, jurisdiction_db, complete_hearing, clock
 ):
     tag = dictated_tag(template)
     version = edit(judge, complete_hearing, tag, ["Mine."], 1).json()["version"]
+    create(judge, complete_hearing)
     clock.advance(1)
 
     response = reset(judge, complete_hearing, tag, version)
@@ -755,19 +780,27 @@ def test_a_reset_removes_the_edit_and_makes_a_version_of_its_own(
     assert (document["blocks"][tag]["edited"], document["blocks"][tag]["source_changed"]) == (False, False)
     assert document["version"] == 3
     assert stored_row(jurisdiction_db, complete_hearing).edits == {}
+    assert [(v.number, v.kind) for v in versions(jurisdiction_db)] == [(1, "started"), (2, "saved"), (3, "reset")]
     last = versions(jurisdiction_db)[-1]
-    assert (last.number, last.kind) == (3, "reset")
     assert last.summary == [f"Reset “{document['blocks'][tag]['label']}” to the filled-in text"]
+    assert versions(jurisdiction_db)[1].snapshot["edits"][tag]["paragraphs"] == [{"text": "Mine."}]  # kept
     assert response.headers["Cache-Control"] == "no-store"
 
 
-def test_a_reset_is_never_joined_to_the_edit_before_it(judge, template, jurisdiction_db, complete_hearing, clock):
+def test_a_reset_is_written_into_the_working_version_of_the_edit_before_it(
+    judge, template, jurisdiction_db, complete_hearing, clock
+):
     tag = dictated_tag(template)
     edit(judge, complete_hearing, tag, ["Mine."], 1)
 
-    reset(judge, complete_hearing, tag)  # no version sent: acts on the current one
+    response = reset(judge, complete_hearing, tag)  # no version sent: acts on the current one
 
-    assert [v.kind for v in versions(jurisdiction_db)] == ["started", "edit", "reset"]
+    assert (response.status_code, response.json()["version"]) == (200, 3)
+    assert [v.kind for v in versions(jurisdiction_db)] == ["started", "edit"]
+    assert versions(jurisdiction_db)[-1].snapshot["edits"] == {}
+    label = response.json()["blocks"][tag]["label"]
+    assert versions(jurisdiction_db)[-1].summary == [f"Reset “{label}” to the filled-in text"]
+    assert stored_row(jurisdiction_db, complete_hearing).edits == {}
 
 
 def test_after_a_reset_the_box_follows_its_source_again(judge, template, jurisdiction_db, complete_hearing):
@@ -1024,6 +1057,7 @@ def test_an_edit_can_be_reset_when_its_template_cannot_be_loaded(
     tag = dictated_tag(template)
     version = edit(judge, complete_hearing, tag, ["Mine."], 1).json()["version"]
     label = get(judge, complete_hearing).json()["blocks"][tag]["label"]
+    create(judge, complete_hearing)  # version 2 kept, so the reset is a version of its own
     clock.advance(1)
 
     def gone(*_args, **_kwargs):

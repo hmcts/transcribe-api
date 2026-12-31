@@ -528,7 +528,8 @@ def test_the_only_routes_under_api_decisions_are_the_stateless_ones_and_the_stor
     ``decision-5`` the stored decision (``GET`` and ``PUT /{hearing_id}``, ``GET /{hearing_id}/document``, ``POST
     /{hearing_id}/status``), ``decision-6`` the edit of a box (``PUT /{hearing_id}/blocks/{tag}``, ``DELETE
     /{hearing_id}/blocks/{tag}/edit``), ``decision-7`` the versions (``GET /{hearing_id}/versions``, ``GET
-    /{hearing_id}/versions/{number}``, ``POST /{hearing_id}/versions/{number}/restore``), ``decision-8`` the quotes (``POST
+    /{hearing_id}/versions/{number}``, ``POST /{hearing_id}/versions`` the judge's "Create version", ``POST
+    /{hearing_id}/versions/{number}/restore``), ``decision-8`` the quotes (``POST
     /{hearing_id}/quotes``, ``DELETE /{hearing_id}/quotes/{quote_id}``)."""
     from tests.unit.test_permission_matrix import routes_of
     from transcribe_api.api.app import create_app
@@ -546,6 +547,7 @@ def test_the_only_routes_under_api_decisions_are_the_stateless_ones_and_the_stor
         ("POST", "/api/decisions/preview"),
         ("POST", "/api/decisions/{hearing_id}/quotes"),
         ("POST", "/api/decisions/{hearing_id}/status"),
+        ("POST", "/api/decisions/{hearing_id}/versions"),
         ("POST", "/api/decisions/{hearing_id}/versions/{number}/restore"),
         ("PUT", "/api/decisions/{hearing_id}"),
         ("PUT", "/api/decisions/{hearing_id}/blocks/{tag}"),

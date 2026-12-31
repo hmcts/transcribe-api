@@ -765,6 +765,7 @@ STORE_ROUTES = [
     ("DELETE", "/api/decisions/{h}/blocks/Jurisdiction/edit", None),
     ("GET", "/api/decisions/{h}/versions", None),
     ("GET", "/api/decisions/{h}/versions/1", None),
+    ("POST", "/api/decisions/{h}/versions", None),
     ("POST", "/api/decisions/{h}/versions/1/restore", json.dumps({"version": 1})),
     (
         "POST",

@@ -16,9 +16,9 @@ is a SHA-256 of the canonical JSON of every block's paragraph texts, the quotes'
 **One rule for the status** (``set_status``): every route to ready or issued applies it on the server. ``ready`` needs no
 gaps; ``issued`` needs the effective state ``ready`` and the pinned template file to be retrievable (an issued decision
 must stay downloadable, D32). ``draft`` from ``ready`` clears the ready mark; ``draft`` from ``issued`` is the reopen
-(DA-13, provisional, D28): a new version that is a draft copy of the issued one, the issued version stays locked. Each
-transition writes one version row (``kind``, ``summary``) and, for ready, issue and reopen, one audit row (ids, states
-and counts only). The write is a compare-and-set on ``version``: a stale one is 409 ``decision_changed`` with the
+(DA-13, provisional, D28): a new version that is a draft copy of the issued one, the issued version stays locked. An issue
+and a reopen each add a version; ready and back to draft are written into the working version (see ``KEPT_KINDS``), and
+ready, issue and reopen each write one audit row (ids, states and counts only). The write is a compare-and-set on ``version``: a stale one is 409 ``decision_changed`` with the
 current document.
 
 **The issued version is locked.** An issued decision is read from its locked snapshot only and never from the hearing's
@@ -36,7 +36,7 @@ import json
 import logging
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID, uuid4
 
@@ -115,6 +115,15 @@ KIND_EDIT = "edit"
 KIND_RESET = "reset"
 KIND_RESTORED = "restored"
 KIND_QUOTE = "quote"
+# Made by the judge ("Create version"): the working version kept as it is from then on.
+KIND_SAVED = "saved"
+
+# Versions (agreed 2026-12-31): the judge makes one with "Create version"; saving does not. The newest version is the
+# working version while it is not kept: every save (an edit, a reset, a quote, a template move, ready or back to draft)
+# is written into it. A version is kept, and the next save starts a new working version, when the judge creates one
+# (``saved``), when the decision is started (``started``), and when it is issued (``locked``). A restore and a reopen of
+# an issued decision add a version of their own, so what was there before stays in the list.
+KEPT_KINDS = frozenset({KIND_STARTED, KIND_SAVED})
 
 # The plain-words lines of a version (``summary``). None holds a judge's text. The wording is provisional (D28, D24).
 LINE_READY = "Marked as ready"
@@ -128,7 +137,6 @@ LINE_RESET_TO_SOURCE = "Reset “{label}” to the filled-in text"
 MAX_PARAGRAPHS = 500
 MAX_PARAGRAPH_CHARS = 50_000
 MAX_EDIT_CHARS = 200_000
-BATCH_WINDOW = timedelta(seconds=60)
 
 # The version list and a restore (decision-7, DA-12). The wording is provisional (D24: the content area confirms it).
 VERSIONS_PAGE_SIZE = 50
@@ -889,8 +897,6 @@ def set_status(
         raise Refused(409, DECISION_ISSUED_CODE, "This decision is issued. Make a new version to change it.")
 
     now = _now()
-    expected = row.version
-    token = row.revision
     action: str | None = None
     locked = False
     pin_moved_only = False
@@ -990,7 +996,58 @@ def set_status(
             current_hash = built.hash
             snapshot = _snapshot(built, row.edits or {}, row.quotes or [])
 
-    # Compare and set: the row is changed only if nobody wrote since it was read (two tabs cannot both succeed).
+    if kind in (KIND_REOPENED, KIND_ISSUED):
+        # A version of its own: the issued one (locked), or the reopen's draft copy of it, so the issued one is kept.
+        _add_version(session, record, user, jurisdiction, row, values, kind, lines, locked, snapshot, current_hash, now)
+    else:
+        # Ready, back to draft, a template move: written into the working version; with none, a version only if the
+        # content changed (no version is made for a status alone).
+        _write_version(
+            session,
+            record,
+            user,
+            jurisdiction,
+            row,
+            values=values,
+            kind=kind,
+            lines=lines,
+            snapshot=snapshot,
+            content_hash_=current_hash,
+            now=now,
+            only_if_changed=True,
+        )
+    if pin_moved_only:
+        raise _changed(session, record, user, jurisdiction)
+    session.refresh(row)
+    if built is None:
+        assert fallback is not None
+        document = _document_after_reopen(session, record, user, jurisdiction, row, fallback)
+    elif row.status == ISSUED:
+        document = _issued_document(session, row)
+    else:
+        document = _with_state(session, built, row)
+    detail = {"from": was, "to": row.status, "version": row.version, "gap_count": row.gap_count}
+    return StatusChange(document, written=True, audit_action=action, audit_detail=detail)
+
+
+def _add_version(
+    session: Session,
+    record: hearings.HearingRecord,
+    user: AuthenticatedUser,
+    jurisdiction: ActiveJurisdiction,
+    row: HearingDecision,
+    values: dict[str, Any],
+    kind: str,
+    lines: list[str],
+    locked: bool,
+    snapshot: dict[str, Any],
+    content_hash_: str,
+    now: datetime,
+) -> None:
+    """Compare and set the row on the ``revision`` that was read and add version N+1 (an issue or a reopen), in one
+    transaction. A lost race is 409 ``decision_changed``."""
+    expected = row.version
+    token = row.revision
     updated = session.execute(
         sa_update(HearingDecision)
         .where(col(HearingDecision.id) == row.id, col(HearingDecision.revision) == token)
@@ -1012,7 +1069,7 @@ def set_status(
                 summary=lines,
                 locked=locked,
                 snapshot=snapshot,
-                content_hash=current_hash,
+                content_hash=content_hash_,
             )
         )
         _make_durable(session, record.id, now)
@@ -1020,18 +1077,6 @@ def set_status(
     except IntegrityError:  # the version's number was taken by a write that got in between
         session.rollback()
         raise _changed(session, record, user, jurisdiction) from None
-    if pin_moved_only:
-        raise _changed(session, record, user, jurisdiction)
-    session.refresh(row)
-    if built is None:
-        assert fallback is not None
-        document = _document_after_reopen(session, record, user, jurisdiction, row, fallback)
-    elif row.status == ISSUED:
-        document = _issued_document(session, row)
-    else:
-        document = _with_state(session, built, row)
-    detail = {"from": was, "to": row.status, "version": row.version, "gap_count": row.gap_count}
-    return StatusChange(document, written=True, audit_action=action, audit_detail=detail)
 
 
 def _document_after_reopen(session, record, user, jurisdiction, row, fallback: DecisionDocument) -> DecisionDocument:
@@ -1187,19 +1232,45 @@ def _edit_for(
     return edit
 
 
-def _batchable(
-    session: Session, row: HearingDecision, user: AuthenticatedUser, now: datetime
-) -> HearingDecisionVersion | None:
-    """The version a save joins (DA-12): the newest one, if it is an edit version made by this person and the decision was
-    last written (by that edit) no more than 60 seconds ago. Any other event (a reset, a status, a quote, a restore, a
-    template move, another person's save) has made a newer version of another kind or user, so it is never joined."""
-    newest = _version_row(session, row.id, row.version)
-    if newest is None or newest.kind != KIND_EDIT or newest.locked or newest.user_id != user.id or newest.number < 2:
-        return None
-    last = _aware(row.updated_datetime or row.created_datetime)
-    if last is None or now - last > BATCH_WINDOW:
+def _working(session: Session, row: HearingDecision) -> HearingDecisionVersion | None:
+    """The working version a save is written into: the newest version, unless it is kept (started, created by the judge,
+    issued). Read afresh, so a version the judge has just created is seen as kept."""
+    newest = session.exec(
+        select(HearingDecisionVersion)
+        .where(col(HearingDecisionVersion.decision_id) == row.id, col(HearingDecisionVersion.number) == row.version)
+        .execution_options(populate_existing=True)
+    ).first()
+    if newest is None or newest.locked or newest.kind in KEPT_KINDS:
         return None
     return newest
+
+
+def _joined_lines(
+    session: Session,
+    row: HearingDecision,
+    working: HearingDecisionVersion,
+    lines: list[str],
+    snapshot: dict[str, Any],
+) -> list[str]:
+    """The lines of the working version once this save is written into it: what changed since the version before it (made
+    again from the two snapshots), after the event lines it already had and this save's own (a quote, a status, a restore:
+    lines no snapshot comparison makes). ``lines`` were made against the working version's snapshot."""
+    before = _version_row(session, row.id, working.number - 1)
+    base = before.snapshot if before is not None else None
+    old_content = set(decision_changes.summary_lines(base, working.snapshot))
+    new_content = set(decision_changes.summary_lines(working.snapshot, snapshot))
+    events = [str(line) for line in (working.summary or []) if str(line) not in old_content]
+    events += [line for line in lines if line not in new_content]
+    content = decision_changes.summary_lines(base, snapshot)
+    if any(line.startswith(LINE_TEMPLATE_CHANGED) for line in content):
+        # The comparison names the template change itself ("Changed template: version 2 to version 3 of …").
+        events = [line for line in events if line != LINE_TEMPLATE_CHANGED]
+    joined: list[str] = []
+    for line in [*events, *content]:
+        if line not in joined:
+            joined.append(line)
+    # Nothing left to say (the box's words were put back as they were): this save's own line says what it did.
+    return joined or list(lines)
 
 
 def _write_version(
@@ -1215,45 +1286,50 @@ def _write_version(
     snapshot: dict[str, Any],
     content_hash_: str,
     now: datetime,
-    join: HearingDecisionVersion | None = None,
+    new_version: bool = False,
+    only_if_changed: bool = False,
 ) -> None:
-    """Compare and set the row on the ``version`` that was read, then add a version (or, with ``join``, write the snapshot,
-    summary and hash of that edit version again: DA-12) and commit. The compare is on ``revision``, which every write
-    raises (a batched one too), so a tab that read before any write is refused; ``version``, the number of the newest
-    version row, stays as it is when a save joins it. A lost race is 409 ``decision_changed``."""
+    """Compare and set the row on the ``revision`` that was read, then write the version and commit. The save is written
+    into the working version (``_working``: its snapshot, hash, time and lines); with none, or with ``new_version`` (a
+    restore: a version of its own, so what was there before stays in the list), a version is added. With ``only_if_changed`` (a status change) and no working
+    version, a version is added only if the content differs from the newest one. The working version is chosen after the
+    row is locked by the compare, so a version the judge creates meanwhile is never written into. Every write raises
+    ``revision``, so a tab that read before it is refused; a lost race is 409 ``decision_changed``."""
     expected = row.version
     token = row.revision
     updated = session.execute(
         sa_update(HearingDecision)
         .where(col(HearingDecision.id) == row.id, col(HearingDecision.revision) == token)
-        .values(
-            version=expected if join is not None else expected + 1,
-            revision=token + 1,
-            updated_datetime=now,
-            **values,
-        )
+        .values(revision=token + 1, updated_datetime=now, **values)
     )
     if updated.rowcount != 1:
         session.rollback()
         raise _changed(session, record, user, jurisdiction)
     try:
-        if join is not None:
-            join.snapshot, join.summary, join.content_hash = snapshot, lines, content_hash_
-            session.add(join)
+        working = None if new_version else _working(session, row)
+        if working is not None:
+            working.summary = _joined_lines(session, row, working, lines, snapshot)
+            working.snapshot, working.content_hash, working.created_datetime = snapshot, content_hash_, now
+            session.add(working)
         else:
-            session.add(
-                HearingDecisionVersion(
-                    decision_id=row.id,
-                    number=expected + 1,
-                    created_datetime=now,
-                    user_id=user.id,
-                    kind=kind,
-                    summary=lines,
-                    locked=False,
-                    snapshot=snapshot,
-                    content_hash=content_hash_,
+            newest = _version_row(session, row.id, expected)
+            if not (only_if_changed and newest is not None and newest.content_hash == content_hash_):
+                session.execute(
+                    sa_update(HearingDecision).where(col(HearingDecision.id) == row.id).values(version=expected + 1)
                 )
-            )
+                session.add(
+                    HearingDecisionVersion(
+                        decision_id=row.id,
+                        number=expected + 1,
+                        created_datetime=now,
+                        user_id=user.id,
+                        kind=kind,
+                        summary=lines,
+                        locked=False,
+                        snapshot=snapshot,
+                        content_hash=content_hash_,
+                    )
+                )
         _make_durable(session, record.id, now)
         session.commit()
     except IntegrityError:  # the version's number was taken by a write that got in between
@@ -1380,8 +1456,8 @@ def save_edit(
     ``base_hash``, the hash of the words the box's sources gave when it was first edited, so a read can say the source has
     changed since (``source_changed``, DA-11); it is kept across later saves, so the notice stays until the box is reset.
 
-    A save by the same person within 60 seconds of the last edit version is written into that version (its snapshot and
-    lines are made again, from the version before it); any other event adds a version (DA-12). A decision marked ready
+    The save is written into the working version (``_write_version``); it adds a version only when there is none (the
+    newest is kept: started, created by the judge or issued). A decision marked ready
     whose content now differs goes back to draft. Nothing the judge wrote is logged or audited."""
     texts = check_paragraphs(paragraphs)
     moment = now or _now()
@@ -1416,11 +1492,7 @@ def save_edit(
             session, record, user, jurisdiction, built, after, stored, snapshot, block.label, moment
         )
 
-    join = _batchable(session, row, user, moment)
-    earlier_version = _version_row(session, row.id, row.version - 1) if join is not None else None
-    if join is not None and earlier_version is None:  # pragma: no cover - an edit version always follows another
-        join = None
-    base_version = earlier_version if join is not None else _version_row(session, row.id, row.version)
+    base_version = _version_row(session, row.id, row.version)
     assert base_version is not None
     lines = decision_changes.summary_lines(base_version.snapshot, snapshot) or [
         decision_changes.reset_line(block.label) if returned_to_source else decision_changes.edited_line(block.label)
@@ -1440,7 +1512,6 @@ def save_edit(
         snapshot=snapshot,
         content_hash_=after.hash,
         now=moment,
-        join=join,
     )
     session.refresh(row)
     return EditChange(_with_state(session, after, row), written=True)
@@ -1900,6 +1971,46 @@ def _no_quote_target() -> Refused:
 
 
 @dataclass(frozen=True)
+class CreatedVersion:
+    """``POST /{h}/versions``: the decision, the number of the version the judge now has kept, and whether this call
+    kept it (false: nothing had changed since that version)."""
+
+    document: DecisionDocument
+    number: int
+    created: bool
+
+
+def create_version(
+    session: Session,
+    record: hearings.HearingRecord,
+    user: AuthenticatedUser,
+    jurisdiction: ActiveJurisdiction,
+) -> CreatedVersion:
+    """The judge's "Create version" (agreed 2026-12-31): the working version is kept as it is, and the next save starts a
+    new one. With nothing stored yet the decision is started, and that is version 1. With no working version (nothing has
+    changed since the newest version was kept, or the decision is issued), nothing is written and ``created`` is false.
+    The row is locked first, so a save that lands meanwhile is written either before (into the version kept) or after
+    (into a new working version)."""
+    row = decision_row(session, record.id, lock=True)
+    if row is None:
+        session.rollback()
+        document, made = start_decision(session, record, user, jurisdiction)
+        stored = decision_row(session, record.id)
+        return CreatedVersion(document, stored.version if stored is not None else 1, made)
+    working = _working(session, row)
+    if working is None:
+        number = row.version
+        session.rollback()
+        return CreatedVersion(read_decision(session, record, user, jurisdiction), number, False)
+    working.kind = KIND_SAVED
+    working.created_datetime = _now()
+    number = working.number
+    session.add(working)
+    session.commit()
+    return CreatedVersion(read_decision(session, record, user, jurisdiction), number, True)
+
+
+@dataclass(frozen=True)
 class VersionItem:
     """One line of the Versions list (DIAAT-543 AC 5.1.2): which version, when, by whom, what changed in plain words (the
     version's ``summary``: no judge text), whether it is the newest and whether it is locked (issued)."""
@@ -2235,6 +2346,7 @@ def restore_version(
         snapshot=snapshot,
         content_hash_=after.hash,
         now=moment,
+        new_version=True,
     )
     session.refresh(row)
     return RestoreChange(

@@ -730,6 +730,42 @@ def restore_decision_version(
     return _restore(hearing_id, number, user, jurisdiction, body)
 
 
+class CreatedVersionDocument(DecisionDocument):
+    """The decision after "Create version": ``version_number`` is the version now kept, ``created`` whether this request
+    kept it (false: nothing had changed since that version, so nothing was written)."""
+
+    version_number: int
+    created: bool
+
+
+def _create_version(
+    hearing_id: UUID, user: AuthenticatedUser, jurisdiction: ActiveJurisdiction
+) -> CreatedVersionDocument:
+    with Session(get_engine()) as session, _answers():
+        record = _own(session, hearing_id, user, jurisdiction, WRITE)
+        made = decisions.create_version(session, record, user, jurisdiction)
+    return CreatedVersionDocument(**made.document.model_dump(), version_number=made.number, created=made.created)
+
+
+@router.post(
+    "/{hearing_id}/versions",
+    response_model=CreatedVersionDocument,
+    responses={404: {"description": "decision_tab_off or hearing_not_found."}, 409: {"description": "no_template."}},
+)
+def create_decision_version(
+    hearing_id: UUID,
+    response: Response,
+    user: AuthenticatedUser = Depends(_OWN_HEARINGS),
+    jurisdiction: ActiveJurisdiction = Depends(get_active_jurisdiction),
+    _on: None = Depends(require_decision_store),
+) -> CreatedVersionDocument:
+    """ "Create version" (``decisions.create_version``): the working version is kept as it is, and later saves go into a new
+    one. Saving never makes a version by itself. With nothing stored, the decision is started (version 1). Answers the
+    decision, the kept version's number and whether this request kept it. No body: nothing of the judge's travels."""
+    response.headers["Cache-Control"] = NO_STORE
+    return _create_version(hearing_id, user, jurisdiction)
+
+
 def _file_source(hearing_id: UUID, user: AuthenticatedUser, jurisdiction: ActiveJurisdiction) -> decisions.FileSource:
     with Session(get_engine()) as session, _answers():
         record = _own(session, hearing_id, user, jurisdiction, READ)
