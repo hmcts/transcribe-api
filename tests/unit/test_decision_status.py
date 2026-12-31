@@ -178,6 +178,45 @@ def test_marking_ready_again_after_a_workspace_save_that_changed_nothing_puts_th
     assert _listed(jurisdiction_db, complete_hearing) == "ready"
 
 
+def test_marking_ready_again_answers_with_the_decision_as_it_held_it_not_a_save_made_after(
+    judge, complete_hearing, jurisdiction_db
+):
+    """Copilot review: the answer is made before the commit lets the row go. A save another tab makes right after it (with
+    the same token: marking ready again raises none) is not read into it, so the page never gets that save's token with
+    this text and cannot overwrite it."""
+    from sqlmodel import Session as ModelSession
+
+    status(judge, complete_hearing, "ready", 1)
+    with Session(jurisdiction_db) as session:
+        _save_workspace_again(session, complete_hearing, datetime.now(UTC))
+        session.commit()
+    saved_since = []
+
+    def another_tab_saves(session):
+        if saved_since:
+            return
+        saved_since.append(True)
+        with Session(jurisdiction_db) as other:
+            other.execute(
+                sa_update(HearingDecision)
+                .where(HearingDecision.hearing_id == complete_hearing)
+                .values(revision=HearingDecision.revision + 1)
+            )
+            other.commit()
+
+    event.listen(ModelSession, "after_commit", another_tab_saves)
+    try:
+        again = status(judge, complete_hearing, "ready", 2)
+    finally:
+        event.remove(ModelSession, "after_commit", another_tab_saves)
+
+    assert again.status_code == 200, again.text
+    assert again.json()["version"] == 2  # the decision as this request held it
+    assert (
+        stored_row(jurisdiction_db, complete_hearing).revision == 3
+    )  # the other tab's save, which a save on 2 is refused by
+
+
 def test_marking_ready_again_records_the_mark_again_after_an_older_pods_write(judge, complete_hearing, jurisdiction_db):
     """Copilot review (DIAAT-542): a pod from before 0036 wrote the decision since the mark (taking it to draft and marking
     it ready again with the same content), raising ``revision`` but not the recorded workspace revision; the list reads

@@ -990,6 +990,9 @@ def set_status(
                     # now, so the list says ready again. Nothing else changes: no version, and the concurrency token stays.
                     # Either part out of date (a write since, an older pod's mark among them, moved the decision on): both
                     # are recorded again, for the decision as it is now (this records no write of its own).
+                    # The answer is made while the row is still held: read after the commit, it could pair this text
+                    # with the token of a save another tab made since, and the page would then overwrite that save.
+                    document = _with_state(session, built, row)
                     if checked != row.ready_workspace_revision or row.ready_workspace_mark != row.revision:
                         session.execute(
                             sa_update(HearingDecision)
@@ -997,8 +1000,7 @@ def set_status(
                             .values(ready_workspace_revision=checked, ready_workspace_mark=row.revision)
                         )
                         session.commit()
-                        session.refresh(row)
-                    return StatusChange(_with_state(session, built, row), written=False)
+                    return StatusChange(document, written=False)
                 values.update(
                     status=READY,
                     ready_hash=built.hash,
